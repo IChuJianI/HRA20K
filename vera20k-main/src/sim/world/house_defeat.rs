@@ -355,12 +355,7 @@ impl Simulation {
                 owner,
                 frame_effects,
             );
-            // VERA: a Wasm module `Defeat` decision may veto this check
-            // (RFC 0001 6f, `sim::ext_modules::decide`).
-            if defeat_gate
-                && self.house_holds_nothing(owner, rules)
-                && self.module_allows_defeat(rules, owner)
-            {
+            if defeat_gate && self.house_holds_nothing(owner, rules) {
                 self.house_blowup(
                     owner,
                     HouseBlowupSubset::All,
@@ -575,11 +570,10 @@ impl Simulation {
         // The sidebar part is the app's: PlayerPtr's beacons, command bar and
         // chat mask (0x004FC1BD..0x004FC23E, an observer's too), and the bar's
         // reopening by any defeat that ends the match (0x004FC591..0x004FC59F).
-        let match_decided = self.multiplayer_decision().is_some();
         self.lifecycle_outputs
             .emit(super::LifecycleOutput::MultiplayerHouseDefeated {
                 owner,
-                match_decided,
+                match_decided: self.multiplayer_decision().is_some(),
             });
         let planning_commit = if self.session.current_house() == Some(owner) {
             // Original gamemd:4FC1EE ->637A10, before Session+300/reveal

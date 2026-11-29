@@ -4,16 +4,15 @@
 //! Most of an idle tank's turn reads its record only to learn that something
 //! is off: no curtain tint, no drain, no rocking, no bomb or manager, no door
 //! moving. Those fields sit all over the record, so each read loads another
-//! cache line. After the object pass every unit is asked all of those
-//! questions at once, side by side ([`rests`],
-//! [`Simulation::mark_resting_after_pass`]); when all answer off, the store
-//! marks the unit quiet. Every mutable hand-out clears the mark
+//! cache line. At the end of a turn the pass asks every one of those
+//! questions at once ([`rests`]); when all answer off, the store marks the
+//! unit quiet. Every mutable hand-out clears the mark
 //! (`EntityStore::wake_slot`), so while it is set the unit's state is what it
 //! was when it was set, and only the frame moves on. Each answer in [`rests`]
 //! therefore still holds: it reads the unit's own state and type, and the
 //! frame only where a later frame cannot turn it on again (a spent curtain
-//! stays spent). A unit whose mark is still set is not asked
-//! again.
+//! stays spent). A turn that finds the mark still set at its end leaves it
+//! without asking again.
 //!
 //! The skipping steps ask the live mark, so a step that writes the unit
 //! earlier in the same turn makes the later ones run as before. Each names
@@ -40,30 +39,25 @@ impl Simulation {
         self.substrate.entities.is_quiet(id)
     }
 
-    /// Whether `id` goes quiet: the quiet gates and [`rests`] hold for the
-    /// state the pass left it in. `Some(true)` when its ground Process rests
-    /// too (`motion_query::ground_process_rests`), `None` when it stays
-    /// loud. Read-only, so [`Simulation::mark_resting_after_pass`] may ask
-    /// every object side by side before it publishes the marks.
-    pub(super) fn quiet_candidate(
-        &self,
-        id: u64,
-        rules: &RuleSet,
-        speed: SpeedRules<'_>,
-    ) -> Option<bool> {
+    /// `id`'s turn is over: mark it quiet if [`rests`] holds.
+    pub(super) fn quiet_after_turn(&mut self, id: u64, rules: &RuleSet) {
         if self.extension_steps_unsorted(rules)
             || !self.idle_sleep.is_on()
             || self.substrate.entities.category_of(id) != Some(EntityCategory::Unit)
             || self.quiet(id)
         {
-            return None;
+            return;
         }
         let frame = self.session.binary_frame();
-        let entity = self.substrate.entities.get(id)?;
-        self.interner
-            .object_type(entity.type_ref(), rules)
-            .is_some_and(|object| rests(entity, object, speed, frame, rules.ares()))
-            .then(|| crate::sim::movement::motion_query::ground_process_rests(entity, frame))
+        let speed = SpeedRules::new(rules, &self.interner, &self.houses);
+        let quiet = self.substrate.entities.get(id).is_some_and(|entity| {
+            self.interner
+                .object_type(entity.type_ref(), rules)
+                .is_some_and(|object| rests(entity, object, speed, frame, rules.ares()))
+        });
+        if quiet {
+            self.substrate.entities.set_quiet(id);
+        }
     }
 
     /// Debug builds: a quiet unit still rests as [`rests`] asks.
@@ -126,8 +120,10 @@ pub(crate) fn rests(
         && entity.lifecycle.object_alive()
         && !entity.lifecycle.in_limbo()
         && !entity.death.is_dying()
-        // The prologue also advances an erase head when the tank can act.
-        && !entity.needs_warp_ai()
+        // The warp prologue (`Simulation::temporal_ai_prologue`) and the
+        // frozen tests after it: neither warped nor warping in.
+        && !entity.is_warped_out()
+        && !entity.is_warping_in()
         // The tube tests (`UnitClass::AI @ 0x007360C0`) and the death count
         // (`0x0073635B`).
         && entity.active_tube().is_none()

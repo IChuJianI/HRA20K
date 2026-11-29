@@ -88,9 +88,7 @@ impl PatrolHost for Recorder<'_> {
         let coord = nav_target_coordinate(
             self.nav().unwrap(),
             Some(OWNER),
-            &self.sim.substrate.entities,
-            &self.sim.substrate.voxel_anims,
-            &self.sim.terrain_objects,
+            self.sim,
             self.sim.resolved_terrain.as_ref(),
             Some((self.rules, &self.sim.interner)),
         )

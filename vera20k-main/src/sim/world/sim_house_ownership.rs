@@ -20,25 +20,16 @@ use super::ObjectSubstrate;
 use super::Simulation;
 use super::UninitContext;
 use super::enter_idle_mode;
-use crate::sim::scenario_session::ScenarioSession;
 
 impl Simulation {
     /// `HouseClass::IsControlledByHuman @ 0x0050B730` for `owner`'s house;
     /// false for an owner without one.
     pub fn owner_is_human(&self, owner: InternedId) -> bool {
-        owner_is_human(&self.session, &self.houses, owner)
+        self.houses
+            .get(&owner)
+            .is_some_and(|house| house.is_controlled_by_human(self.session.rule_policy()))
     }
-}
 
-/// `HouseClass::IsControlledByHuman @ 0x0050B730` for `owner`'s house;
-/// false for an owner without one.
-pub fn owner_is_human(session: &ScenarioSession, houses: &Houses, owner: InternedId) -> bool {
-    houses
-        .get(&owner)
-        .is_some_and(|house| house.is_controlled_by_human(session.rule_policy()))
-}
-
-impl Simulation {
     /// `BuildingClass::OnConstructionComplete`'s self-heal grant
     /// (`0x00446382..0x004463B4`): a structure joins its owner's house with the
     /// type's `InfantryGainSelfHeal` (`+0x1564` → house `+0x164`) and
@@ -402,7 +393,6 @@ impl Simulation {
             crate::rules::ruleset::RuleSet::empty_for_test(),
             None,
             &mut FrameEffects::default(),
-            false,
         );
     }
 
@@ -413,34 +403,13 @@ impl Simulation {
         country: crate::rules::ruleset::CountryIdx,
         rules: &RuleSet,
     ) -> Option<InternedId> {
-        // VERA-only: a House is of `country` when its Country's name is the
-        // one `RuleSet::country_index` answers `country` for, so the name is
-        // asked of the rules once, not once per House. The index keeps the
-        // first Country of an identity: a later one of the same identity is
-        // no name's answer, and no House's.
-        let identity = rules.country_name(country)?;
-        if rules.country_index(identity) != Some(country) {
-            return None;
-        }
-        let found = self.houses.order().iter().copied().find(|owner| {
+        self.houses.order().iter().copied().find(|owner| {
             self.houses
                 .get(owner)
                 .and_then(|house| house.country())
-                .is_some_and(|id| self.interner.resolve(id).eq_ignore_ascii_case(identity))
-        });
-        debug_assert!(
-            !crate::sim::touch_log::live_read_check_enabled()
-                || found
-                    == self.houses.order().iter().copied().find(|owner| {
-                        self.houses
-                            .get(owner)
-                            .and_then(|house| house.country())
-                            .and_then(|id| rules.country_index(self.interner.resolve(id)))
-                            == Some(country)
-                    }),
-            "the House of {identity:?} differs from the one its Country index finds"
-        );
-        found
+                .and_then(|id| rules.country_index(self.interner.resolve(id)))
+                == Some(country)
+        })
     }
 
     /// Original House510F60 -> Scenario510ED0, otherwise502D30. Only the
@@ -472,23 +441,7 @@ impl Simulation {
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) {
-        self.change_owner_impl(stable_id, new_owner, rules, registry, effects, false);
-    }
-
-    /// [`Self::change_owner_with_rules`] for a mind control taking or
-    /// releasing the object: CaptureManager's Capture (`0x00471DB8`) and
-    /// FreeUnit (`0x004720D5`), PsyDom's permanent capture, Ares'
-    /// ApplyPermaMC and Dominator transfer. The transfer is the same; only
-    /// the Wasm module `HouseTransferred` record says why (`value` 1).
-    pub(crate) fn change_owner_by_mind_control(
-        &mut self,
-        stable_id: u64,
-        new_owner: InternedId,
-        rules: &RuleSet,
-        registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-        effects: &mut FrameEffects<'_>,
-    ) {
-        self.change_owner_impl(stable_id, new_owner, rules, registry, effects, true);
+        self.change_owner_impl(stable_id, new_owner, rules, registry, effects);
     }
 
     fn change_owner_impl(
@@ -498,20 +451,12 @@ impl Simulation {
         rules: &RuleSet,
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
-        mind_control: bool,
     ) {
         let Some(entity) = self.substrate.entities.get(stable_id) else {
             return;
         };
         if entity.category() != EntityCategory::Unit {
-            self.change_owner_inherited(
-                stable_id,
-                new_owner,
-                rules,
-                registry,
-                effects,
-                mind_control,
-            );
+            self.change_owner_inherited(stable_id, new_owner, rules, registry, effects);
             return;
         }
         // UnitClass::ChangeOwner7463A0..7463F2 (original gamemd instructions)
@@ -569,7 +514,7 @@ impl Simulation {
                     .unwrap()
                     .set_is_unit_follower(true);
             }
-            self.change_owner_inherited(id, new_owner, rules, registry, effects, mind_control);
+            self.change_owner_inherited(id, new_owner, rules, registry, effects);
         }
     }
 
@@ -582,7 +527,6 @@ impl Simulation {
         rules: &RuleSet,
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
-        mind_control: bool,
     ) {
         let Some((old_owner, category, has_spawn_manager, build_const_eligible)) =
             self.substrate.entities.get(stable_id).map(|entity| {
@@ -597,7 +541,12 @@ impl Simulation {
             return;
         };
         crate::sim::ra2_all02_diagnostic::on_owner_change(
-            self, stable_id, old_owner, new_owner, rules, "BEFORE",
+            self,
+            stable_id,
+            old_owner,
+            new_owner,
+            rules,
+            "BEFORE",
         );
         // FootChangeOwner4DBEFB removes at the current cell before its
         // Techno delegate, including the same-owner refusal at7014A0.
@@ -839,7 +788,12 @@ impl Simulation {
             new_owner,
         );
         crate::sim::ra2_all02_diagnostic::on_owner_change(
-            self, stable_id, old_owner, new_owner, rules, "AFTER",
+            self,
+            stable_id,
+            old_owner,
+            new_owner,
+            rules,
+            "AFTER",
         );
         // Ares3.0 ChangeOwner7015EB ->1004E7F0 follows the two tracking
         // calls and precedes both the capture stats and owner pointer store.
@@ -860,13 +814,14 @@ impl Simulation {
             self.houses.request_house_tech_tree_recheck(old_owner);
             self.houses.request_house_tech_tree_recheck(new_owner);
         }
+        let old_house = self.houses.index_of(old_owner);
         if let Some(entity) = self.substrate.entities.get(stable_id)
             && let Some(house) = self.houses.get_mut(&new_owner)
         {
             //701607..70164D: DontScore suppresses this captured-object
             //count, not the preceding old-House price addition.
             if !entity.tracking_facts().dont_score() {
-                house.stats_mut().record_kill(category);
+                house.stats_mut().record_kill(category, old_house);
             }
         }
         //701674 Mark(UP),70D4A0 detach and701691 Mark(DOWN) all precede
@@ -900,7 +855,7 @@ impl Simulation {
         self.substrate.entities.change_owner(stable_id, new_owner);
         #[cfg(feature = "phobos")]
         self.phobos_attach_effects_on_owner_change(stable_id, old_owner, new_owner, rules);
-        *self.ownership_changed_since_output = true;
+        self.ownership_changed_since_output = true;
         self.spatial_threat_after_owner_change(stable_id, spatial_threat_cell, rules);
         if category == EntityCategory::Structure {
             self.houses
@@ -1088,9 +1043,6 @@ impl Simulation {
             self.houses.request_house_tech_tree_recheck(old_owner);
             self.houses.request_house_tech_tree_recheck(new_owner);
         }
-        // Wasm module `HouseTransferred` (RFC 0001 appendix 4.3), after the
-        // transfer completed.
-        self.raise_module_house_transferred(rules, effects, stable_id, old_owner, mind_control);
     }
 
     /// `BuildingClass::ChangeOwner @ 0x00448260`'s docked objects
@@ -1170,7 +1122,7 @@ impl Simulation {
                     .entities
                     .get(contact)
                     .is_some_and(|entity| entity.seldom.tether.partner().is_some());
-                self.change_owner_impl(contact, new_owner, rules, registry, effects, false);
+                self.change_owner_impl(contact, new_owner, rules, registry, effects);
                 taken.push((contact, tethered));
             } else {
                 for message in [RadioMessage::RunAway, RadioMessage::Break] {
@@ -1336,26 +1288,6 @@ impl Simulation {
         let factory_unloading = self.weapons_factory_unloading(stable_id, rules);
         let in_limbo = entity.lifecycle.in_limbo();
         let now = self.session.binary_frame();
-        // NPatch (NPExt item 30, #2973): a captured building must stop being
-        // everyone's current attack target. Native only resets the captured
-        // object's own orders, so a Tanya or Boris keeps walking its stale
-        // Target into a building its house now owns.
-        if rules.npatch_fixes() {
-            let attackers: Vec<u64> = self
-                .live_object_order_snapshot()
-                .into_iter()
-                .filter(|&id| {
-                    id != stable_id
-                        && self.substrate.entities.get(id).is_some_and(|entity| {
-                            entity.attack_target.target()
-                                == Some(crate::sim::combat::TargetKind::Entity(stable_id))
-                        })
-                })
-                .collect();
-            for attacker in attackers {
-                let _ = self.assign_target_represented(attacker, None, rules, effects);
-            }
-        }
         let rescue = self.substrate.entities.get(stable_id).is_some_and(|e| {
             e.mission.current().known() == Some(MissionType::Rescue)
                 || e.mission.queued().known() == Some(MissionType::Rescue)

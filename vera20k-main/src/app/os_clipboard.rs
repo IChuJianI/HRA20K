@@ -57,8 +57,7 @@ fn paste_zone(state: &crate::app::state::AppState) -> Option<[f32; 4]> {
         return None;
     }
     // The Extras view reuses the Advanced sliders' rows; Paste is row 1.
-    let layout =
-        crate::app::frontend::shell_layout::random_map_setup_layout(&state.renderer, &state.frontend.screen);
+    let layout = crate::app::frontend::shell_layout::random_map_setup_layout(state);
     let rect = layout.advanced_control_rects[1];
     Some([rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32])
 }

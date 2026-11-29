@@ -13,7 +13,6 @@ use crate::sim::movement::{
 };
 use crate::sim::object_fall::ObjectFallState;
 use crate::sim::occupancy::RawCellKey;
-use crate::sim::world::cell_overlay;
 use crate::sim::world::{ObjectKind, Simulation};
 use crate::util::direction::direction_delta;
 use crate::util::direction_tables::{dir_from_facing16, facing16_between};
@@ -102,12 +101,7 @@ impl Simulation {
         if matches!(cells.land_type(cell), 3 | 10 | 4) {
             return false;
         }
-        let overlay = cell_overlay(
-            self.resolved_terrain.as_ref(),
-            self.overlay_grid.as_ref(),
-            cell,
-        )
-        .overlay_id;
+        let overlay = self.cell_overlay(cell).overlay_id;
         if overlay
             .and_then(|id| registry.and_then(|registry| registry.flags(id)))
             .is_some_and(|flags| flags.wall)

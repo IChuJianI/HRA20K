@@ -5,16 +5,9 @@
 //! accepted parent transaction; UI drawing, concrete audio, persistence I/O
 //! and child routing remain with their established owners.
 
-use super::audio::{AudioVolume, apply_volume, set_volume};
-use crate::app::App;
-use crate::app::PlatformState;
-use crate::app::audio_runtime::AppAudioRuntime;
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
+use super::audio::{AudioVolume, AudioVolumeOperations, apply_volume};
 use crate::app::persistence::options_profile::RetailOptionsProfile;
-use crate::app::process_assets::ProcessAssets;
-use crate::app::renderer_state::RendererState;
+use crate::app::{App, AppState};
 use crate::ui::main_menu_dialogs::options::{
     LauncherCheckboxId as C, LauncherOptionsEvent, LauncherOptionsLabels, LauncherOptionsPacked,
     LauncherOptionsValues, LauncherParentResult, LauncherTrackbarId as S, OptionsDialogState, ROWS,
@@ -33,7 +26,6 @@ fn stored_box(profile: &mut RetailOptionsProfile, id: C) -> Option<&mut bool> {
         C::YrOriginalStyle => &mut profile.yr_original_style,
         C::ShiftQueue => &mut profile.shift_queue,
         C::AutoRepair => &mut profile.auto_repair,
-        #[cfg(target_os = "android")]
         C::Ra2Mode => &mut profile.ra2_mode,
         C::MouseWheelZoom => &mut profile.mouse_wheel_zoom,
         C::RightClickOrders => &mut profile.right_click_orders,
@@ -44,7 +36,6 @@ fn stored_box(profile: &mut RetailOptionsProfile, id: C) -> Option<&mut bool> {
         C::SmoothSidebar => &mut profile.smooth_sidebar,
         C::SmoothOnlineMenus => &mut profile.smooth_online_menus,
         C::VSync => &mut profile.vsync,
-        C::RenderInterpolation => &mut profile.render_interpolation,
         C::HighRefreshRateInBattle => &mut profile.high_refresh_rate_in_battle,
         C::HdMapPreviews => &mut profile.hd_map_previews,
         C::SkipIntro => &mut profile.skip_intro,
@@ -76,15 +67,8 @@ pub(crate) fn launcher_values_from_profile(
         sidebar_columns: profile.sidebar_columns,
         health_bars: profile.health_bars,
         ares: profile.ares,
-        kratos: profile.kratos,
-        npatch: profile.npatch,
         graphics_api: profile.graphics_api,
         color_vision: profile.color_vision,
-        // Without an HD art pack the list shows Off whatever was saved.
-        hd_look: crate::ui::main_menu_dialogs::options::HdLook::from_on(
-            profile.hd_art_on && crate::render::hd_art::pack_available(),
-        ),
-        hd_look_available: crate::render::hd_art::pack_available(),
         ..Default::default()
     };
     let mut stored = profile.clone();
@@ -142,22 +126,13 @@ pub(crate) fn launcher_dialog_from_profile(
 /// Options' accept writes out); the boxes below also apply here to the
 /// window, the renderer or the rules. The audio predicate is queried again in
 /// [`apply_volume`] so a forged or stale audio event stores nothing.
-pub(crate) fn dispatch_launcher_preview_event(
-    platform: &mut PlatformState,
-    renderer: &mut RendererState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &mut ProcessAssets,
-    audio: &mut AppAudioRuntime,
-    persistence: &mut PersistenceState,
-    event: LauncherOptionsEvent,
-) {
+pub(crate) fn dispatch_launcher_preview_event(state: &mut AppState, event: LauncherOptionsEvent) {
     use LauncherOptionsEvent as E;
-    let profile = &mut persistence.options_profile;
+    let profile = &mut state.persistence.options_profile;
     match event {
         E::ZoomSelected(zoom) => {
             profile.zoom = zoom;
-            App::sync_zoom_pass(platform, renderer, profile);
+            App::sync_zoom_pass(state);
         }
         E::SidebarSelected(size) => profile.sidebar = size,
         E::SidebarColumnsSelected(columns) => profile.sidebar_columns = columns,
@@ -165,36 +140,27 @@ pub(crate) fn dispatch_launcher_preview_event(
         // Read at start, as the mod is: this launch keeps the setting it
         // opened its files with.
         E::AresSelected(setting) => profile.ares = setting,
-        E::KratosSelected(setting) => profile.kratos = setting,
-        E::NpatchSelected(setting) => profile.npatch = setting,
         // Read at the next start (`startup_backend`): this launch keeps the
         // API it draws through.
         E::GraphicsApiSelected(api) => profile.graphics_api = api,
         // The final-frame pass reads the profile every frame; no atlas or
         // ramp has to be rebuilt.
         E::ColorVisionModeSelected(mode) => profile.color_vision = mode,
-        // The frame reads the switch every frame.
-        E::HdLookSelected(look) => profile.hd_art_on = look.is_on(),
         // Applied at once, like Full Screen: the window moves to the picked
         // screen (or back to the system's choice) before the page is accepted.
         E::DisplaySelected(display) => {
             profile.display = display.clone();
-            let displays = crate::app::display_target::current_displays(&platform.window);
-            crate::app::display_target::apply(&platform.window, &displays, &display);
+            let displays = crate::app::display_target::current_displays(&state.platform.window);
+            crate::app::display_target::apply(&state.platform.window, &displays, &display);
         }
         // The open Options page reads its captions again once the events
         // have run.
         E::LanguageSelected(tag) => {
-            if crate::app::shell_main_menu::use_language(
-                frontend,
-                match_state,
-                process_assets,
-                &tag,
-            ) {
-                persistence.options_profile.language = Some(tag);
+            if state.use_language(&tag) {
+                state.persistence.options_profile.language = Some(tag);
             }
         }
-        E::SetWindowSizeRequested => App::restore_launch_window(platform),
+        E::SetWindowSizeRequested => App::restore_launch_window(state),
         // The in-game menu opens these dialogs, and starts the layout edit
         // mode, itself (`app::input::pause_menu`).
         E::InGameKeyboardRequested | E::InGameSoundRequested | E::EditLayoutRequested => {}
@@ -206,112 +172,50 @@ pub(crate) fn dispatch_launcher_preview_event(
             if let Some(stored) = stored_box(profile, id) {
                 *stored = on;
             }
-            apply_box(
-                platform,
-                renderer,
-                frontend,
-                match_state,
-                process_assets,
-                persistence,
-                id,
-                on,
-            );
+            apply_box(state, id, on);
         }
         // Baked into a battle's colour tables when it loads, like the sprite
         // atlas that reads them.
         E::HouseColorStrengthChanged(strength) => profile.house_color_strength = strength,
-        E::ScorePreview(volume) => apply_volume(
-            frontend,
-            match_state,
-            process_assets,
-            audio,
-            &mut persistence.options_profile,
-            AudioVolume::Score,
-            volume,
-            true,
-        ),
-        E::SoundPreview(volume) => apply_volume(
-            frontend,
-            match_state,
-            process_assets,
-            audio,
-            &mut persistence.options_profile,
-            AudioVolume::Sound,
-            volume,
-            true,
-        ),
-        E::VoicePreview(volume) => apply_volume(
-            frontend,
-            match_state,
-            process_assets,
-            audio,
-            &mut persistence.options_profile,
-            AudioVolume::Voice,
-            volume,
-            true,
-        ),
+        E::ScorePreview(volume) => apply_volume(state, AudioVolume::Score, volume, true),
+        E::SoundPreview(volume) => apply_volume(state, AudioVolume::Sound, volume, true),
+        E::VoicePreview(volume) => apply_volume(state, AudioVolume::Voice, volume, true),
     }
 }
 
 /// A VERA box's change beyond the profile value it stores.
-fn apply_box(
-    platform: &mut PlatformState,
-    renderer: &mut RendererState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &mut ProcessAssets,
-    persistence: &PersistenceState,
-    id: C,
-    on: bool,
-) {
+fn apply_box(state: &mut AppState, id: C, on: bool) {
     match id {
-        C::FullScreen => App::set_full_screen(platform, &persistence.options_profile, on),
-        C::OriginalShape => App::sync_zoom_pass(platform, renderer, &persistence.options_profile),
+        C::FullScreen => App::set_full_screen(state, on),
+        C::OriginalShape => App::sync_zoom_pass(state),
         // The menu movie's session identity carries the choice, so its next
         // paint loads the selected game copy; the splash follows next launch.
         // The shell atlas carries the same profile value; it is rebuilt (or
         // built) now, before another shell screen can paint.
         C::YrOriginalStyle => {
-            let _ = App::ensure_skirmish_shell_chrome(
-                renderer,
-                frontend,
-                process_assets,
-                &persistence.options_profile,
-            );
+            let _ = App::ensure_skirmish_shell_chrome(state);
         }
-        C::MouseWheelZoom if !on => crate::app::input::camera::reset_view_distance(
-            platform,
-            renderer,
-            &frontend.screen,
-            match_state,
-            persistence,
-        ),
+        C::MouseWheelZoom if !on => crate::app::input::camera::reset_view_distance(state),
         C::LockCursor => {
-            platform.cursor_confined = on;
-            crate::app::input::cursor::apply_cursor_confinement(platform);
+            state.platform.cursor_confined = on;
+            crate::app::input::cursor::apply_cursor_confinement(state);
         }
-        C::VeraIcon => show_vera_icon(platform, &persistence.options_profile, on),
-        C::VSync => {
-            App::sync_present_mode(platform, &mut renderer.gpu, &persistence.options_profile)
-        }
+        C::VeraIcon => show_vera_icon(state, on),
+        C::VSync => App::sync_present_mode(state),
         // Live state only; no profile stores it, so each launch starts hidden.
-        C::PerformanceStats => renderer.performance_overlay.set_visible(on),
+        C::PerformanceStats => state.renderer.performance_overlay.set_visible(on),
         // The box arms the hotkey but leaves the texts showing, so ticking it
         // never swaps the page under the pointer. The loaded table and the
         // language catalog both answer with keys once the hotkey asks; map
         // titles follow, as on a language change.
         C::ShowStringKeys => {
             crate::i18n::set_show_string_keys(on);
-            crate::app::shell_main_menu::refresh_string_key_labels(
-                frontend,
-                match_state,
-                process_assets,
-            );
+            state.refresh_string_key_labels();
         }
         // A rule switch, as Terrain Deformation is: the next offline
         // scenario's rules read it, so a running match keeps what it started
         // with and every peer, save and replay plays the same rules.
-        C::BuildingProductionQueue => process_assets.set_building_production_queue(on),
+        C::BuildingProductionQueue => state.process_assets.set_building_production_queue(on),
         _ => {}
     }
 }
@@ -319,31 +223,26 @@ fn apply_box(
 /// Shown at once, once the profile holds it. Unticked in an install without
 /// the red star, the window keeps VERA's icon until the next launch, which
 /// starts with the program's own.
-fn show_vera_icon(
-    platform: &crate::app::PlatformState,
-    profile: &RetailOptionsProfile,
-    vera_icon: bool,
-) {
+fn show_vera_icon(state: &mut AppState, vera_icon: bool) {
     // Android's launcher icon is a compiled resource carried by the two
     // activity aliases, and changing it closes the app, so the choice has to
     // be on disk first. Every other platform applies the icon to the live
     // window below and keeps its own write timing.
     #[cfg(target_os = "android")]
     {
-        crate::app::persistence::options::persist_options_profile(platform, profile);
+        crate::app::persistence::options::persist_options_profile(state);
         crate::util::app_icon::apply(vera_icon);
     }
-    #[cfg(not(target_os = "android"))]
-    let _ = profile;
-    if platform.window.is_visible() == Some(false) {
+    if state.platform.window.is_visible() == Some(false) {
         return;
     }
-    let ra2_dir = platform
+    let ra2_dir = state
+        .platform
         .game_config
         .as_ref()
         .map(|config| config.paths.ra2_dir.as_path());
     if let Some(icon) = crate::app::window_icon::WindowIcon::chosen(vera_icon, ra2_dir) {
-        icon.show_on(&platform.window);
+        icon.show_on(&state.platform.window);
     }
 }
 
@@ -363,23 +262,21 @@ fn moved<T: PartialEq>(opened: Option<T>, now: T) -> Option<T> {
 /// which applies once per visit, that page closes every time the menu does,
 /// and Game Controls' three-step Detail would keep turning its Medium to High.
 fn apply_launcher_parent(
-    platform: &crate::app::PlatformState,
-    match_state: &mut crate::app::match_runtime::state::MatchState,
-    audio: &mut crate::app::audio_runtime::AppAudioRuntime,
-    profile: &mut RetailOptionsProfile,
+    state: &mut AppState,
     packed: LauncherOptionsPacked,
     opened: Option<LauncherOptionsPacked>,
 ) {
     if let Some(detail) = moved(opened.map(|o| o.detail_level), packed.detail_level) {
+        let profile = &mut state.persistence.options_profile;
         let changed = profile.detail_level != detail;
         profile.detail_level = detail;
-        let presentation = &mut match_state.match_presentation;
+        let presentation = &mut state.match_state.match_presentation;
         presentation.in_game_options.detail_level = detail.max(0) as u32;
         // Display4AE450 resamples synchronously, before the next Logic visit
         // can copy a Cell's light into a grapple anim. This local operation
         // never enters Simulation's replay/sync hash.
         if changed {
-            if let Some(runtime) = match_state.sim_runtime.runtime()
+            if let Some(runtime) = state.match_state.sim_runtime.runtime()
                 && let Some(terrain) = runtime.simulation.resolved_terrain()
             {
                 let detail = presentation.in_game_options.detail_level;
@@ -387,10 +284,11 @@ fn apply_launcher_parent(
                     .lighting
                     .set_detail_level(terrain, &runtime.simulation, detail);
             }
-            platform.window.request_redraw();
+            state.platform.window.request_redraw();
         }
     }
-    let presentation = &mut match_state.match_presentation;
+    let profile = &mut state.persistence.options_profile;
+    let presentation = &mut state.match_state.match_presentation;
     if let Some(difficulty) = moved(opened.map(|o| o.difficulty), packed.difficulty) {
         profile.difficulty = difficulty;
     }
@@ -418,17 +316,20 @@ fn apply_launcher_parent(
         presentation.in_game_options.scroll_rate = rate.max(0) as u32;
     }
     if let Some(volume) = moved(opened.map(|o| o.score_volume), packed.score_volume) {
-        set_volume(audio, profile, AudioVolume::Score, volume);
+        state.store_score_volume(volume);
+        state.apply_score_output(volume);
         if volume == 0.0 {
             let now_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
-            audio.queue_then_stop_score_zero(now_ms);
+            state.audio.queue_then_stop_score_zero(now_ms);
         }
     }
     if let Some(volume) = moved(opened.map(|o| o.sound_volume), packed.sound_volume) {
-        set_volume(audio, profile, AudioVolume::Sound, volume);
+        state.store_sound_volume(volume);
+        state.apply_sound_output(volume);
     }
     if let Some(volume) = moved(opened.map(|o| o.voice_volume), packed.voice_volume) {
-        set_volume(audio, profile, AudioVolume::Voice, volume);
+        state.store_voice_volume(volume);
+        state.apply_voice_output(volume);
     }
 }
 
@@ -439,60 +340,31 @@ fn apply_launcher_parent(
 /// applies and destroys the primary before child preparation/route or the one
 /// final write. Keyboard then rebuilds a fresh primary without writing.
 pub(crate) fn dispatch_launcher_parent_result(
-    platform: &mut PlatformState,
-    renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
-    audio: &mut AppAudioRuntime,
-    persistence: &mut PersistenceState,
+    state: &mut AppState,
     dialog: OptionsDialogState,
     result: LauncherParentResult,
     opened: Option<LauncherOptionsPacked>,
 ) {
-    apply_launcher_parent(
-        platform,
-        match_state,
-        audio,
-        &mut persistence.options_profile,
-        dialog.pack(),
-        opened,
-    );
+    apply_launcher_parent(state, dialog.pack(), opened);
     drop(dialog);
     match result {
         LauncherParentResult::Back | LauncherParentResult::Terminal => {
-            super::persist_options_profile(platform, &persistence.options_profile);
+            super::persist_options_profile(state);
         }
         LauncherParentResult::Keyboard => {
             use crate::ui::shell::keyboard::KeyboardParent;
-            crate::app::input::keyboard::open(
-                platform,
-                renderer,
-                frontend,
-                match_state,
-                process_assets,
-                audio,
-                persistence,
-                KeyboardParent::Launcher,
-            );
+            crate::app::input::keyboard::open(state, KeyboardParent::Launcher);
             // Native caller blocks in A3. Our asynchronous child resumes this
             // continuation when it closes (after its teardown slide).
-            if frontend.keyboard_dialog.is_none() {
-                App::open_launcher_options_dialog(
-                    platform,
-                    renderer,
-                    frontend,
-                    process_assets,
-                    audio,
-                    &persistence.options_profile,
-                );
+            if state.frontend.keyboard_dialog.is_none() {
+                App::open_launcher_options_dialog(state);
             }
         }
         // VERA's own. Written first: Use This Mod leaves the game from the
         // Mods page, whose Back builds the parent again.
         LauncherParentResult::Mods => {
-            super::persist_options_profile(platform, &persistence.options_profile);
-            App::open_mods_page(platform.game_config.as_ref(), &renderer.gpu, frontend);
+            super::persist_options_profile(state);
+            App::open_mods_page(state);
         }
     }
 }

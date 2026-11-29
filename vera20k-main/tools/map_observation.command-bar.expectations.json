@@ -2,24 +2,14 @@
   "schema_version": "vera20k.map-observation-expectations.v1",
   "assertions": [
     {
-      "name": "g0 targeted thumb ID",
+      "name": "g0 command_bar.thumb.release.dispatch.key_after",
       "subject": {
         "gesture": 0
       },
       "at_step": 280,
-      "field": "command_bar.gadget_id",
+      "field": "command_bar.thumb.release.dispatch.key_after",
       "op": "eq",
-      "value": 240
-    },
-    {
-      "name": "g0 release fired the thumb",
-      "subject": {
-        "gesture": 0
-      },
-      "at_step": 280,
-      "field": "command_bar.thumb.release.dispatch.fired",
-      "op": "eq",
-      "value": true
+      "value": 33008
     },
     {
       "name": "g0 native required closed outcome",
@@ -62,24 +52,24 @@
       "value": []
     },
     {
-      "name": "g1 targeted thumb ID",
+      "name": "g1 command_bar.thumb.release.dispatch.key_after",
       "subject": {
         "gesture": 1
       },
       "at_step": 350,
-      "field": "command_bar.gadget_id",
+      "field": "command_bar.thumb.release.dispatch.key_after",
       "op": "eq",
-      "value": 241
+      "value": 33009
     },
     {
-      "name": "g1 release fired the thumb",
+      "name": "g1 command_bar.thumb.release.dispatch.action_result",
       "subject": {
         "gesture": 1
       },
       "at_step": 350,
-      "field": "command_bar.thumb.release.dispatch.fired",
+      "field": "command_bar.thumb.release.dispatch.action_result",
       "op": "eq",
-      "value": true
+      "value": 1
     },
     {
       "name": "g1 command_bar.thumb.after.pressed",

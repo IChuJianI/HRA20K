@@ -17,28 +17,13 @@ fn setup_control_at_row(
     use crate::ui::multiplayer_setup::{NEXT_ROWS, PREVIOUS_ROWS, VISIBLE_SETUP_ROWS};
     let pages = crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT / VISIBLE_SETUP_ROWS + 1;
     for _ in 0..pages {
-        if setup::view(
-            &state.renderer,
-            &state.frontend,
-            &state.match_state,
-            &state.process_assets,
-        )
-        .context("setup view")?
-        .first_row
-            == 0
-        {
+        if setup::view(state).context("setup view")?.first_row == 0 {
             break;
         }
         setup_button(state, PREVIOUS_ROWS)?;
     }
     for _ in 0..pages {
-        let view = setup::view(
-            &state.renderer,
-            &state.frontend,
-            &state.match_state,
-            &state.process_assets,
-        )
-        .context("setup view")?;
+        let view = setup::view(state).context("setup view")?;
         if let Some(combo) = view.combos.iter().find(|combo| {
             combo.row as usize == row
                 && combo.visible
@@ -209,8 +194,9 @@ struct AiActivity {
 }
 
 impl AiActivity {
-    fn snapshot(&self, match_state: &MatchState) -> Result<Value> {
-        let runtime = match_state
+    fn snapshot(&self, state: &AppState) -> Result<Value> {
+        let runtime = state
+            .match_state
             .sim_runtime
             .runtime()
             .context("AI diagnostic simulation")?;
@@ -240,7 +226,7 @@ impl AiActivity {
             "iq_production":runtime.resources.rules.general.iq_production,
             "game_mode_nonzero":sim.session().game_mode_nonzero(),"credits":house.economy().credits(),
             "is_defeated":house.is_defeated(),
-            "bases":match_state.session.network_setup().map(|launch|launch.options.bases),
+            "bases":state.match_state.session.network_setup().map(|launch|launch.options.bases),
             "strategy_timer":house.strategy_timer(),
             "activation":saved_house.get("ai_activation"),"base_center":house.base_center(),
             "alternate_base_center":house.alternate_base_center(),
@@ -249,8 +235,9 @@ impl AiActivity {
         )
     }
 
-    fn observe(&mut self, match_state: &MatchState) -> Result<()> {
-        let launch = match_state
+    fn observe(&mut self, state: &AppState) -> Result<()> {
+        let launch = state
+            .match_state
             .session
             .network_setup()
             .context("AI launch roster")?;
@@ -267,7 +254,8 @@ impl AiActivity {
             ai.len() == 1 && ai[0].source_human_index().is_none(),
             "AI acquired a human source"
         );
-        let sim = &match_state
+        let sim = &state
+            .match_state
             .sim_runtime
             .runtime()
             .context("AI live simulation")?
@@ -569,19 +557,13 @@ impl LiveLanCapture {
         let control = setup_control_at_row(state, SetupColumn::Country, usize::from(row))?
             .context("visible local country row")?;
         if self.isolation_start().is_some() {
-            let view = setup::view(
-                &state.renderer,
-                &state.frontend,
-                &state.match_state,
-                &state.process_assets,
-            )
-            .context("isolation setup choices")?;
+            let view = setup::view(state).context("isolation setup choices")?;
             let choices = &view.combo(control).context("local Country combo")?.choices;
             self.setup_catalog = Some(json!({
                 "countries":choices.iter().filter(|choice| choice.value >= 0)
                     .map(|choice| json!({"value":choice.value,"text":choice.text}))
                     .collect::<Vec<_>>(),
-                "colors":crate::app::state::lobby_colors(&state.frontend, &state.match_state),
+                "colors":state.lobby_colors(),
             }));
         }
         setup::apply_action(
@@ -616,7 +598,8 @@ impl LiveLanCapture {
     /// Initial joined setup has neither host metadata nor a canonical roster.
     /// Wait for that admission, including the intended player capacity, before
     /// treating the local combo's available waypoints as authoritative.
-    fn start_selection_admitted(&self, session: &MatchSession) -> bool {
+    fn start_selection_admitted(&self, state: &AppState) -> bool {
+        let session = &state.match_state.session;
         (session.host() || session.network_start_seed().is_some())
             && session
                 .network_map_metadata()
@@ -631,12 +614,16 @@ impl LiveLanCapture {
             })
     }
 
-    fn start_matches(&self, session: &MatchSession, start: Option<u8>) -> bool {
+    fn start_matches(&self, state: &AppState, start: Option<u8>) -> bool {
         start.is_none_or(|start| {
-            session.network_setup().is_some_and(|launch| {
-                launch.local_player().slot.start_position
-                    == crate::skirmish_launch::LaunchStartPosition::Position(start)
-            })
+            state
+                .match_state
+                .session
+                .network_setup()
+                .is_some_and(|launch| {
+                    launch.local_player().slot.start_position
+                        == crate::skirmish_launch::LaunchStartPosition::Position(start)
+                })
         })
     }
 
@@ -684,13 +671,7 @@ impl LiveLanCapture {
         }
         let control = setup_control_at_row(state, SetupColumn::Country, usize::from(row))?
             .context("visible local Side list")?;
-        let view = setup::view(
-            &state.renderer,
-            &state.frontend,
-            &state.match_state,
-            &state.process_assets,
-        )
-        .context("Side list view")?;
+        let view = setup::view(state).context("Side list view")?;
         let value = view
             .combo(control)
             .context("local Side list")?
@@ -742,23 +723,27 @@ impl LiveLanCapture {
     /// has made its choices. The host's Start also waits for the choices this
     /// run makes: battle runs pick Americans for every player, and a run that
     /// fixes starts gives every process its own `--online-start`.
-    fn choices_made(&self, session: &MatchSession, fixed_starts: bool) -> bool {
-        session.network_setup().is_some_and(|launch| {
-            launch.humans.iter().all(|human| {
-                (self.battle.is_none() || !human.slot.country_random)
-                    && (self.isolation_start().is_none()
-                        || (!human.slot.country_random
-                            && human.slot.country
-                                == crate::skirmish_launch::LaunchCountry::America
-                            && !human.slot.color_random
-                            && Some(human.slot.color_index) == human.raw_slot_index))
-                    && (!fixed_starts
-                        || matches!(
-                            human.slot.start_position,
-                            crate::skirmish_launch::LaunchStartPosition::Position(_)
-                        ))
+    fn choices_made(&self, state: &AppState, fixed_starts: bool) -> bool {
+        state
+            .match_state
+            .session
+            .network_setup()
+            .is_some_and(|launch| {
+                launch.humans.iter().all(|human| {
+                    (self.battle.is_none() || !human.slot.country_random)
+                        && (self.isolation_start().is_none()
+                            || (!human.slot.country_random
+                                && human.slot.country
+                                    == crate::skirmish_launch::LaunchCountry::America
+                                && !human.slot.color_random
+                                && Some(human.slot.color_index) == human.raw_slot_index))
+                        && (!fixed_starts
+                            || matches!(
+                                human.slot.start_position,
+                                crate::skirmish_launch::LaunchStartPosition::Position(_)
+                            ))
+                })
             })
-        })
     }
 
     /// Select an authored waypoint through the local human's visible Start
@@ -768,9 +753,7 @@ impl LiveLanCapture {
         let Some(start) = start else {
             return Ok(false);
         };
-        if self.start_matches(&state.match_state.session, Some(start))
-            || !self.start_selection_admitted(&state.match_state.session)
-        {
+        if self.start_matches(state, Some(start)) || !self.start_selection_admitted(state) {
             return Ok(false);
         }
         let row = state
@@ -781,13 +764,7 @@ impl LiveLanCapture {
             .context("local start-choice row")?;
         let control = setup_control_at_row(state, SetupColumn::Start, usize::from(row))?
             .context("visible local Start combo")?;
-        let view = setup::view(
-            &state.renderer,
-            &state.frontend,
-            &state.match_state,
-            &state.process_assets,
-        )
-        .context("start-choice view")?;
+        let view = setup::view(state).context("start-choice view")?;
         let combo = view.combo(control).context("local Start combo")?;
         ensure!(
             view.enabled(control)
@@ -841,7 +818,7 @@ impl LiveLanCapture {
                 .is_some_and(cooperative::CooperativeRun::flags_win)
     }
 
-    pub(super) fn owns_simulation_steps(&self, sim_runtime: &SimHost) -> bool {
+    pub(super) fn owns_simulation_steps(&self, state: &AppState) -> bool {
         // Keep the final observed frame stable during GPU readback. Ordinary
         // App frame pacing and NetworkCommandBoundary own every earlier step,
         // except the co-op win frame's hold.
@@ -849,7 +826,7 @@ impl LiveLanCapture {
             || self
                 .cooperative
                 .as_ref()
-                .is_some_and(|run| run.holds_simulation(sim_runtime))
+                .is_some_and(|run| run.holds_simulation(state))
     }
 
     pub(super) fn after_present(
@@ -859,7 +836,7 @@ impl LiveLanCapture {
         frame: u32,
     ) -> Result<()> {
         if let Some(latency) = self.latency.as_mut() {
-            latency.observe_setup(&state.match_state);
+            latency.observe_setup(state);
         }
         ensure!(
             state.frontend.main_menu_shell_error.is_none(),
@@ -888,7 +865,7 @@ impl LiveLanCapture {
             );
         }
         if rendered == PresentedShell::NetworkSetup {
-            self.observe_map_admission(&state.frontend, &state.match_state.session)?;
+            self.observe_map_admission(state)?;
         }
         if let Some(mut rounds) = self.rounds.take() {
             let controls = rounds.controls(self);
@@ -956,20 +933,14 @@ impl LiveLanCapture {
             Phase::Main
                 if rendered == PresentedShell::MainMenu
                     && steady_main_menu_capture_ready_for(
-                        MainMenuCaptureSnapshot::from_state(
-                            &state.platform,
-                            &state.renderer,
-                            &state.frontend,
-                            &state.match_state,
-                            &state.persistence,
-                        ),
+                        MainMenuCaptureSnapshot::from_state(state),
                         self.latency.is_some(),
                     )? =>
             {
                 // Hidden-window transcript captures suppress physical LAN.
                 // Live captures install the real owner before normal Network
                 // input opens the shell; it retains sockets through gameplay.
-                LanCapture::isolated_root(&state.process_assets)?;
+                LanCapture::isolated_root(state)?;
                 ensure!(
                     state.match_state.lan_service.is_none(),
                     "LAN transport was already installed"
@@ -1002,13 +973,11 @@ impl LiveLanCapture {
                 );
                 self.phase = Phase::Lobby;
             }
-            Phase::Lobby
-                if rendered == PresentedShell::LanLobby && lobby_settled(&state.frontend) =>
-            {
+            Phase::Lobby if rendered == PresentedShell::LanLobby && lobby_settled(state) => {
                 let name = if self.host() { HOST_NAME } else { GUEST_NAME };
                 lobby_click(
                     state,
-                    lobby::layout(&state.renderer.gpu)
+                    lobby::layout(state)
                         .rect(crate::ui::lan_shell::NAME)
                         .unwrap_or_default(),
                 );
@@ -1020,7 +989,7 @@ impl LiveLanCapture {
                 if state.frontend.multiplayer_shell_runtime.lan_observer() {
                     lobby_click(
                         state,
-                        lobby::layout(&state.renderer.gpu)
+                        lobby::layout(state)
                             .rect(crate::ui::lan_shell::OBSERVER_TOGGLE)
                             .unwrap_or_default(),
                     );
@@ -1033,9 +1002,7 @@ impl LiveLanCapture {
                     self.phase = Phase::Discover;
                 }
             }
-            Phase::Discover
-                if rendered == PresentedShell::LanLobby && lobby_settled(&state.frontend) =>
-            {
+            Phase::Discover if rendered == PresentedShell::LanLobby && lobby_settled(state) => {
                 let found = state
                     .frontend
                     .lan
@@ -1048,12 +1015,9 @@ impl LiveLanCapture {
                 if let Some(index) = found {
                     // Index0 is BB's synthetic no-game row. Drive its normal
                     // selection handler, which emits the real query packet.
-                    let layout = lobby::layout(&state.renderer.gpu);
+                    let layout = lobby::layout(state);
                     let lobby_state = &state.frontend.lan.as_ref().context("BB")?.lobby;
-                    let top = lobby::list_top(
-                        &state.frontend.shell_controller,
-                        crate::ui::lan_shell::GAMES,
-                    );
+                    let top = lobby::list_top(state, crate::ui::lan_shell::GAMES);
                     let geometry = vera20k_gui::shell::list::ShellListGeometry::new(
                         layout.rect(crate::ui::lan_shell::GAMES).unwrap_or_default(),
                         lobby_state.game_count(),
@@ -1082,9 +1046,7 @@ impl LiveLanCapture {
                         rounds.prepare_host_map(self, state, rendered, frame, selected.as_deref());
                     self.rounds = Some(rounds);
                     result?
-                } else if rendered == PresentedShell::NetworkSetup
-                    && setup_settled(&state.frontend, true)
-                {
+                } else if rendered == PresentedShell::NetworkSetup && setup_settled(state, true) {
                     self.prepare_host_setup(
                         state,
                         selected.as_deref(),
@@ -1105,8 +1067,7 @@ impl LiveLanCapture {
                 }
             }
             Phase::HostReady
-                if rendered == PresentedShell::NetworkSetup
-                    && setup_settled(&state.frontend, true) =>
+                if rendered == PresentedShell::NetworkSetup && setup_settled(state, true) =>
             {
                 if self.select_start(state, self.isolation_start())? {
                     return Ok(());
@@ -1122,8 +1083,7 @@ impl LiveLanCapture {
                         session.network_player_ready(index)
                             && session.network_map_status(index) == Some(1)
                     })
-                    && self
-                        .choices_made(&state.match_state.session, self.isolation_start().is_some())
+                    && self.choices_made(state, self.isolation_start().is_some())
                     && (!self.waits_for_spectator()
                         || self.guest_watched
                             && launch.humans.iter().all(|human| !human.is_observer()))
@@ -1134,8 +1094,7 @@ impl LiveLanCapture {
                 }
             }
             Phase::GuestSetup
-                if rendered == PresentedShell::NetworkSetup
-                    && setup_settled(&state.frontend, false) =>
+                if rendered == PresentedShell::NetworkSetup && setup_settled(state, false) =>
             {
                 // The guest's game accepts the received options and map by
                 // itself, and again after each host change, so the run stays
@@ -1149,9 +1108,9 @@ impl LiveLanCapture {
                     state.match_state.live_network.is_some(),
                     "loaded LAN match has no real command transport"
                 );
-                self.startup = Some(startup_receipt(&state.frontend.wol, &state.match_state)?);
+                self.startup = Some(startup_receipt(state)?);
                 if let Some(run) = self.cooperative.as_mut() {
-                    run.match_loaded(&state.match_state.session);
+                    run.match_loaded(state);
                 }
                 self.event(
                     frame,
@@ -1174,11 +1133,8 @@ impl LiveLanCapture {
         Ok(())
     }
 
-    fn observe_map_admission(
-        &mut self,
-        frontend: &FrontendState,
-        session: &MatchSession,
-    ) -> Result<()> {
+    fn observe_map_admission(&mut self, state: &AppState) -> Result<()> {
+        let session = &state.match_state.session;
         let Some(launch) = session.network_setup() else {
             return Ok(());
         };
@@ -1200,7 +1156,8 @@ impl LiveLanCapture {
         {
             return Ok(());
         }
-        let protocol = frontend
+        let protocol = state
+            .frontend
             .network_setup_protocol
             .as_ref()
             .context("verified setup protocol")?;
@@ -1209,7 +1166,8 @@ impl LiveLanCapture {
             if session.network_random_map_preview().is_none() {
                 return Ok(());
             }
-            let text = frontend
+            let text = state
+                .frontend
                 .multiplayer_shell_runtime
                 .start_staging()
                 .to_w_text();
@@ -1218,7 +1176,7 @@ impl LiveLanCapture {
                 metadata.player_capacity,
             )?;
             Some(
-                json!({"text":text,"digest":crate::app::shell_network_setup::maps::staging_digest(&frontend.multiplayer_shell_runtime, session),
+                json!({"text":text,"digest":crate::app::shell_network_setup::maps::staging_digest(state),
                 "count":checked.count,"width":checked.width,"height":checked.height}),
             )
         } else {
@@ -1275,15 +1233,7 @@ impl LiveLanCapture {
                     && crate::map::skirmish_scenarios::is_valid_map(map, mode, false)
             })
             .context("retail network map with enough starts")?;
-        setup::commit_map_selection(
-            state.platform.game_config.as_ref(),
-            &mut state.frontend,
-            &mut state.match_state,
-            &state.process_assets,
-            mode_id,
-            map_index,
-            None,
-        )?;
+        setup::commit_map_selection(state, mode_id, map_index, None)?;
         self.select_country(state)?;
         self.open_human_rows(state, ai)
     }
@@ -1322,18 +1272,14 @@ impl LiveLanCapture {
             let Some(control) = setup_control_at_row(state, SetupColumn::Player, row)? else {
                 continue;
             };
-            if setup::view(
-                &state.renderer,
-                &state.frontend,
-                &state.match_state,
-                &state.process_assets,
-            )
-            .and_then(|view| view.combo(control).cloned())
-            .is_some_and(|combo| {
-                combo.visible
-                    && combo.enabled
-                    && combo.choices.iter().any(|choice| choice.value == 2)
-            }) {
+            if setup::view(state)
+                .and_then(|view| view.combo(control).cloned())
+                .is_some_and(|combo| {
+                    combo.visible
+                        && combo.enabled
+                        && combo.choices.iter().any(|choice| choice.value == 2)
+                })
+            {
                 setup::apply_action(state, SetupAction::Select { control, value: 2 });
             }
         }
@@ -1361,10 +1307,7 @@ impl LiveLanCapture {
     ) -> Result<()> {
         if let Some(failure) = self.failure.as_mut().filter(|failure| failure.armed()) {
             if failure.step(state, frame, &mut self.route)? {
-                MoviesCapture::restore_neutral_pointer(
-                    &state.renderer.gpu,
-                    &mut state.match_state.input,
-                );
+                MoviesCapture::restore_neutral_pointer(state);
                 self.phase = Phase::Finished;
             }
             return Ok(());
@@ -1393,10 +1336,7 @@ impl LiveLanCapture {
             if simulation.pending_network_wait() {
                 return Ok(());
             }
-            self.observe_simple_input_applications(
-                &mut state.match_state.match_diagnostics,
-                simulation.session().binary_frame(),
-            )?;
+            self.observe_simple_input_applications(state, simulation.session().binary_frame())?;
         }
         let simulation = &state
             .match_state
@@ -1406,7 +1346,7 @@ impl LiveLanCapture {
             .simulation;
         let committed = simulation.session().binary_frame();
         if let Some(ai) = self.ai.as_mut() {
-            ai.observe(&state.match_state)?;
+            ai.observe(state)?;
         }
         // While a tick holds the world on the simulation thread, `runtime()`
         // is the presentation copy, which holds no objects
@@ -1462,10 +1402,8 @@ impl LiveLanCapture {
             );
         }
         if committed >= required_frames && self.simulation_hashes.is_empty() {
-            self.simulation_hashes = recorded_simulation_hashes(
-                &state.match_state.match_diagnostics,
-                Some(u64::from(required_frames)),
-            )?;
+            self.simulation_hashes =
+                recorded_simulation_hashes(state, Some(u64::from(required_frames)))?;
         }
         let live = state
             .match_state
@@ -1490,10 +1428,7 @@ impl LiveLanCapture {
         }
         if let Some(latency) = self.latency.as_mut() {
             if latency.step(state, required_frames)? {
-                MoviesCapture::restore_neutral_pointer(
-                    &state.renderer.gpu,
-                    &mut state.match_state.input,
-                );
+                MoviesCapture::restore_neutral_pointer(state);
                 self.phase = Phase::Finished;
             }
             return Ok(());
@@ -1520,10 +1455,7 @@ impl LiveLanCapture {
                         .match_state
                         .match_diagnostics
                         .end_command_observation();
-                    MoviesCapture::restore_neutral_pointer(
-                        &state.renderer.gpu,
-                        &mut state.match_state.input,
-                    );
+                    MoviesCapture::restore_neutral_pointer(state);
                     self.phase = Phase::Finished;
                 }
             }
@@ -1540,7 +1472,7 @@ impl LiveLanCapture {
             let battle = self.battle.as_mut().expect("battle target");
             battle.step(state, committed, host, &mut self.actions)?;
             if committed >= required_frames {
-                let missing = battle.missing(&state.match_state.sim_runtime)?;
+                let missing = battle.missing(state)?;
                 ensure!(
                     missing.is_empty(),
                     "Battle opening incomplete: {}; missing {}",
@@ -1559,10 +1491,7 @@ impl LiveLanCapture {
                         .iter()
                         .all(|peer| peer.frame() >= required_frames as i32)
                 {
-                    MoviesCapture::restore_neutral_pointer(
-                        &state.renderer.gpu,
-                        &mut state.match_state.input,
-                    );
+                    MoviesCapture::restore_neutral_pointer(state);
                     self.phase = Phase::Finished;
                 }
             }
@@ -1604,7 +1533,7 @@ impl LiveLanCapture {
                 ensure!(
                     ai.activity.is_some(),
                     "AI House had no observed factory progress or new live entity; snapshot={}",
-                    ai.snapshot(&state.match_state)?
+                    ai.snapshot(state)?
                 );
             }
             ensure!(
@@ -1633,12 +1562,9 @@ impl LiveLanCapture {
                 .match_state
                 .match_diagnostics
                 .end_command_observation();
-            MoviesCapture::restore_neutral_pointer(
-                &state.renderer.gpu,
-                &mut state.match_state.input,
-            );
+            MoviesCapture::restore_neutral_pointer(state);
             if let Some(failure) = self.failure.as_mut() {
-                failure.arm(&state.frontend, &state.match_state, &state.process_assets)?;
+                failure.arm(state)?;
                 self.event(
                     frame,
                     if self.target.desync_failure() {
@@ -1676,10 +1602,14 @@ impl LiveLanCapture {
 
     fn observe_simple_input_applications(
         &mut self,
-        match_diagnostics: &mut MatchDiagnosticsState,
+        state: &mut AppState,
         frame: u32,
     ) -> Result<()> {
-        for execution in match_diagnostics.take_command_observations()? {
+        for execution in state
+            .match_state
+            .match_diagnostics
+            .take_command_observations()?
+        {
             self.observe_simple_input_application(frame, execution)?;
         }
         if self.ai.is_some() {
@@ -1805,51 +1735,44 @@ impl LiveLanCapture {
             .map(|failure| format!("online latency measurement incomplete in {failure}"))
     }
 
-    pub(super) fn receipt(
-        &self,
-        frontend: &FrontendState,
-        match_state: &MatchState,
-    ) -> Result<Value> {
+    pub(super) fn receipt(&self, state: &AppState) -> Result<Value> {
         if let Some(run) = &self.cooperative {
             if let Some(online) = &self.rounds {
                 return Ok(json!({"target":format!("{:?}",self.target),
                     "service_boundary":"two independent App processes; normal WOL UI, deployed HTTPS lobby, authenticated UDP relay; ordinary frame boundary",
                     "scope":"online Cooperative: C0 campaign in the room's options, the first stage won on both, BC6 Continue, the kept room on the next stage and its loading over the relay; bounded runtime validation, not native parity",
                     "process_id":std::process::id(),"startup":self.startup,
-                    "online":online.cooperative_receipt(),"cooperative":run.receipt(&frontend.screen, &match_state.sim_runtime)?}));
+                    "online":online.cooperative_receipt(),"cooperative":run.receipt(state)?}));
             }
             return Ok(json!({"target":format!("{:?}",self.target),
                 "service_boundary":"two independent App processes; real UDP/global/private queues; ordinary frame boundary",
                 "scope":"LAN Cooperative: C0 campaign, B6 Observe by both, BC6 records and the retried mission's loading over real UDP; bounded runtime validation, not native parity",
                 "process_id":std::process::id(),"startup":self.startup,"route":self.route,
-                "cooperative":run.receipt(&frontend.screen, &match_state.sim_runtime)?}));
+                "cooperative":run.receipt(state)?}));
         }
         if let Some(online) = &self.rounds {
-            return online.receipt(&match_state.live_network);
+            return online.receipt(state);
         }
-        self.round_receipt(frontend, match_state)
+        self.round_receipt(state)
     }
 
-    fn round_receipt(&self, frontend: &FrontendState, match_state: &MatchState) -> Result<Value> {
+    fn round_receipt(&self, state: &AppState) -> Result<Value> {
         ensure!(self.ready(), "live LAN capture has not finished");
-        self.observed_receipt(frontend, match_state)
+        self.observed_receipt(state)
     }
 
-    fn observed_receipt(
-        &self,
-        frontend: &FrontendState,
-        match_state: &MatchState,
-    ) -> Result<Value> {
+    fn observed_receipt(&self, state: &AppState) -> Result<Value> {
         ensure!(
             !self.simulation_hashes.is_empty(),
             "live capture has no recorded simulation hashes"
         );
-        let sim = &match_state
+        let sim = &state
+            .match_state
             .sim_runtime
             .runtime()
             .context("simulation")?
             .simulation;
-        let live = match_state.live_network.as_ref();
+        let live = state.match_state.live_network.as_ref();
         ensure!(
             live.is_some()
                 || self
@@ -1864,7 +1787,7 @@ impl LiveLanCapture {
             "participant_count":self.startup.as_ref().and_then(|startup|startup["sources"].as_array()).map_or(self.expected_players,Vec::len),
             "configured_participant_count":self.expected_players,"active_participant_count":live.map(|live|live.peers().len()+1),"cpu_count":usize::from(self.ai.is_some()),
             "active_mobile_count":sim.entities().values_sorted().filter(|entity|entity.is_alive() && !entity.in_limbo() && matches!(entity.category(),crate::map::entities::EntityCategory::Infantry | crate::map::entities::EntityCategory::Unit)).count(),
-            "required_frames":self.required_frames(),"battle":self.battle.as_ref().map(|battle| battle.receipt(frontend, match_state)).transpose()?,
+            "required_frames":self.required_frames(),"battle":self.battle.as_ref().map(|battle| battle.receipt(state)).transpose()?,
             "failure":self.failure.as_ref().map(|failure| failure.receipt()),"mass_input":self.mass.as_ref().map(mass::MassInput::receipt),
             "ai_activity":self.ai.as_ref().map(AiActivity::receipt).transpose()?,
             "solo_ai_input_bound_native_frames":self.ai.as_ref().map(|_| SOLO_AI_INPUT_BOUND_FRAMES),
@@ -1878,7 +1801,7 @@ impl LiveLanCapture {
             "mobile_objects":sim.entities().values_sorted().filter(|entity| matches!(entity.category(), crate::map::entities::EntityCategory::Infantry | crate::map::entities::EntityCategory::Unit)).map(|entity| json!({"id":entity.stable_id(),"owner":sim.interner().resolve(entity.owner()),"position":entity.position,"alive":entity.is_alive()})).collect::<Vec<_>>() });
         receipt["latency"] = json!(self.latency.as_ref().map(latency::LatencyCapture::receipt));
         receipt["setup_catalog"] = json!(self.setup_catalog);
-        receipt["gameplay_rules"] = json!(match_state.sim_runtime.runtime().map(|runtime| {
+        receipt["gameplay_rules"] = json!(state.match_state.sim_runtime.runtime().map(|runtime| {
             let rules = &runtime.resources.rules;
             json!({"tiberium_types":rules.tiberium_types.len(),
                 "countries":rules.cooperative_country_candidates().map(|(id,_)|id).collect::<Vec<_>>(),
@@ -1894,33 +1817,30 @@ fn click_main_menu(
     state: &mut AppState,
     control: crate::ui::main_menu_shell::MainMenuControlId,
 ) -> Result<()> {
-    let layout = crate::app::frontend::shell_layout::main_menu_layout(&state.renderer.gpu);
+    let layout = crate::app::frontend::shell_layout::main_menu_layout(state);
     let rect = layout
         .buttons
         .iter()
         .find(|button| button.id == control)
         .context("rendered multiplayer main-menu button")?
         .rect;
-    set_window_pointer_to_rect_center(
-        &state.renderer,
-        &state.frontend.screen,
-        &mut state.match_state.input,
-        rect,
-    );
+    set_window_pointer_to_rect_center(state, rect);
     App::handle_main_menu_shell_mouse(state, None);
     App::handle_main_menu_shell_mouse(state, Some(true));
     App::handle_main_menu_shell_mouse(state, Some(false));
-    MoviesCapture::restore_neutral_pointer(&state.renderer.gpu, &mut state.match_state.input);
+    MoviesCapture::restore_neutral_pointer(state);
     Ok(())
 }
 
 /// Read committed observations from the one diagnostic replay owner. This
 /// capture neither computes another hash nor admits command journals as state.
 fn recorded_simulation_hashes(
-    match_diagnostics: &MatchDiagnosticsState,
+    state: &AppState,
     through_tick: Option<u64>,
 ) -> Result<Vec<(u64, u64)>> {
-    let replay = match_diagnostics
+    let replay = state
+        .match_state
+        .match_diagnostics
         .replay_log
         .as_ref()
         .context("running match diagnostic replay")?;
@@ -1934,8 +1854,9 @@ fn recorded_simulation_hashes(
     Ok(hashes)
 }
 
-fn terminal_simulation_receipt(match_state: &MatchState) -> Result<Value> {
-    let sim = &match_state
+fn terminal_simulation_receipt(state: &AppState) -> Result<Value> {
+    let sim = &state
+        .match_state
         .sim_runtime
         .runtime()
         .context("terminal simulation")?
@@ -1944,7 +1865,7 @@ fn terminal_simulation_receipt(match_state: &MatchState) -> Result<Value> {
         sim.terminal_score_snapshot().is_some(),
         "multiplayer result has no terminal score snapshot"
     );
-    let hashes = recorded_simulation_hashes(&match_state.match_diagnostics, None)?;
+    let hashes = recorded_simulation_hashes(state, None)?;
     let (tick, hash) = hashes.last().copied().context("terminal replay hash")?;
     ensure!(
         tick == sim.session().tick(),
@@ -1957,8 +1878,12 @@ fn terminal_simulation_receipt(match_state: &MatchState) -> Result<Value> {
     )
 }
 
-fn local_owner(session: &MatchSession) -> Result<String> {
-    let launch = session.network_setup().context("network setup")?;
+fn local_owner(state: &AppState) -> Result<String> {
+    let launch = state
+        .match_state
+        .session
+        .network_setup()
+        .context("network setup")?;
     crate::sim::scenario_bootstrap::normalized_launch_slots(launch)
         .into_iter()
         .find(|slot| slot.is_controlled_by(launch.local_player_index))
@@ -1968,16 +1893,17 @@ fn local_owner(session: &MatchSession) -> Result<String> {
 
 /// Source membership is the frozen launch; House IDs come only from the
 /// constructed world, never a previous resident runtime.
-fn startup_receipt(wol: &Option<WolVisit>, match_state: &MatchState) -> Result<Value> {
-    let session = &match_state.session;
+fn startup_receipt(state: &AppState) -> Result<Value> {
+    let session = &state.match_state.session;
     let launch = session.network_setup().context("network setup")?;
-    let sim = &match_state
+    let sim = &state
+        .match_state
         .sim_runtime
         .runtime()
         .context("simulation")?
         .simulation;
     Ok(json!({
-        "match_id":crate::app::shell_wol::online_match_id(wol.as_ref()),
+        "match_id":crate::app::shell_wol::online_match_id(state),
         "seed":session.network_start_seed(),
         "map":launch.selected_map_file,
         "max_ahead":session.network_max_ahead_frames(),

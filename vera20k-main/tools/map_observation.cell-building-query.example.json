@@ -265,12 +265,11 @@
       }
     },
     {
-      "issue_after_step": 7379,
+      "issue_after_step": 7380,
       "owner": "VERA-OBSERVER",
       "payload": {
-        "Select": {
-          "entity_ids": [{"owner": "VERA-OBSERVER", "type_id": "AMCV"}],
-          "additive": false
+        "DeployMcv": {
+          "entity_id": 1737
         }
       }
     },
@@ -279,29 +278,21 @@
       "owner": "VERA-OBSERVER",
       "payload": {
         "Move": {
-          "entity_id": {
-            "owner": "VERA-OBSERVER",
-            "type_id": "AMCV"
-          },
+          "entity_id": 1737,
           "target_rx": 41,
           "target_ry": 97
         }
       }
     },
     {
-      "issue_after_step": 8399,
+      "issue_after_step": 8400,
       "owner": "VERA-OBSERVER",
       "payload": {
-        "Select": {
-          "entity_ids": [{"owner": "VERA-OBSERVER", "type_id": "AMCV"}],
-          "additive": false
+        "DeployMcv": {
+          "entity_id": 1737
         }
       }
     }
-  ],
-  "gestures": [
-    {"issue_after_step": 7380, "gesture": {"kind": "key", "key": "D"}},
-    {"issue_after_step": 8400, "gesture": {"kind": "key", "key": "D"}}
   ],
   "observe_owners": [
     "VERA-OBSERVER"
@@ -310,10 +301,25 @@
     35,
     94
   ],
+  "terrain_cells": [
+    [
+      27,
+      92
+    ],
+    [
+      27,
+      93
+    ],
+    [
+      28,
+      93
+    ]
+  ],
   "observe_types": [
     "AMCV",
     "GACNST",
-    "GAWEAP"
+    "GAWEAP",
+    "GADEPT"
   ],
   "cursor_position": [
     700,

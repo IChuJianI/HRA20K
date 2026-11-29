@@ -11,7 +11,6 @@ use crate::rules::object_type::ObjectType;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::game_entity::GameEntity;
-use crate::sim::intern::InternedId;
 use crate::sim::mission::authority::LiveReadyInputProvider;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement;
@@ -19,7 +18,6 @@ use crate::sim::movement::ScatterFlags;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::Simulation;
-use crate::sim::world::owner_is_human;
 
 /// Unit+0x68C, the runtime Deploy continuation (not the type's
 /// DeployToFire). `UnitClass::Deploy @ 0x007393C0` raises it when the unit
@@ -116,14 +114,11 @@ fn deploys_into_build_const(sim: &Simulation, entity: &GameEntity, rules: &RuleS
 
 /// The owner's AutoBaseBuilding latch (House+0x1F3) and that no human
 /// controls it (`IsControlledByHuman 0x0050B730`).
-///
-/// VERA: false while a Wasm module claims the house's `Production` (RFC 0001
-/// 6i, `sim::ext_modules::claims`): the module deploys the MCV by order.
 fn owner_builds_its_own_base(sim: &Simulation, entity: &GameEntity) -> bool {
     sim.houses.get(&entity.owner()).is_some_and(|house| {
         house.ai_activation().auto_base_building
             && !house.is_controlled_by_human(sim.session.rule_policy())
-    }) && !sim.module_claims(entity.owner(), vera20k_wasm_ext::DOMAIN_PRODUCTION)
+    })
 }
 
 /// `UnitClass::AI @ 0x007363DE..0x0073645B`, just before the Ready/Commence
@@ -161,7 +156,7 @@ pub(crate) fn hunt_deploys(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
     deploys_into(sim, entity, rules).is_some_and(|yard| {
         yard.build_const_eligible()
             || entity.attack_target.target().is_some()
-            || owner_is_human(&sim.session, &sim.houses, entity.owner())
+            || sim.owner_is_human(entity.owner())
     })
 }
 
@@ -291,7 +286,7 @@ pub(crate) fn try_to_deploy(
     // 0x00739372..0x00739394: vt+0x174 Scatter(&ZeroCoord, 0, 0), the Unit
     // receiver's null arm.
     if !has_destination(sim)
-        && !owner_is_human(&sim.session, &sim.houses, owner)
+        && !sim.owner_is_human(owner)
         && let Err(cause) = sim.scatter(
             id,
             None,
@@ -330,31 +325,6 @@ pub(crate) fn is_mcv(sim: &Simulation, entity: &GameEntity, rules: &RuleSet) -> 
                     && obj.passengers == 0
                     && !obj.harvester
             })
-}
-
-/// VERA (RFC 0001 6i): when a Wasm module claims house `owner`'s
-/// `Production`, each of its Construction Yard makers the house AI sent to
-/// Hunt ([`ai_queue_hunt`], current or queued) queues Guard instead, so the
-/// Hunt's deploy arm ([`mission_hunt_deploy`]) does not deploy it: the
-/// module deploys it by order.
-pub(crate) fn yield_base_hunts(sim: &mut Simulation, owner: InternedId, rules: &RuleSet) {
-    let hunt = MissionId::from_known(MissionType::Hunt);
-    let hunting: Vec<u64> = sim
-        .substrate
-        .entities
-        .owned_ids(owner, EntityCategory::Unit)
-        .iter()
-        .copied()
-        .filter(|&id| {
-            sim.substrate.entities.get(id).is_some_and(|entity| {
-                (entity.mission.current() == hunt || entity.mission.queued() == hunt)
-                    && deploys_into_build_const(sim, entity, rules)
-            })
-        })
-        .collect();
-    for id in hunting {
-        queue_guard(sim, id, rules);
-    }
 }
 
 pub(crate) fn queue_guard(sim: &mut Simulation, id: u64, rules: &RuleSet) {
@@ -472,14 +442,11 @@ pub(crate) fn finish_initial_attempt(sim: &mut Simulation, id: u64, rules: &Rule
                 .mission
                 .set_handler_state(2);
         } else {
-            // VERA: not for a house whose `Production` a Wasm module claimed
-            // (RFC 0001 6i): its MCV guards and deploys again by order.
             let hunt = sim
                 .houses
                 .get(&e.owner())
                 .is_some_and(|house| !house.is_controlled_by_human(sim.session.rule_policy()))
-                && sim.session.rule_policy().uses_managed_ai_base()
-                && !sim.module_claims(e.owner(), vera20k_wasm_ext::DOMAIN_PRODUCTION);
+                && sim.session.rule_policy().uses_managed_ai_base();
             queue(
                 sim,
                 id,

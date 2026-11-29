@@ -7,11 +7,7 @@
 use super::world_fire::{object_get_coords, retaliation_reaches};
 use super::*;
 use crate::rules::ruleset::SoundName;
-use crate::sim::ext_modules::modifiers::Immunity::Radiation;
 use crate::sim::movement::{DamageRetaliation, ScatterFlags};
-use crate::sim::world::cell_grid;
-use crate::sim::world::entity_object_type;
-use crate::sim::world::owner_is_human;
 use crate::sim::world::techno_ai_cloak::emit_configured_cloak_sound;
 use crate::sim::world::{FrameEffects, Simulation};
 
@@ -21,16 +17,454 @@ mod area_rocker;
 #[path = "building_hit_fire.rs"]
 mod building_hit_fire;
 
-#[path = "web_burst.rs"]
-mod web_burst;
+/// FootClass::AI `0x004DA554..0x004DA635`: after the whole Techno AI and
+/// before locomotor Process, read this Foot's current cell and synchronously
+/// enter its concrete ReceiveDamage. Unit/Infantry/Aircraft call Foot at
+/// `0x0073647B` / `0x0051BC9F` / `0x00414DA3`; buildings never reach it.
+/// Numeric/receiver controls: `tools/spatial_oracle/radiation_damage_boundary`.
+///
+/// With the Phobos capability the cell's per-site levels group by bound
+/// radiation type, as native groups `CellExt::RadLevels` by `RadTypeClass*`:
+/// each type's sites sort by level descending, the summed level caps at the
+/// type's `RadLevelMax`, and each site commits `min(level, remain) ×
+/// RadLevelFactor` through the type's own `RadSiteWarhead`. A commit that
+/// kills the target ends the whole loop, as native's `ApplyRadiationDamage`
+/// returning false does.
+pub(crate) fn apply_foot_radiation(
+    world: &mut Simulation,
+    rules: &RuleSet,
+    stable_id: u64,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: &mut FrameEffects<'_>,
+) -> Option<crate::sim::world::damage_consequences::DamageCommitReceipt> {
+    if !radiation_enabled(world) {
+        return None;
+    }
+    if !radiation_delay_admits(world, rules) {
+        return None;
+    }
+    let entity = world.substrate.entities.get(stable_id)?;
+    // Ares 3.0 FootClass_Update_RadImmune (10049490, hook 0x4DA584): the
+    // rank's RADIMMUNE skips the whole radiation block.
+    let rad_immune = rules.ares()
+        && world
+            .interner
+            .object_type(entity.type_ref(), rules)
+            .and_then(|object| object.promotion_abilities())
+            .is_some_and(|abilities| abilities.rad_immune(entity.veterancy.raw()));
+    if !matches!(
+        entity.category(),
+        EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
+    ) || !entity.lifecycle.object_alive()
+        || rad_immune
+        || entity.mover_facts.immune_to_radiation()
+        || crate::sim::movement::air_movement::is_high_flying(
+            entity,
+            world.resolved_terrain.as_ref(),
+            Some((rules, &world.interner)),
+        )
+        || entity.lifecycle.in_limbo()
+    {
+        return None;
+    }
+    let cell = foot_radiation_cell(world, stable_id)?;
+    #[cfg(not(feature = "phobos"))]
+    {
+        let crate::sim::cell_rect::CellRef::Real(cell) = cell else {
+            return None;
+        };
+        // FootClass::AI @ 0x004DA5EB..0x004DA629 reads the retained
+        // Cell487CB0 total once and makes one direct receiver call. Site
+        // membership is irrelevant, including residual F0 after site deletion.
+        let level = cell_radiation_level(world, rules, cell);
+        if level <= 0 {
+            return None;
+        }
+        let warhead = rules.radiation_site_warhead()?;
+        // Interned here, not at rules load: interned ids are saved and
+        // hashed, and take the order of their first use.
+        let warhead_id = world.interner.intern(&warhead.id);
+        let receiver = EntityDamageEvent::direct_receiver(
+            stable_id,
+            scale_rad_level(level, rules.radiation.level_factor),
+            0,
+            RAD_NO_ATTACKER,
+            None,
+            warhead_id,
+            ReceiverCallFlags {
+                ignore_defenses: false,
+                arg6: true,
+            },
+        );
+        return Some(world.commit_direct_damage_receiver(
+            rules,
+            overlay_registry,
+            receiver,
+            effects,
+        ));
+    }
+    #[cfg(feature = "phobos")]
+    {
+        // Group the cell's per-site levels by bound radiation type. A type whose
+        // warhead does not resolve contributes nothing, as native's
+        // `!GetWarhead()` skip does.
+        let mut groups: Vec<(
+            Option<String>,
+            crate::rules::phobos_radiation::EffectiveRadiation<'_>,
+            Vec<((u16, u16), f64)>,
+        )> = Vec::new();
+        if let crate::sim::cell_rect::CellRef::Real(cell) = cell {
+            for (site_center, level) in world.radiation.cell_site_levels((cell.rx, cell.ry)) {
+                if !(level > 0.0) {
+                    continue;
+                }
+                let Some(site) = world.radiation.site_at(site_center) else {
+                    continue;
+                };
+                let effective =
+                    crate::rules::phobos_radiation::effective_radiation(rules, site.rad_type());
+                if rules.warhead(effective.site_warhead).is_none() {
+                    continue;
+                }
+                #[cfg(feature = "phobos")]
+                {
+                    if !rules.radiation.use_global_rad_application_delay
+                        && (effective.application_delay <= 0
+                            || !world
+                                .session
+                                .binary_frame()
+                                .is_multiple_of(effective.application_delay as u32))
+                    {
+                        continue;
+                    }
+                }
+                let bound = site.rad_type().map(str::to_owned);
+                if let Some(group) = groups
+                    .iter_mut()
+                    .find(|(name, _, _)| name.as_deref() == bound.as_deref())
+                {
+                    group.2.push((site_center, level));
+                } else {
+                    groups.push((bound, effective, vec![(site_center, level)]));
+                }
+            }
+        }
+        // Foot4DA5FA..4DA60A multiplies the clamped integer by the stored double
+        // factor under PC53/chop, then calls Math::ftol before its direct receiver.
+        let mut last_receipt = None;
+        'groups: for (_, effective, mut sites) in groups {
+            // Native stable-sorts each type's sites by level, descending.
+            sites.sort_by(|left, right| {
+                right
+                    .1
+                    .partial_cmp(&left.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut level_sum = 0_i32;
+            for (site_center, level) in sites {
+                let remain = effective.level_max - level_sum;
+                let (level, damage) = rad_damage(level, remain, effective.level_factor);
+                let Some(warhead) = rules.warhead(effective.site_warhead) else {
+                    continue;
+                };
+                let warhead_id = world.interner.intern(&warhead.id);
+                // Phobos keeps the round's firing house and invoker on the site
+                // when the bound type asks for them (`RadHasOwner`,
+                // `RadHasInvoker`); the receiver call then carries them.
+                let (attacker, source_house) =
+                    world
+                        .radiation
+                        .site_at(site_center)
+                        .map_or((RAD_NO_ATTACKER, None), |site| {
+                            (
+                                site.invoker().unwrap_or(RAD_NO_ATTACKER),
+                                site.firing_house(),
+                            )
+                        });
+                // Phobos `RadSiteWarhead.Detonate`: the site detonates its warhead
+                // at the target instead of calling the receiver directly.
+                // `.Detonate.Full` additionally runs the ordinary detonation tail
+                // (the anim and flash `WarheadTypeExt::DetonateAt` reaches through
+                // `BulletExt::Detonate`); the plain form is the bare area call that
+                // `DamageAreaWithTarget` makes.
+                #[cfg(feature = "phobos")]
+                let detonate = effective.site_warhead_detonate;
+                #[cfg(not(feature = "phobos"))]
+                let detonate = false;
+                if detonate {
+                    let Some(coord) = object_get_coords(world, stable_id) else {
+                        continue;
+                    };
+                    let impact = ProjectileCoord::new(coord.x, coord.y, coord.z);
+                    let receipt = apply_area_damage(
+                        world,
+                        rules,
+                        overlay_registry,
+                        impact,
+                        damage,
+                        warhead,
+                        true,
+                        (attacker, source_house, warhead_id),
+                        effects,
+                    );
+                    #[cfg(not(feature = "phobos"))]
+                    let _ = receipt;
+                    #[cfg(feature = "phobos")]
+                    if effective.site_warhead_detonate_full {
+                        // `BulletExt::Detonate` reaches the same
+                        // `BulletClass_Logics_DamageAnimSelected` (`0x469C46`)
+                        // creation tail as a fired Bullet; its default bullet
+                        // type is not Inviso and the RadInvoker is the owner.
+                        // The fake Bullet's DamageArea is the call just made,
+                        // so its receipt gates the land check and the Iron
+                        // Curtain substitution exactly as the Bullet path.
+                        let ignore_units = warhead
+                            .phobos_anim
+                            .conventional_ignore_units(&rules.phobos_warhead_anim);
+                        let land = crate::sim::combat::detonation_anim::bullet_land(
+                            world,
+                            rules,
+                            impact,
+                            false,
+                            receipt.area_result == AreaDamageResult::ReceiverDispatched,
+                            ignore_units,
+                        );
+                        let selection = crate::sim::combat::detonation_anim::select_with_context(
+                            world,
+                            rules,
+                            warhead,
+                            damage,
+                            land,
+                            impact,
+                            receipt.crit_active,
+                        );
+                        if receipt.area_result == AreaDamageResult::IronCurtain {
+                            if !rules.general.weapon_nullify_anim.is_empty() {
+                                let type_id =
+                                    world.interner.intern(&rules.general.weapon_nullify_anim);
+                                let effect = crate::sim::combat::detonation_anim::placed_effect(
+                                    type_id, impact,
+                                );
+                                crate::sim::world::damage_consequences::admit_explosion_effect(
+                                    world, rules, effect,
+                                );
+                            }
+                        } else if let Some(selection) = selection {
+                            for effect in crate::sim::combat::detonation_anim::bullet_effects(
+                                world,
+                                rules,
+                                warhead,
+                                warhead_id,
+                                selection,
+                                false,
+                                impact,
+                                attacker,
+                                receipt.crit_active,
+                                source_house,
+                            ) {
+                                crate::sim::world::damage_consequences::admit_explosion_effect(
+                                    world, rules, effect,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let receiver = EntityDamageEvent::direct_receiver(
+                        stable_id,
+                        damage,
+                        0,
+                        attacker,
+                        source_house,
+                        warhead_id,
+                        ReceiverCallFlags {
+                            ignore_defenses: false,
+                            arg6: true,
+                        },
+                    );
+                    // Native calls the concrete receiver directly: Apply_area_damage's
+                    // marked/positive-health gates must not suppress this Foot call.
+                    last_receipt = Some(world.commit_direct_damage_receiver(
+                        rules,
+                        overlay_registry,
+                        receiver,
+                        effects,
+                    ));
+                }
+                if !world
+                    .substrate
+                    .entities
+                    .get(stable_id)
+                    .is_some_and(|entity| entity.lifecycle.object_alive())
+                {
+                    break 'groups;
+                }
+                if level >= remain {
+                    break;
+                }
+                level_sum += level;
+            }
+        }
+        last_receipt
+    }
+}
 
-#[path = "receiver_radiation.rs"]
-mod receiver_radiation;
+/// `min(level, remain) * RadLevelFactor` with the native clamp and masked
+/// double-to-int conversions. The Foot loop (`0x004DA5FA`) and the building
+/// loop (`0x0043FB23`) scale a cell's summed level the same way.
 #[cfg(feature = "phobos")]
-pub(crate) use receiver_radiation::apply_building_radiation;
-pub(crate) use receiver_radiation::apply_foot_radiation;
-#[cfg(not(feature = "phobos"))]
-pub(crate) use receiver_radiation::radiation_reaches_foot;
+fn rad_damage(level: f64, remain: i32, factor: f64) -> (i32, i32) {
+    let level = crate::sim::radiation::clamp_level(level, remain);
+    (level, scale_rad_level(level, factor))
+}
+
+/// FootClass::AI @ 0x004DA5FA..0x004DA60A scales the converted cell
+/// level before its direct ReceiveDamage call. Phobos shares this arithmetic.
+fn scale_rad_level(level: i32, factor: f64) -> i32 {
+    use crate::util::native_x87::{MaskedX87Chop53 as X87, NativeF64Bits};
+    X87::ftol_i32_low_masked(X87::mul(
+        X87::load_i32(level),
+        X87::load_f64(NativeF64Bits::from_bits(factor.to_bits())),
+    ))
+}
+
+/// Phobos `BuildingClass_AI_Radiation @ 0x0043FB23`, the branch that follows
+/// the operational edge sample at `0x0043FB20` and runs for every live
+/// building each frame: each foundation cell's sites group by bound type,
+/// each type clamps its summed level at `RadLevelMax` and applies its
+/// `RadLevelFactor` through its own `RadSiteWarhead`. Retail has no such path
+/// (Phobos labels it "Too OP"), so a build without the capability keeps
+/// buildings immune.
+///
+/// `RadBuildingDamageMaxCount` is read and retained: Phobos' hook tests a
+/// per-site counter it never increments, so the key has no observable effect
+/// there and none here.
+#[cfg(feature = "phobos")]
+pub(crate) fn apply_building_radiation(
+    world: &mut Simulation,
+    rules: &RuleSet,
+    stable_id: u64,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: &mut FrameEffects<'_>,
+) -> Option<crate::sim::world::damage_consequences::DamageCommitReceipt> {
+    if !radiation_enabled(world) {
+        return None;
+    }
+    let (origin, foundation, exempt) = {
+        let entity = world.substrate.entities.get(stable_id)?;
+        if entity.category() != EntityCategory::Structure
+            || !entity.lifecycle.object_alive()
+            || entity.lifecycle.in_limbo()
+            || entity.is_warped_out()
+            || entity.ai_frozen()
+        {
+            return None;
+        }
+        let object = world.object_type(entity.type_ref(), rules)?;
+        (
+            (entity.position.rx(), entity.position.ry()),
+            &object.foundation,
+            object.immune_to_radiation,
+        )
+    };
+    if exempt {
+        return None;
+    }
+    let frame = world.session.binary_frame();
+    // The shared gate is the building-specific delay; native's `delay == 0`
+    // leaves buildings untouched even on a boundary frame.
+    if rules.radiation.use_global_rad_application_delay {
+        let delay = rules.radiation.application_delay_building;
+        if delay <= 0 || !frame.is_multiple_of(delay as u32) {
+            return None;
+        }
+    }
+    let mut last_receipt = None;
+    'cells: for cell in crate::sim::crew_survival::foundation_cells(origin.0, origin.1, foundation)
+    {
+        let mut groups: Vec<(
+            Option<String>,
+            crate::rules::phobos_radiation::EffectiveRadiation<'_>,
+            Vec<((u16, u16), f64)>,
+        )> = Vec::new();
+        for (site_center, level) in world.radiation.cell_site_levels(cell) {
+            if !(level > 0.0) {
+                continue;
+            }
+            let Some(site) = world.radiation.site_at(site_center) else {
+                continue;
+            };
+            let effective =
+                crate::rules::phobos_radiation::effective_radiation(rules, site.rad_type());
+            if rules.warhead(effective.site_warhead).is_none() {
+                continue;
+            }
+            if !rules.radiation.use_global_rad_application_delay {
+                let delay = effective.application_delay_building;
+                if delay <= 0 || !frame.is_multiple_of(delay as u32) {
+                    continue;
+                }
+            }
+            let bound = site.rad_type().map(str::to_owned);
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|(name, _, _)| name.as_deref() == bound.as_deref())
+            {
+                group.2.push((site_center, level));
+            } else {
+                groups.push((bound, effective, vec![(site_center, level)]));
+            }
+        }
+        for (_, effective, mut sites) in groups {
+            // Native stable-sorts each type's sites by level, descending.
+            sites.sort_by(|left, right| {
+                right
+                    .1
+                    .partial_cmp(&left.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut level_sum = 0_i32;
+            for (_, level) in sites {
+                let remain = effective.level_max - level_sum;
+                let (level, damage) = rad_damage(level, remain, effective.level_factor);
+                let Some(warhead) = rules.warhead(effective.site_warhead) else {
+                    continue;
+                };
+                let warhead_id = world.interner.intern(&warhead.id);
+                let receiver = EntityDamageEvent::direct_receiver(
+                    stable_id,
+                    damage,
+                    0,
+                    RAD_NO_ATTACKER,
+                    None,
+                    warhead_id,
+                    ReceiverCallFlags {
+                        ignore_defenses: false,
+                        arg6: true,
+                    },
+                );
+                last_receipt = Some(world.commit_direct_damage_receiver(
+                    rules,
+                    overlay_registry,
+                    receiver,
+                    effects,
+                ));
+                if !world
+                    .substrate
+                    .entities
+                    .get(stable_id)
+                    .is_some_and(|entity| entity.lifecycle.object_alive())
+                {
+                    break 'cells;
+                }
+                if level >= remain {
+                    break;
+                }
+                level_sum += level;
+            }
+        }
+    }
+    last_receipt
+}
 
 fn respond_to_base_attack(
     world: &mut Simulation,
@@ -164,7 +598,7 @@ pub(crate) fn collect_area(
             .cell_target_detaches
             .append(&mut cliff_effects.cell_target_detaches);
     }
-    for (dx, dy) in cell_spread::area_damage_cells(warhead.cell_spread_f64, rules.ares()) {
+    for &(dx, dy) in cell_spread::area_damage_cells(warhead.cell_spread_f64, rules.ares()).iter() {
         // Ares 3.0 DamageArea_ChainReaction (10051000, hook 0x48964F): the
         // cell's CellChainReact precedes its Reduce_Tiberium (the prelude).
         if rules.ares() {
@@ -1072,28 +1506,6 @@ fn commit_entity(
             &world.interner,
             world.resolved_terrain.as_ref(),
         );
-        // Firestorm 2.0 `InfantryClass::Take_Damage` 0x004D2380: after the
-        // prone head, a Webby warhead webs the man and zeroes the damage, and
-        // the zero-damage receivers below it return at once (`0x004D24D4`).
-        if let Some(web) = world
-            .interner
-            .warhead_type(prepared_event.warhead_ref, rules)
-            .and_then(|warhead| warhead.webby())
-            .copied()
-        {
-            if world.infantry_take_web(target_id, &web, rules, run.effects()) {
-                caller_damage.write(world, rules, 0);
-                break 'receiver;
-            }
-            // The zero hits a web gives everything else do nothing in
-            // Firestorm: `TechnoClass::Take_Damage` skips its defence math
-            // for damage not above 0 (`0x006325D6`) and `ObjectClass::
-            // Take_Damage` returns at once for 0 (`0x00585EE4`). gamemd's
-            // receiver below would floor it to 1 (`0x007019D8`).
-            if prepared_event.damage == 0 {
-                break 'receiver;
-            }
-        }
         let event = &prepared_event;
         caller_damage.write(world, rules, event.damage);
         // FootClass::ReceiveDamage 0x004D7330..0x004D7413 runs its parasite
@@ -1167,30 +1579,10 @@ fn commit_entity(
             .map_or(event.damage > 0, |receipt| receipt.remaining > 0);
         #[cfg(not(feature = "phobos"))]
         let ares_initially_positive = event.damage > 0;
-        // Wasm module `DamageIncoming` (RFC 0001 appendix 4.5, preview):
-        // after the infantry head, Foot's parasite prefix and the Phobos
-        // shield, before the Unkillable arm (death prevention), the subject
-        // armor divides and their minimum of 1. Without Phobos this is the
-        // same point: the receiver body's entry.
         #[cfg(feature = "phobos")]
-        let incoming = shield_receipt
+        let post_shield_input = shield_receipt
             .as_ref()
             .map_or(event.damage, |receipt| receipt.remaining);
-        #[cfg(not(feature = "phobos"))]
-        let incoming = event.damage;
-        let decided_incoming = super::damage_incoming::decide_damage_incoming(
-            world,
-            rules,
-            event,
-            incoming,
-            scenario_no_damage,
-            current_tick,
-        );
-        if let Some(decided) = decided_incoming {
-            caller_damage.write(world, rules, decided);
-        }
-        #[cfg(feature = "phobos")]
-        let post_shield_input = decided_incoming.unwrap_or(incoming);
         // The Phobos wrapper's Unkillable arm runs after the shield and
         // before the original ReceiveDamage body.
         #[cfg(feature = "phobos")]
@@ -1235,11 +1627,9 @@ fn commit_entity(
         } else {
             (
                 post_shield_input,
-                // A module's 0 suppresses the minimum as the shield's does.
-                decided_incoming == Some(0)
-                    || shield_receipt
-                        .as_ref()
-                        .is_some_and(|receipt| receipt.remaining == 0),
+                shield_receipt
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.remaining == 0),
             )
         };
         #[cfg(feature = "phobos")]
@@ -1257,37 +1647,19 @@ fn commit_entity(
             skip_low_damage_check,
             receiver_ae_armor,
         );
-        // A module's incoming damage enters as the shield's surviving damage
-        // does; its 0 suppresses the minimum.
         #[cfg(not(feature = "phobos"))]
-        let receiver_outcome = match decided_incoming {
-            Some(decided) => resolve_receive_damage_with_input(
-                event,
-                &world.substrate.entities,
-                rules,
-                &world.interner,
-                &world.houses,
-                &world.house_alliances,
-                scenario_no_damage,
-                current_tick,
-                world.resolved_terrain.as_ref(),
-                decided,
-                decided == 0,
-                None,
-            ),
-            None => resolve_receive_damage(
-                event,
-                &world.substrate.entities,
-                rules,
-                &world.interner,
-                &world.houses,
-                &world.house_alliances,
-                scenario_no_damage,
-                current_tick,
-                world.resolved_terrain.as_ref(),
-                None,
-            ),
-        };
+        let receiver_outcome = resolve_receive_damage(
+            event,
+            &world.substrate.entities,
+            rules,
+            &world.interner,
+            &world.houses,
+            &world.house_alliances,
+            scenario_no_damage,
+            current_tick,
+            world.resolved_terrain.as_ref(),
+            None,
+        );
         // Techno701ADB..701B62 precedes bunker/warhead/Object gates, even
         // when those gates suppress the HP write. It also runs for healing
         // and IgnoreDefenses; only the earlier receiver exits skip it.
@@ -1517,7 +1889,7 @@ fn commit_entity(
                         .object_type(target.type_ref(), rules)
                         .is_some_and(|object| object.to_protect)
                         && world.houses.contains_key(&target.owner())
-                        && !owner_is_human(&world.session, &world.houses, target.owner())
+                        && !world.owner_is_human(target.owner())
                 });
         if protected_techno_response {
             respond_to_base_attack(
@@ -1622,10 +1994,7 @@ fn commit_entity(
                 death
                     .receiver_stage_trace
                     .push(ReceiverStageTrace::ShouldRetaliate { target_id });
-                let native =
-                    combat_targeting::should_retaliate(world, rules, target_id, attacker_id);
-                // Wasm module `Retaliate` (`ext_modules::control`).
-                world.module_retaliates(rules, target_id, attacker_id, event.warhead_ref, native)
+                combat_targeting::should_retaliate(world, rules, target_id, attacker_id)
             };
             if retaliates && retaliation_reaches(world, rules, target_id, attacker_id) {
                 world.override_mission_on_damage_response(
@@ -1664,16 +2033,6 @@ fn commit_entity(
             }
         }
 
-        // NPatch (NPExt item 81, #2939): a C4 packet is one fatal forced
-        // hit, so the surviving-building response above never runs. Warn
-        // before the death postlude removes the building.
-        if entered_techno_death
-            && rules.npatch_fixes()
-            && fatal_category == EntityCategory::Structure
-            && event.warhead_ref == world.interner.intern(&rules.bridge_warheads.c4_name)
-        {
-            world.building_c4_alarm(target_id, rules, overlay_registry, run.effects());
-        }
         if entered_techno_death {
             // 0x00737D97: the dying unit's own bunker link (`+0x2E4`) names a
             // building — `BuildingClass::ClearBunker @ 0x00459470` at the
@@ -1875,7 +2234,7 @@ fn commit_entity(
                         ) && crate::sim::mission::control::current_control(rules, &target.mission)
                             .is_some_and(|entry| entry.no_threat && !entry.zombie)
                     })
-                && world.team_script_vm.team_of(target_id).is_none()
+                && world.team_script_vm.team_for_member(target_id).is_none()
             {
                 crate::sim::world::enter_idle_mode(
                     world,
@@ -1905,7 +2264,7 @@ fn commit_entity(
                     .entities
                     .get(target_id)
                     .is_some_and(|target| {
-                        !owner_is_human(&world.session, &world.houses, target.owner())
+                        !world.owner_is_human(target.owner())
                             && world
                                 .interner
                                 .object_type(target.type_ref(), rules)
@@ -2081,19 +2440,12 @@ pub(crate) fn handle_death(
     let mut structure_destroyed: bool = false;
     // What the death weapon and the bomb set off, after this arm's own effects.
     let mut blast_effects = DeathEffects::default();
-    // Each death's plan, at the arm's entry (`super::death_plan`): the
-    // engine's own, or a Wasm module's `FatalDamage` answer.
-    let mut plans: Vec<(u64, super::death_plan::DeathPlan)> = Vec::new();
     for &dead_id in dead_entities {
         // Native702035 re-enters this branch for an already-zero receiver.
         // Keep unique diagnostic IDs, without suppressing receiver effects.
         if !run.handled_deaths.contains(&dead_id) {
             run.handled_deaths.push(dead_id);
         }
-        let Some(plan) = super::death_plan::death_plan(world, rules, dead_id, damage_events) else {
-            continue;
-        };
-        plans.push((dead_id, plan));
         let dead_info = world.substrate.entities.get(dead_id).map(|e| {
             if e.category() == EntityCategory::Structure {
                 structure_destroyed = true;
@@ -2102,10 +2454,16 @@ pub(crate) fn handle_death(
                 e,
                 world.resolved_terrain.as_ref(),
             );
-            (e.type_ref(), location, e.owner(), e.category())
+            (
+                e.type_ref(),
+                location,
+                e.owner(),
+                e.category(),
+                e.veterancy.rank(),
+            )
         });
 
-        if let Some((type_id, location, owner, _category)) = dead_info {
+        if let Some((type_id, location, owner, _category, veterancy)) = dead_info {
             // Phobos `TechnoClass_ReceiveDamage_AttachEffectExpireWeapon`
             // (`0x702050`): effects with `ExpireWeapon.TriggerOn=death` fire
             // before the native death arm frees slaves and before the death
@@ -2223,8 +2581,8 @@ pub(crate) fn handle_death(
                         crate::sim::world::UninitContext::new(rules).with_effects(run.effects()),
                     );
                 }
-                // Ares 3.0 1004B050 (hook 0x702216): the plan's TiberiumRemains.
-                if plan.tiberium_remains && callbacks_enabled(world) {
+                // Ares 3.0 1004B050 (hook 0x702216): TiberiumRemains.
+                if rules.ares() && callbacks_enabled(world) {
                     world.ares_tiberium_remains(dead_id, rules, run.effects());
                 }
                 // 0x00702216..0x00702228: then the Fire system link is released.
@@ -2252,9 +2610,9 @@ pub(crate) fn handle_death(
                     });
                 // Techno702232..70227B jumps to 0x702672 for a low dropped
                 // bomb over water, past the debris, KillPassengers and the
-                // death weapon; ordinary water deaths still run them. The
-                // plan carries that test.
-                if plan.debris {
+                // death weapon; ordinary water deaths still run them.
+                let low_water_bomb = world.dropped_bomb_water_death_location(dead_id).is_some();
+                if !low_water_bomb {
                     throw_debris_for_death(
                         world,
                         obj,
@@ -2269,9 +2627,19 @@ pub(crate) fn handle_death(
                 // (`0x00702603..0x00702667`, FootClass::KillPassengers' loop
                 // inlined, credited to the killing hit's source) before its
                 // death weapon. A unit that does not explode lets them escape
-                // after this arm (`finish_concrete_death`). The plan holds
-                // the gate (`death_arm_explodes`, read at the arm's entry).
-                let explodes = plan.explode;
+                // after this arm (`finish_concrete_death`).
+                let numbered_weapon = world.substrate.entities.get(dead_id).and_then(|entity| {
+                    super::combat_weapon::get_weapon(
+                        entity,
+                        obj,
+                        super::combat_weapon::attacker_facts(entity, obj).current_weapon_number,
+                        &world.substrate.entities,
+                        rules,
+                        &world.interner,
+                    )
+                });
+                let explodes =
+                    !low_water_bomb && death_arm_explodes(obj, veterancy, numbered_weapon);
                 if explodes && callbacks_enabled(world) {
                     let attacker = killing_attacker(world, damage_events, dead_id);
                     world.kill_passengers(
@@ -2286,17 +2654,17 @@ pub(crate) fn handle_death(
                 // Crazy Ivan's own bomber) plants a bomb on the dying object
                 // instead of damaging (`0x00469343`), which goes off below.
                 // Ares TechnoClass_ReceiveDamage_SuppressDeathWeapon (hook
-                // 0x702669) skips only this Fire_Death_Weapon call; the plan
-                // carries it, and a module's weapon in place of the type's.
+                // 0x702669) skips only this Fire_Death_Weapon call.
+                let death_weapon_suppressed = killing_combat
+                    .is_some_and(|combat| combat.suppresses_death_weapon(obj.category, &obj.id));
                 if explodes
-                    && plan.death_weapon
+                    && !death_weapon_suppressed
                     && let Some(detonation) = super::death_weapon_detonation(
                         &mut world.interner,
                         &world.substrate,
                         &world.resolved_terrain,
                         dead_id,
                         rules,
-                        plan.weapon(rules),
                     )
                 {
                     let commit =
@@ -2357,9 +2725,6 @@ pub(crate) fn handle_death(
         let Some(entity) = world.substrate.entities.get(dead_id) else {
             continue;
         };
-        let Some(&(_, plan)) = plans.iter().find(|(id, _)| *id == dead_id) else {
-            continue;
-        };
         let category = entity.category();
         if category == EntityCategory::Structure && !entity.lifecycle.object_alive() {
             continue;
@@ -2406,7 +2771,6 @@ pub(crate) fn handle_death(
         finish_concrete_death(
             world,
             dead_id,
-            plan,
             run.selected_units.contains(&dead_id),
             damage_events,
             rules,
@@ -2427,7 +2791,6 @@ pub(crate) fn handle_death(
 fn finish_concrete_death(
     world: &mut Simulation,
     dead_id: u64,
-    plan: super::death_plan::DeathPlan,
     selected_by_player: bool,
     damage_events: &[EntityDamageEvent],
     rules: &RuleSet,
@@ -2450,10 +2813,19 @@ fn finish_concrete_death(
     // Ares TechnoClass_ReceiveDamage_SuppressUnitLost (1004B020, hook
     // 0x702050) marks the victim of a `UnitLost.Suppress=yes` kill;
     // FootClass_Destroyed (10049080) and BuildingClass_Destroyed_UnitLost
-    // (10013F10) then stay silent: the plan's announcement bit. The unit-lost
-    // announcement takes its Ares form when the Rules were read the Ares way.
+    // (10013F10) then stay silent. The unit-lost announcement takes its Ares
+    // form when the Rules were read the Ares way.
     let ares_form = rules.ares_form();
-    let unit_lost_suppressed = !plan.announce;
+    let unit_lost_suppressed = if ares_form {
+        damage_events
+            .iter()
+            .rfind(|event| event.target_id == dead_id)
+            .and_then(|event| world.interner.warhead_type(event.warhead_ref, rules))
+            .and_then(WarheadType::ares_combat)
+            .is_some_and(|combat| combat.unit_lost_suppress())
+    } else {
+        false
+    };
     // `UnitClass::ReceiveDamage` `0x00737DA7..0x00737DDD`: an art
     // `DeathFrames=` type defers its death to its count (`world::death_frames`),
     // and only the hit that starts the count announces the loss.
@@ -2488,12 +2860,16 @@ fn finish_concrete_death(
                 .warhead_type(event.warhead_ref, rules)
                 .map(|wh| (wh, event.damage))
         });
-    // The killing call's concrete receiver booleans, as the plan has them:
-    // IgnoreDefenses (arg5) becomes the building's NoSurvivor and kills a
-    // unit's passengers, arg6 gates the vehicle crew.
-    let ignore_defenses = !plan.survivors;
+    // The killing call's concrete receiver booleans: IgnoreDefenses (arg5)
+    // becomes the building's NoSurvivor and kills a unit's passengers, arg6
+    // gates the vehicle crew.
+    let killing_flags = damage_events
+        .iter()
+        .rfind(|event| event.target_id == dead_id)
+        .map(|event| event.receiver_flags);
+    let ignore_defenses = killing_flags.is_some_and(|flags| flags.ignore_defenses);
     // Ares's survivor release (`0x100464C0`) reads only IgnoreDefenses.
-    let prevent_crew_escape = !plan.crew;
+    let prevent_crew_escape = killing_flags.is_some_and(|flags| flags.arg6);
 
     // BuildingClass runs DestructionEffects/SpawnSurvivors only after
     // TechnoClass's synchronous death weapon has returned. Capture the
@@ -2594,8 +2970,9 @@ fn finish_concrete_death(
     // warhead its receiver resolved (a record it cannot resolve does no
     // damage). Only a receiver fixture without one falls back, to the
     // constructor's InfDeath.
-    // The plan holds it (`DeathPlan::inf_death`), a module's choice or this.
-    let inf_death = plan.inf_death;
+    let inf_death = killing_warhead
+        .as_ref()
+        .map_or(WarheadType::DEFAULT_INF_DEATH, |(wh, _)| wh.inf_death);
     if category == EntityCategory::Infantry {
         // `InfantryClass::ReceiveDamage` on result 4 (`0x00518077..0x0051808E`):
         // a dying slave leaves its master's node (RemoveSlave).
@@ -2687,7 +3064,7 @@ fn finish_concrete_death(
                 .get(dead_id)
                 .is_some_and(|aircraft| {
                     aircraft.seldom.selection.is_selected()
-                        && owner_is_human(&world.session, &world.houses, aircraft.owner())
+                        && world.owner_is_human(aircraft.owner())
                 });
             let dying = crate::sim::crew_survival::DyingTransport {
                 attacker: killing_attacker(world, damage_events, dead_id),
@@ -2707,7 +3084,7 @@ fn finish_concrete_death(
                 .substrate
                 .entities
                 .get(dead_id)
-                .and_then(|aircraft| entity_object_type(&world.interner, aircraft, rules))
+                .and_then(|aircraft| world.entity_object_type(aircraft, rules))
                 .is_none_or(|object| object.aircraft_crashable_override() != Some(false));
         //10048CB5..10048CDB skips the original Crash only for an explicit
         //Crashable=no; absence still takes Aircraft416694's original call.
@@ -2865,7 +3242,7 @@ fn finish_concrete_death(
 
 /// The killing ReceiveDamage call's attacker (its fourth argument), when it
 /// names an object.
-pub(super) fn killing_attacker(
+fn killing_attacker(
     world: &Simulation,
     damage_events: &[EntityDamageEvent],
     dead_id: u64,
@@ -3383,13 +3760,7 @@ pub(crate) fn ares_warhead_effect_coordinate(
                 .resolved_terrain
                 .as_ref()
                 .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
-            crate::sim::movement::ground_pose::target_get_coords(
-                target,
-                &world.substrate.entities,
-                &world.substrate.voxel_anims,
-                &world.terrain_objects,
-                cells.as_ref(),
-            )
+            crate::sim::movement::ground_pose::target_get_coords(target, world, cells.as_ref())
         })
         .map_or(detonation.impact, |coord| {
             ProjectileCoord::new(coord.x, coord.y, coord.z)
@@ -3485,7 +3856,7 @@ fn ares_damage_occupants(
     };
     let fatal_rate = f64::from_bits(ext.uc_fatal_rate.bits());
     let multiplier = f64::from_bits(ext.uc_damage_multiplier.bits());
-    let mut context = crate::sim::world::UninitContext::new(rules).with_effects(run.effects());
+    let context = crate::sim::world::UninitContext::new(rules).with_effects(run.effects());
     if fatal_rate > 0.0 && world.scenario_rng.random_double() < fatal_rate {
         if let Some(building) = world.substrate.entities.get_mut(building_id) {
             building
@@ -3506,15 +3877,6 @@ fn ares_damage_occupants(
         }) {
             world.dispatch_unit_lost_events(&[event]);
         }
-        // Wasm module exit events (garrison form) before the UnInit.
-        let inside = world
-            .substrate
-            .entities
-            .get(building_id)
-            .map_or(0, |building| {
-                building.passenger_role().occupants().ids().len() as i32
-            });
-        world.raise_module_garrison_left(rules, context.effects(), building_id, victim, inside);
         crate::sim::passenger::garrison_eject::uninit_garrison_passenger_without_exit(
             world, victim, context,
         );
@@ -3572,7 +3934,6 @@ fn ares_damage_occupants(
 /// The area damage's house (`0x00469A5C..0x00469A75`) is the live bullet
 /// owner's: a bullet whose firer has expired (`BulletClass::PointerExpired
 /// @ 0x004684E0` nulled `+0xB0`) damages with no house.
-#[allow(clippy::too_many_arguments)]
 fn emit_detonation_receivers<'r>(
     world: &mut Simulation,
     run: &mut ReceiverRun<'_>,
@@ -3581,7 +3942,6 @@ fn emit_detonation_receivers<'r>(
     detonation: &ProjectileDetonation,
     warhead: &'r WarheadType,
     out: &mut CombatEmit,
-    pings: &mut Vec<UnderAttackEvent>,
 ) -> (Option<AreaDamageContinuation<'r>>, bool) {
     let (impact_rx, impact_ry, ..) = projectile_impact_cell(detonation.impact);
 
@@ -3746,25 +4106,6 @@ fn emit_detonation_receivers<'r>(
 
             let current = world.projectiles.current_detonation(*detonation);
             let detonation = &current;
-
-            // Firestorm 2.0 `BulletClass::Detonate` 0x004465B0: a Webby
-            // warhead webs the cells around it instead of calling
-            // `Explosion_Damage` (0x00446632..0x0044663A); the anim tail
-            // (0x00446856) still follows.
-            if let Some(web) = warhead.webby() {
-                web_burst::commit_web_burst(
-                    world,
-                    run,
-                    rules,
-                    overlay_registry,
-                    detonation,
-                    warhead,
-                    web,
-                    out,
-                    pings,
-                );
-                return (None, false);
-            }
 
             // `0x00469A69..0x00469A75`: the bullet's live Owner's house;
             // Phobos keeps `BulletExt::FirerHouse` once the owner is gone.
@@ -3999,11 +4340,7 @@ fn emit_detonation_anim(
     // and its `0x469C46` tail scatters each animation itself.
     let (x, y) = if inviso && !cfg!(feature = "phobos") {
         inviso_scatter::random_direction_coord(
-            cell_grid(
-                world.playfield_bounds(),
-                world.playfield_size_height(),
-                world.resolved_terrain.as_ref(),
-            ),
+            world.cell_grid(),
             &mut world.scenario_rng,
             detonation.impact.x,
             detonation.impact.y,
@@ -4220,7 +4557,6 @@ pub(crate) fn commit_projectile_detonations_inline(
                 &clustered,
                 warhead,
                 emit,
-                under_attack_events,
             );
             let outer_explosion_effects = emit.effects.explosion_effects.split_off(explosion_start);
             let outer_anim_requests = emit.effects.smudge_spawn_requests.split_off(smudge_start);
@@ -4306,20 +4642,11 @@ pub(crate) fn commit_projectile_detonations_inline(
             }
             if cluster_draws {
                 coordinate = projectile_next_cluster_coord(
-                    cell_grid(
-                        world.playfield_bounds(),
-                        world.playfield_size_height(),
-                        world.resolved_terrain.as_ref(),
-                    ),
+                    world.cell_grid(),
                     detonation.impact,
                     &mut world.scenario_rng,
                 );
             }
-        }
-        // Wasm module `Detonated` (RFC 0001 appendix 4.3) once the whole
-        // detonation is done, only for a projectile that was fired.
-        if represented_bullet {
-            world.raise_module_detonated(rules, run.effects(), detonation);
         }
     }
 }
@@ -4345,6 +4672,7 @@ pub(crate) fn commit_projectiles(
 
     debug_assert!(emit.remove_attack.is_empty());
     debug_assert!(emit.fire_events.is_empty());
+    debug_assert!(emit.unit_facing.is_empty());
     debug_assert!(emit.spawn_target_updates.is_empty());
 
     LogicProjectileCommit {
@@ -4429,6 +4757,66 @@ pub(super) fn fog_enabled(_world: &Simulation) -> bool {
         return fixture.fog_enabled;
     }
     true
+}
+
+/// [`apply_foot_radiation`]'s shared application gate: the frame is a
+/// multiple of `[Radiation] RadApplicationDelay=`. Phobos
+/// `UseGlobalRadApplicationDelay`: when false, each bound type's own
+/// `RadApplicationDelay` gates its sites instead, so the shared gate is
+/// skipped entirely (native's `!UseGlobalRadApplicationDelay` arm).
+fn radiation_delay_admits(world: &Simulation, rules: &RuleSet) -> bool {
+    let shared = world
+        .session
+        .binary_frame()
+        .is_multiple_of(rules.radiation.application_delay as u32);
+    #[cfg(feature = "phobos")]
+    return !rules.radiation.use_global_rad_application_delay || shared;
+    #[cfg(not(feature = "phobos"))]
+    shared
+}
+
+/// The cell [`apply_foot_radiation`] reads (`0x004DA5EB`): GetCoords ->
+/// signed /256 -> packed CellStruct -> Map5657A0, through the canonical cell
+/// identity, including stride aliases and dummy stamping.
+fn foot_radiation_cell(
+    world: &Simulation,
+    stable_id: u64,
+) -> Option<crate::sim::cell_rect::CellRef<'_>> {
+    let coord = object_get_coords(world, stable_id)?;
+    Some(crate::sim::cell_rect::get_cellclass_fallback(
+        world.resolved_terrain.as_ref(),
+        coord.x / 256,
+        coord.y / 256,
+    ))
+}
+
+/// The retained Cell487CB0 total [`apply_foot_radiation`] reads once
+/// (`0x004DA5EB..0x004DA629`); site membership is irrelevant.
+#[cfg(not(feature = "phobos"))]
+fn cell_radiation_level(
+    world: &Simulation,
+    rules: &RuleSet,
+    cell: &crate::map::resolved_terrain::ResolvedTerrainCell,
+) -> i32 {
+    world
+        .radiation
+        .damaging_level((cell.rx, cell.ry), rules.radiation.level_max)
+}
+
+/// Whether [`apply_foot_radiation`] would find radiation at `stable_id` on
+/// this frame (without the Phobos capability): its application frame, and a
+/// positive level in its cell. A sleeping Foot is woken by it
+/// (`world::idle_sleep`); the immunity terms it leaves out only wake one
+/// that would have ignored it.
+#[cfg(not(feature = "phobos"))]
+pub(crate) fn radiation_reaches_foot(world: &Simulation, rules: &RuleSet, stable_id: u64) -> bool {
+    radiation_enabled(world)
+        && radiation_delay_admits(world, rules)
+        && matches!(
+            foot_radiation_cell(world, stable_id),
+            Some(crate::sim::cell_rect::CellRef::Real(cell))
+                if cell_radiation_level(world, rules, cell) > 0
+        )
 }
 
 #[inline]

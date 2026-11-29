@@ -3,7 +3,6 @@
 use super::*;
 use crate::rules::{art_data::ArtRegistry, ini_parser::IniFile, retail_ini_fixture::retail_ini};
 use crate::sim::occupancy::CellObjectMember;
-use crate::sim::world::cell_objects;
 
 #[test]
 #[ignore = "slow; run when changing what it covers"]
@@ -109,9 +108,7 @@ fn debris_contact_matches_original_tree_damage_gates_radius_and_retirement() {
             "{label}"
         );
         assert_eq!(
-            cell_objects(
-                &sim.substrate.occupancy,
-                &sim.terrain_objects,
+            sim.cell_objects(
                 (10, 20),
                 crate::sim::movement::locomotor::MovementLayer::Ground
             )

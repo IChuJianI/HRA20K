@@ -46,7 +46,6 @@ use crate::sim::movement::ground_pose;
 use crate::sim::rng::SimRng;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::ObjectSubstrate;
-use crate::sim::world::sim_map_services::map_size_diamond;
 use crate::util::native_x87::NativeF64Bits;
 
 #[cfg(all(test, tests_sim_world_c_o))]
@@ -373,9 +372,6 @@ impl Simulation {
                 .and_then(|locomotor| locomotor.fly_runtime())
                 .map_or(NativeF64Bits::POSITIVE_ZERO, |state| state.current_speed()),
         );
-        // VERA: a Wasm module `SpeedMultiplier` scales the paid speed
-        // (`ext_modules::modifiers`); none leaves the native value.
-        let speed = entity.module_scaled_speed(speed);
         let mut candidate = location;
         if speed > 0 {
             let [x, y] = crate::util::native_trig::facing_step_world_xy(
@@ -418,7 +414,7 @@ impl Simulation {
             );
         }
         let terrain = self.resolved_terrain.as_ref();
-        let rules_context = Some((rules, &*self.interner));
+        let rules_context = Some((rules, &self.interner));
         let entity = self.substrate.entities.get_mut(id).unwrap();
         let facts = air_movement::fly_speed_facts(entity, distance, terrain, rules_context);
         if let Some(state) = entity
@@ -478,8 +474,8 @@ impl Simulation {
         object: Option<&ObjectType>,
     ) -> Option<DriveCoord> {
         let (Some((width, height)), Some(bounds), Some([_, _, span, _])) = (
-            map_size_diamond(self.playfield_bounds(), self.playfield_size_height()),
-            *self.playfield_bounds,
+            self.map_size_diamond(),
+            self.playfield_bounds,
             self.map_rect(),
         ) else {
             return Some(candidate);
@@ -679,13 +675,7 @@ impl Simulation {
                             .resolved_terrain
                             .as_ref()
                             .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
-                        ground_pose::target_get_coords(
-                            TargetKind::from(cell),
-                            &self.substrate.entities,
-                            &self.substrate.voxel_anims,
-                            &self.terrain_objects,
-                            cells.as_ref(),
-                        )
+                        ground_pose::target_get_coords(TargetKind::from(cell), self, cells.as_ref())
                     })
                     .unwrap_or(NULL_COORD);
             }
@@ -715,14 +705,8 @@ impl Simulation {
                 Some(target) => (!locked).then(|| {
                     let cells =
                         terrain.map(crate::map::resolved_terrain::NativeCellQuery::canonical);
-                    let at = ground_pose::target_get_coords(
-                        target,
-                        &self.substrate.entities,
-                        &self.substrate.voxel_anims,
-                        &self.terrain_objects,
-                        cells.as_ref(),
-                    )
-                    .unwrap_or(owner);
+                    let at = ground_pose::target_get_coords(target, self, cells.as_ref())
+                        .unwrap_or(owner);
                     crate::util::direction_tables::facing16_between(
                         [owner.x, owner.y],
                         [at.x, at.y],
@@ -865,7 +849,7 @@ impl Simulation {
         rules: &RuleSet,
         frame_effects: &mut FrameEffects<'_>,
     ) {
-        let Some(bounds) = *self.playfield_bounds else {
+        let Some(bounds) = self.playfield_bounds else {
             return;
         };
         let Some(entity) = self.substrate.entities.get(id) else {

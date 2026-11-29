@@ -29,7 +29,6 @@ use crate::sim::intern::InternedId;
 
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::sim::dirty_cells::DirtyCells;
-use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::movement::ground_pose::{object_get_coords, object_world_z_leptons};
 use crate::sim::ore_growth::OreGrowthConfig;
 use crate::sim::ore_growth::OreGrowthState;
@@ -865,18 +864,7 @@ fn refinery_staging_cell(sim: &Simulation, rules: &RuleSet, bay: u64) -> Option<
         i32::from((building.position.rx() as i16).wrapping_add(queueing[0] as i16)),
         i32::from((building.position.ry() as i16).wrapping_add(queueing[1] as i16)),
     );
-    nearby_passable_cell(
-        sim.playfield_bounds(),
-        sim.playfield_size_height(),
-        &sim.substrate.occupancy,
-        &sim.substrate.raw_cell_occupation,
-        &sim.substrate.entities,
-        &sim.terrain_objects,
-        sim.zone_grid.as_ref(),
-        sim.path_grid.as_deref(),
-        sim.resolved_terrain.as_ref(),
-        sim.overlay_grid.as_ref(),
-        sim.session.binary_frame(),
+    sim.nearby_passable_cell(
         seed,
         NearbyArgs::plain(
             PassabilityArgs {
@@ -1340,21 +1328,14 @@ pub(crate) fn assign_miner_cell_destination(
 /// `BSTATE_CONSTRUCTION` before `OnConstructionComplete`), `dying` is the
 /// Limbo'd corpse; a selling building (`building_down`) still counts, as the
 /// native `DEC` only lands at Limbo.
-///
-/// Counted by a walk of the store at each payment, not kept as a House
-/// counter: the walk reads the four writers' outcomes (construction end,
-/// capture, limbo, death) from the objects themselves, where a counter would
-/// need each of their Rust owners to write it. A payment is one harvester
-/// unload step, not a per-tick walk.
-pub(crate) fn count_purifiers_for_owner(
-    sim: &Simulation,
-    rules: &RuleSet,
-    owner: InternedId,
-) -> i32 {
+pub(crate) fn count_purifiers_for_owner(sim: &Simulation, rules: &RuleSet, owner: &str) -> i32 {
     sim.substrate
         .entities
         .values()
-        .filter(|e| e.owner() == owner && counts_as_purifier(sim, rules, e))
+        .filter(|e| {
+            counts_as_purifier(sim, rules, e)
+                && sim.interner.resolve(e.owner()).eq_ignore_ascii_case(owner)
+        })
         .count() as i32
 }
 
@@ -1390,11 +1371,13 @@ pub(crate) fn counts_as_purifier(
 pub(crate) fn effective_purifier_count(
     sim: &Simulation,
     rules: &RuleSet,
-    refinery_owner: InternedId,
+    refinery_owner: &str,
 ) -> i32 {
     let real = count_purifiers_for_owner(sim, rules, refinery_owner);
     // The AI virtual bonus needs the owner's house to say it is a computer.
-    let Some(house) = sim.houses.get(&refinery_owner) else {
+    let Some(house) =
+        crate::sim::house_state::house_state_for_owner(&sim.houses, refinery_owner, &sim.interner)
+    else {
         return real;
     };
     if house.is_human() || !sim.session.rule_policy().uses_ai_economy() {

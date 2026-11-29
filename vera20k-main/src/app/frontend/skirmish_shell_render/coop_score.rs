@@ -11,71 +11,50 @@ use super::in_game_shell::{
     self, InGameShellFrame, ShellFrameArt, ShellFrameCursor, ShellFrameOverlay,
 };
 use super::preview::{build_preview_surface_instance, ensure_map_preview_texture};
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
-use crate::app::process_assets::ProcessAssets;
-use crate::app::renderer_state::RendererState;
-use crate::app::state::PlatformState;
+use crate::app::AppState;
 use crate::render::hud_paint::Material;
 use crate::ui::campaign_score_shell::campaign_score_background_rect;
 use crate::ui::coop_score_shell::*;
 
 pub(crate) fn render_coop_score(
-    platform: &mut PlatformState,
-    renderer: &mut RendererState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
-    persistence: &PersistenceState,
+    state: &mut AppState,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
 ) -> anyhow::Result<bool> {
-    if frontend.skirmish_shell_chrome.is_none() {
+    if state.frontend.skirmish_shell_chrome.is_none() {
         return Ok(false);
     }
-    let Some(view) = crate::app::cooperative_round::view(frontend, match_state, process_assets)
-    else {
+    let Some(view) = crate::app::cooperative_round::view(state) else {
         return Ok(false);
     };
-    crate::app::input::coop_score::update_geometry(renderer, frontend, match_state, process_assets);
-    let layout = crate::app::input::coop_score::layout(&renderer.gpu);
+    crate::app::input::coop_score::update_geometry(state);
+    let layout = crate::app::input::coop_score::layout(state);
     let scale = layout.page.scale;
-    let (width, height) = (
-        renderer.render_width(&frontend.screen),
-        renderer.render_height(&frontend.screen),
-    );
-    let fills = crate::app::frontend::shell_layout::fills_window(&renderer.gpu);
+    let (width, height) = (state.render_width(), state.render_height());
+    let fills = crate::app::frontend::shell_layout::fills_window(state);
     let (can_continue, map_index) = {
-        let model = &frontend.coop_score_page.as_ref().expect("view").model;
+        let model = &state.frontend.coop_score_page.as_ref().expect("view").model;
         (model.can_continue, model.map_index)
     };
     match map_index.filter(|_| can_continue) {
         Some(index) => {
             let preview = layout.control_rect(PREVIEW).unwrap_or_default();
-            ensure_map_preview_texture(
-                platform,
-                renderer,
-                frontend,
-                process_assets,
-                persistence,
-                index,
-                preview,
-            )
+            ensure_map_preview_texture(state, index, preview)
         }
-        None => frontend.skirmish_preview_texture = None,
+        None => state.frontend.skirmish_preview_texture = None,
     }
     let shown = |id: u16| can_continue || !hidden_on_final_mission(id);
-    let controller = &frontend.shell_controller;
+    let controller = &state.frontend.shell_controller;
     let hovered = crate::ui::shell::menu_page::hovered_id(controller, COOP_SCORE_PAGE.dialog);
     let status = hovered
         .and_then(help_key)
-        .map(|key| process_assets.csf_label(key, ""))
+        .map(|key| state.csf_label(key, ""))
         .unwrap_or_default();
-    let page = frontend.coop_score_page.as_ref().expect("view");
+    let page = state.frontend.coop_score_page.as_ref().expect("view");
     let model = &page.model;
     let ui = &page.ui;
-    let atlas = frontend
+    let atlas = state
+        .frontend
         .skirmish_shell_chrome
         .as_ref()
         .expect("checked above");
@@ -92,7 +71,7 @@ pub(crate) fn render_coop_score(
         &chrome_layout,
         super::draw_order::ShellDialogChromeProfile::SkirmishSetup0x102,
     );
-    let score_backdrop = frontend.campaign_score_art.as_ref().map(|scores| {
+    let score_backdrop = state.frontend.campaign_score_art.as_ref().map(|scores| {
         let (aw, ah) = if fills {
             (800, 600)
         } else {
@@ -139,9 +118,7 @@ pub(crate) fn render_coop_score(
             });
         }
         match id {
-            TITLE => {
-                Some(process_assets.csf_label(COOP_SCORE_PAGE.title_key, COOP_SCORE_PAGE.title_key))
-            }
+            TITLE => Some(state.csf_label(COOP_SCORE_PAGE.title_key, COOP_SCORE_PAGE.title_key)),
             STATUS => Some(status.clone()),
             TIME => Some(model.time.clone()),
             NEXT_MISSION => Some(model.next_mission.clone()),
@@ -154,8 +131,7 @@ pub(crate) fn render_coop_score(
             id if STARTS.contains(&id) => pick(&slot(STARTS)?.start),
             id => {
                 let spec = COOP_SCORE_CONTROLS.iter().find(|spec| spec.id == id)?;
-                spec.caption_key
-                    .map(|key| process_assets.csf_label(key, key))
+                spec.caption_key.map(|key| state.csf_label(key, key))
             }
         }
     };
@@ -225,19 +201,7 @@ pub(crate) fn render_coop_score(
         ..Default::default()
     };
     let mut body = match controller.root_in(dialog) {
-        Some(root) => super::gui_paint::paint_gui_with(
-            &platform.ime,
-            &renderer.bit_font,
-            frontend,
-            match_state,
-            process_assets,
-            atlas,
-            gui,
-            root,
-            scale,
-            &[],
-            style,
-        ),
+        Some(root) => super::gui_paint::paint_gui_with(state, atlas, gui, root, scale, &[], style),
         None => Default::default(),
     };
     let controls = body.take_lane(Material::Controls);
@@ -247,7 +211,7 @@ pub(crate) fn render_coop_score(
         ..Default::default()
     };
     if let (Some(preview), Some(rect)) = (
-        frontend.skirmish_preview_texture.as_ref(),
+        state.frontend.skirmish_preview_texture.as_ref(),
         layout.control_rect(PREVIEW),
     ) {
         overlay.preview = build_preview_surface_instance(rect, preview.width, preview.height);
@@ -264,11 +228,7 @@ pub(crate) fn render_coop_score(
         };
         let ids = layout.page.buttons.iter().map(|button| button.id);
         let buttons = super::gui_paint::paint_gui_ids(
-            &platform.ime,
-            &renderer.bit_font,
-            frontend,
-            match_state,
-            process_assets,
+            state,
             controller.gui(),
             root,
             ids.filter(|id| shown(*id)),
@@ -279,11 +239,7 @@ pub(crate) fn render_coop_score(
         texts.extend(buttons.texts);
     }
     in_game_shell::render_shell_frame(
-        platform,
-        renderer,
-        frontend,
-        match_state,
-        persistence,
+        state,
         encoder,
         destination,
         InGameShellFrame {
@@ -296,6 +252,6 @@ pub(crate) fn render_coop_score(
         overlay,
         ShellFrameCursor::Visible,
     )?;
-    platform.window.request_redraw();
+    state.platform.window.request_redraw();
     Ok(true)
 }

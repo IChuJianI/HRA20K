@@ -185,7 +185,7 @@ impl PatrolHost for WorldPatrol<'_> {
 
     fn assign_team_target(&mut self) {
         //41738D rereads Team and NavCom after Assign_Destination41AA80.
-        if let Some(team) = self.sim.team_script_vm.team_of(self.id) {
+        if let Some((team, _)) = self.sim.team_script_vm.team_for_member(self.id) {
             self.sim.team_assign_mission_target(
                 team,
                 self.nav().map(|nav| TargetKind::from(nav).into()),
@@ -199,9 +199,7 @@ impl PatrolHost for WorldPatrol<'_> {
         let coord = nav_target_coordinate(
             self.nav().expect("Patrol state1 NavCom"),
             Some(self.id),
-            &self.sim.substrate.entities,
-            &self.sim.substrate.voxel_anims,
-            &self.sim.terrain_objects,
+            self.sim,
             self.sim.resolved_terrain.as_ref(),
             Some((self.rules, &self.sim.interner)),
         )

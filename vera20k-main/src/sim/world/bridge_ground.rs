@@ -13,15 +13,9 @@ use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::occupancy::CellObjectMember;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::Simulation;
-use crate::sim::world::cell_content::cell_objects;
 
 fn members(sim: &Simulation, rx: u16, ry: u16) -> impl Iterator<Item = CellObjectMember> + '_ {
-    cell_objects(
-        &sim.substrate.occupancy,
-        &sim.terrain_objects,
-        (rx, ry),
-        MovementLayer::Ground,
-    )
+    sim.cell_objects((rx, ry), MovementLayer::Ground)
 }
 
 /// `CellClass::BlowUpBridge @ 0x0047DD70`'s ground loop: each member's ReceiveDamage
@@ -111,7 +105,7 @@ mod tests {
                 })
             })
             .collect();
-        *sim.resolved_terrain =
+        sim.resolved_terrain =
             Some(crate::map::resolved_terrain::ResolvedTerrainGrid::from_cells(8, 8, cells));
         sim
     }
@@ -529,7 +523,7 @@ mod tests {
                 })
             })
             .collect();
-        *sim.resolved_terrain =
+        sim.resolved_terrain =
             Some(crate::map::resolved_terrain::ResolvedTerrainGrid::from_cells(8, 8, cells));
         let mut create = |name, x, marked| {
             let id = sim

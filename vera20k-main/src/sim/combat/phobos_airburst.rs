@@ -62,7 +62,6 @@ use crate::util::native_x87::{NativeF32Bits, NativeF64Bits, X87Chop53 as X};
 use crate::util::retail_trig::TrigTable;
 
 use super::{FiredBullet, admit_fired_bullet};
-use crate::sim::world::cell_grid;
 
 /// `[-2.44921270764e-16]` in Phobos' drop-down arm (`cos(1.5 * Pi * 1.00001)`).
 const DROP_FLAT_SPEED_FACTOR: f64 = -2.44921270764e-16;
@@ -376,11 +375,7 @@ fn spawn_child(
             .scenario_rng
             .next_range_i32_inclusive(scatter_min, scatter_max);
         let (x, y) = random_direction_coord(
-            cell_grid(
-                world.playfield_bounds(),
-                world.playfield_size_height(),
-                world.resolved_terrain.as_ref(),
-            ),
+            world.cell_grid(),
             &mut world.scenario_rng,
             origin.x,
             origin.y,
@@ -846,17 +841,13 @@ fn target_get_coords(world: &Simulation, target: ProjectileTarget) -> Option<Pro
         ProjectileTarget::Entity(id) | ProjectileTarget::Terrain(id) => {
             crate::sim::movement::ground_pose::target_get_coords(
                 crate::sim::combat::TargetKind::Entity(id),
-                &world.substrate.entities,
-                &world.substrate.voxel_anims,
-                &world.terrain_objects,
+                world,
                 cells.as_ref(),
             )?
         }
         ProjectileTarget::Cell { rx, ry } => crate::sim::movement::ground_pose::target_get_coords(
             crate::sim::combat::TargetKind::Cell(rx, ry),
-            &world.substrate.entities,
-            &world.substrate.voxel_anims,
-            &world.terrain_objects,
+            world,
             cells.as_ref(),
         )?,
         ProjectileTarget::DummyCell => {
@@ -877,18 +868,14 @@ fn target_coord(world: &Simulation, target: ProjectileTarget) -> Option<Projecti
         ProjectileTarget::Entity(id) | ProjectileTarget::Terrain(id) => {
             crate::sim::movement::ground_pose::target_get_target_coords(
                 crate::sim::combat::TargetKind::Entity(id),
-                &world.substrate.entities,
-                &world.substrate.voxel_anims,
-                &world.terrain_objects,
+                world,
                 terrain,
             )?
         }
         ProjectileTarget::Cell { rx, ry } => {
             crate::sim::movement::ground_pose::target_get_target_coords(
                 crate::sim::combat::TargetKind::Cell(rx, ry),
-                &world.substrate.entities,
-                &world.substrate.voxel_anims,
-                &world.terrain_objects,
+                world,
                 terrain,
             )?
         }

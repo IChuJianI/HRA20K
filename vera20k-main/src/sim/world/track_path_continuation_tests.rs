@@ -23,7 +23,6 @@ use crate::rules::mission_data::MissionType;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::components::{DriveCoord, FootPathQueue, NavTargetRef};
 use crate::sim::mission::MissionId;
-use crate::sim::movement::path_batch::finish_batched_path_searches;
 use crate::sim::movement::{FindPathResult, FootPathOutcome};
 use crate::sim::world::Simulation;
 use crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art;
@@ -728,13 +727,13 @@ fn batched_the_teleporter_ladder_waits_and_keeps_the_redirect_navcom() {
 
     for frame in 100..103 {
         sim.session.set_binary_frame_for_test(frame);
-        sim.answer_batched_work(&rules, None);
+        sim.answer_batched_path_searches(&rules);
         assert_eq!(
             process_drive(&mut sim, miner, &rules),
             Ok(false),
             "frame {frame}"
         );
-        finish_batched_path_searches(&mut sim.path_batch);
+        sim.finish_batched_path_searches();
     }
 
     assert_stopped_for_enter(&sim, miner);

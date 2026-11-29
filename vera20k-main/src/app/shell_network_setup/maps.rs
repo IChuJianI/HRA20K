@@ -2,17 +2,11 @@
 //! Transports supply physical bytes; source/catalog/session remain authoritative
 //! for decoding, effective rules, map identity and retained loading sources.
 
-use crate::app::PlatformState;
-use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
-use crate::app::frontend::state::FrontendState;
+use crate::app::AppState;
 use crate::app::match_runtime::session::{MatchSession, NetworkMapMetadata};
-use crate::app::process_assets::ProcessAssets;
-use crate::app::renderer_state::RendererState;
-use crate::app::shell_network_setup::NetworkSetupProtocol;
 use crate::map::source::{
     LoadedMapIni, LoadedMapSource, LoadedTransferAsset, TransferContent, TransferResource,
 };
-use crate::util::config::GameConfig;
 use anyhow::{Result, anyhow, ensure};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -102,21 +96,26 @@ pub(crate) fn transfer_length(metadata: &NetworkMapMetadata) -> Result<usize> {
     Ok(total)
 }
 
-pub(crate) fn host_generated_manifest(
-    game_config: Option<&GameConfig>,
-    runtime: &MultiplayerShellRuntime,
-    session: &MatchSession,
-) -> Result<Option<GeneratedMapManifest>> {
-    if !generated_selection(session) {
+pub(crate) fn host_generated_manifest(state: &AppState) -> Result<Option<GeneratedMapManifest>> {
+    if !generated_selection(&state.match_state.session) {
         return Ok(None);
     }
-    let capacity = session
+    let capacity = state
+        .match_state
+        .session
         .network_map_metadata()
         .ok_or_else(|| anyhow!("seed metadata missing"))?
         .player_capacity;
-    let text = runtime.start_staging().to_w_text();
+    let text = state
+        .frontend
+        .multiplayer_shell_runtime
+        .start_staging()
+        .to_w_text();
     checked_staging(&text, capacity)?;
-    let root = &game_config
+    let root = &state
+        .platform
+        .game_config
+        .as_ref()
         .ok_or_else(|| anyhow!("no asset directory"))?
         .paths
         .ra2_dir;
@@ -136,17 +135,18 @@ pub(crate) fn host_generated_manifest(
 }
 
 pub(crate) fn accept_generated_manifest(
-    runtime: &mut MultiplayerShellRuntime,
-    session: &mut MatchSession,
+    state: &mut AppState,
     previous: Option<&GeneratedMapManifest>,
     generated: Option<&GeneratedMapManifest>,
 ) -> Result<()> {
     ensure!(
-        generated_selection(session) == generated.is_some(),
+        generated_selection(&state.match_state.session) == generated.is_some(),
         "generated map manifest does not match selected map"
     );
     if let Some(manifest) = generated {
-        let capacity = session
+        let capacity = state
+            .match_state
+            .session
             .network_map_metadata()
             .ok_or_else(|| anyhow!("seed metadata missing"))?
             .player_capacity;
@@ -158,32 +158,43 @@ pub(crate) fn accept_generated_manifest(
             "invalid generated preview identity"
         );
         // Existing Scenario+11C0 owner, also read by commit_start's staging token.
-        runtime.stage_generated_starts(staging);
+        state
+            .frontend
+            .multiplayer_shell_runtime
+            .stage_generated_starts(staging);
     }
     if previous != generated {
-        session.clear_network_random_map_preview();
+        state.match_state.session.clear_network_random_map_preview();
     }
     Ok(())
 }
 
-pub(crate) fn staging_digest(runtime: &MultiplayerShellRuntime, session: &MatchSession) -> String {
-    if generated_selection(session) {
-        crate::util::sha256::sha256_hex(runtime.start_staging().to_w_text().as_bytes())
+pub(crate) fn staging_digest(state: &AppState) -> String {
+    if generated_selection(&state.match_state.session) {
+        crate::util::sha256::sha256_hex(
+            state
+                .frontend
+                .multiplayer_shell_runtime
+                .start_staging()
+                .to_w_text()
+                .as_bytes(),
+        )
     } else {
         String::new()
     }
 }
 
 pub(crate) fn local_transfer_source(
-    game_config: Option<&GameConfig>,
-    frontend: &mut FrontendState,
-    session: &MatchSession,
-    process_assets: &ProcessAssets,
+    state: &mut AppState,
     resource: TransferResource,
 ) -> Result<Option<LoadedMapSource>> {
-    let config = game_config.ok_or_else(|| anyhow!("no asset directory"))?;
+    let config = state
+        .platform
+        .game_config
+        .as_ref()
+        .ok_or_else(|| anyhow!("no asset directory"))?;
     if resource == TransferResource::Preview {
-        return if session.host() {
+        return if state.match_state.session.host() {
             Ok(Some(crate::map::source::transfer_file_source(
                 &crate::map::source::random_map_dir(&config.paths.ra2_dir)
                     .join(crate::map::skirmish_scenarios::RANDMAP_PREVIEW),
@@ -193,18 +204,23 @@ pub(crate) fn local_transfer_source(
             Ok(None)
         };
     }
-    let assets = process_assets
+    let assets = state
+        .process_assets
         .manager()
         .ok_or_else(|| anyhow!("assets missing"))?;
-    let file = session
+    let file = state
+        .match_state
+        .session
         .network_setup()
         .and_then(|setup| setup.selected_map_file.as_deref())
         .ok_or_else(|| anyhow!("selected map missing"))?;
-    let metadata = session
+    let metadata = state
+        .match_state
+        .session
         .network_map_metadata()
         .ok_or_else(|| anyhow!("map metadata missing"))?;
-    let ares = process_assets.reads_ares_way();
-    let loaded = frontend.scenario_catalog.verify_network_map_input(
+    let ares = state.process_assets.reads_ares_way();
+    let loaded = state.frontend.scenario_catalog.verify_network_map_input(
         file,
         metadata,
         &config.paths.ra2_dir,
@@ -213,18 +229,14 @@ pub(crate) fn local_transfer_source(
     );
     if resource == TransferResource::Map {
         if let Some(loaded) = &loaded {
-            install_authored_preview(&mut frontend.network_setup_protocol, loaded)?;
+            install_authored_preview(state, loaded)?;
         }
     }
     Ok(loaded.map(|loaded| loaded.source))
 }
 
 pub(crate) fn accept_transfer_asset(
-    platform: &PlatformState,
-    renderer: &RendererState,
-    frontend: &mut FrontendState,
-    session: &mut MatchSession,
-    process_assets: &ProcessAssets,
+    state: &mut AppState,
     loaded: LoadedTransferAsset,
     resource: TransferResource,
     generated: Option<&GeneratedMapManifest>,
@@ -244,28 +256,27 @@ pub(crate) fn accept_transfer_asset(
                     )),
                 "preview differs from the selected generated map"
             );
-            let digest = session
+            let digest = state
+                .match_state
+                .session
                 .network_map_metadata()
                 .ok_or_else(|| anyhow!("seed selection ended"))?
                 .source_sha256
                 .clone();
-            super::accept_network_random_map_preview(
-                &mut frontend.network_setup_protocol,
-                session,
-                &digest,
-                loaded.source,
-                image,
-            )?;
+            super::accept_network_random_map_preview(state, &digest, loaded.source, image)?;
         }
         TransferContent::Scenario(ini) => {
             ensure!(
                 resource != TransferResource::Preview,
                 "scenario received as preview"
             );
-            let assets = process_assets
+            let assets = state
+                .process_assets
                 .manager()
                 .ok_or_else(|| anyhow!("assets missing"))?;
-            let file = session
+            let file = state
+                .match_state
+                .session
                 .network_setup()
                 .and_then(|setup| setup.selected_map_file.as_deref())
                 .ok_or_else(|| anyhow!("selected map missing"))?;
@@ -282,8 +293,10 @@ pub(crate) fn accept_transfer_asset(
                 resource == TransferResource::Seed,
                 file,
             )?;
-            let ares = process_assets.reads_ares_way();
-            let expected = session
+            let ares = state.process_assets.reads_ares_way();
+            let expected = state
+                .match_state
+                .session
                 .network_map_metadata()
                 .ok_or_else(|| anyhow!("map selection ended"))?;
             let seed = resource == TransferResource::Seed;
@@ -305,20 +318,15 @@ pub(crate) fn accept_transfer_asset(
             let keep = (resource == TransferResource::Map && !expected.official)
                 .then(|| (file.to_owned(), expected.source_sha256.clone()));
             if resource == TransferResource::Map {
-                install_authored_preview(&mut frontend.network_setup_protocol, &loaded)?;
+                install_authored_preview(state, &loaded)?;
             }
             if let Some((file, digest)) = keep {
-                keep_for_choose_map(
-                    platform,
-                    renderer,
-                    frontend,
-                    process_assets,
-                    &file,
-                    &loaded.source,
-                    &digest,
-                );
+                keep_for_choose_map(state, &file, &loaded.source, &digest);
             }
-            session.accept_verified_network_map_source(loaded.source, effective)?;
+            state
+                .match_state
+                .session
+                .accept_verified_network_map_source(loaded.source, effective)?;
         }
     }
     Ok(())
@@ -328,10 +336,7 @@ pub(crate) fn accept_transfer_asset(
 /// and listed in Choose Map, so the player can host it. Best effort; the room
 /// never waits on it, and a file the player already has is left alone.
 fn keep_for_choose_map(
-    platform: &PlatformState,
-    renderer: &RendererState,
-    frontend: &mut FrontendState,
-    process_assets: &ProcessAssets,
+    state: &mut AppState,
     host_file: &str,
     source: &crate::map::source::LoadedMapSource,
     digest: &str,
@@ -346,14 +351,7 @@ fn keep_for_choose_map(
                 crate::util::sha256::sha256_hex(&bytes) == digest,
                 "received map changed"
             );
-            crate::app::map_library::keep_map(
-                platform,
-                renderer,
-                frontend,
-                process_assets,
-                host_file,
-                &bytes,
-            )
+            crate::app::map_library::keep_map(state, host_file, &bytes)
         });
     match kept {
         Ok(path) => log::info!("Kept the received map {host_file} as {}", path.display()),
@@ -365,17 +363,14 @@ fn keep_for_choose_map(
 /// preview, without adding a chooser record. Header metadata uses its existing
 /// reader; maps without a Header reuse the loading compositor's sole cell and
 /// playfield projection over the admitted MapFile.
-fn install_authored_preview(
-    protocol: &mut Option<NetworkSetupProtocol>,
-    loaded: &LoadedMapIni,
-) -> Result<()> {
+fn install_authored_preview(state: &mut AppState, loaded: &LoadedMapIni) -> Result<()> {
     let bounds = authored_preview_bounds(loaded)?;
     match crate::map::preview::decode_preview_image_from_ini(&loaded.ini) {
-        Ok(Some(image)) => super::service::install_received_preview_image(protocol, image)?,
+        Ok(Some(image)) => super::service::install_received_preview_image(state, image)?,
         Ok(None) => {}
         Err(error) => log::warn!("Received map preview did not decode: {error}"),
     }
-    if let Some(protocol) = protocol.as_mut() {
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
         protocol.accept_preview_bounds(bounds);
     }
     Ok(())

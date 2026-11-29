@@ -7,25 +7,15 @@ use super::{
     WolProvider, decode_relay_grant, decode_watch_grant, end_room, http, local_agreement,
     local_map_status, put_service, wire,
 };
-use crate::app::audio_runtime::AppAudioRuntime;
-use crate::app::diagnostics::state::DiagnosticsState;
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
-use crate::app::process_assets::ProcessAssets;
-use crate::app::renderer_state::RendererState;
+use crate::app::AppState;
 use crate::app::shell_network_setup::NetworkSetupEvent;
 use crate::app::shell_network_setup::campaign_room;
-use crate::app::shell_wol::WolVisit;
-use crate::app::{AppState, PlatformState};
 use crate::net::reliable::{LanConnectionConfig, LanConnections, RetryTiming};
 use crate::net::udp::{LanUdpTransport, UdpBindConfig};
-use crate::util::config::GameConfig;
 use crate::util::time::Instant;
 use anyhow::{Result, anyhow, ensure};
 use serde_json::json;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use winit::window::Window;
 
 /// The agreed timing is known and the current grant is fresh: leave the online
 /// barriers for the loading that follows `Negotiated`.
@@ -43,8 +33,8 @@ pub(super) fn enter_timed_start(
         service.relay_renewal_due = Some(now_ms);
     }
     // A new match: no earlier one's result may stand for it.
-    crate::app::App::clear_match_result(&mut state.frontend);
-    crate::app::lan_service::apply_online_timing(&mut state.match_state, pings)?;
+    crate::app::App::clear_match_result(state);
+    crate::app::lan_service::apply_online_timing(state, pings)?;
     let count = state
         .match_state
         .session
@@ -87,13 +77,7 @@ pub(super) fn begin_start(
                 .is_some_and(|request| request.submitted_request.is_some()),
         "host start was not submitted for this preparation"
     );
-    let agreement = local_agreement(
-        &state.frontend,
-        state.platform.game_config.as_ref(),
-        &state.match_state.session,
-        &mut state.process_assets,
-        service.revision,
-    )?;
+    let agreement = local_agreement(state, service.revision)?;
     ensure!(
         agreement["version"].as_str() == Some(&start.version),
         StartDataMismatch("client version differs")
@@ -103,11 +87,7 @@ pub(super) fn begin_start(
         StartDataMismatch("rules differ")
     );
     ensure!(
-        local_map_status(
-            &state.match_state.session,
-            state.frontend.wol.as_ref(),
-            service
-        ) == 1,
+        local_map_status(state, service) == 1,
         StartDataMismatch("local map differs")
     );
     let names = start
@@ -194,11 +174,7 @@ pub(super) fn begin_start(
 /// [`followed_user`] picks. The match's map then arrives as a guest's would,
 /// and [`poll_watch`] asks the relay to let this game in.
 pub(super) fn prepare_watch(
-    frontend: &mut FrontendState,
-    game_config: Option<&GameConfig>,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
-    renderer: &RendererState,
+    state: &mut AppState,
     started: wire::WatchStarted,
 ) -> Result<WatchStart> {
     let grant = decode_watch_grant(&started.relay, &started.match_id)?;
@@ -221,25 +197,28 @@ pub(super) fn prepare_watch(
     let names: Vec<_> = started.users.iter().map(|user| user.name.clone()).collect();
     let room = started.options.campaign.clone();
     if let Some(room) = &room {
-        campaign_room::verify_current(game_config, process_assets, room)?;
+        campaign_room::verify_current(state, room)?;
     }
     let options = started.options.into_options(&followed)?;
     let speed = options.launch.options.game_speed;
     crate::app::shell_network_setup::install_watch_setup(
-        frontend,
-        match_state,
+        state,
         options,
         crate::app::match_runtime::session::NetworkRoom {
             tournament: started.tournament != 0,
             clan: false,
         },
     )?;
-    match_state.session.canonicalize_online_roster(&names)?;
+    state
+        .match_state
+        .session
+        .canonicalize_online_roster(&names)?;
     if let Some(room) = room {
-        match_state
+        state
+            .match_state
             .session
             .accept_campaign_room(Some(room), speed)?;
-        campaign_room::report_local_files(renderer, frontend, match_state, process_assets, true)?;
+        campaign_room::report_local_files(state, true)?;
     }
     Ok(WatchStart {
         version: started.version,
@@ -299,22 +278,13 @@ pub(super) fn poll_watch(state: &mut AppState, service: &mut LiveService) -> Res
         return Ok(());
     }
     ensure!(!service.maps.failed(), "the match's map did not arrive");
-    if local_map_status(
-        &state.match_state.session,
-        state.frontend.wol.as_ref(),
-        service,
-    ) != 1
-    {
+    if local_map_status(state, service) != 1 {
         return Ok(());
     }
     let watching = service.watching.as_mut().expect("checked watch");
     let start = watching.start.take().expect("checked start");
     let match_id = watching.match_id.clone();
-    let agreement = crate::app::shell_network_setup::agreement::local(
-        state.platform.game_config.as_ref(),
-        &state.match_state.session,
-        &mut state.process_assets,
-    )?;
+    let agreement = crate::app::shell_network_setup::agreement::local(state)?;
     ensure!(
         agreement.version == start.version && agreement.rules_digest == start.rules_digest,
         "this game's version or rules differ from the match's"
@@ -340,28 +310,18 @@ pub(super) fn poll_watch(state: &mut AppState, service: &mut LiveService) -> Res
 
 /// A watch that could not begin: the lobby frees its place, the setup and
 /// any relay route close, and the lobby says why.
-pub(super) fn fail_watch(
-    frontend: &mut FrontendState,
-    window: &Window,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
-    service: &mut LiveService,
-    key: &str,
-) {
-    cancel_watch_start(frontend, window, match_state, service);
-    super::lobby::watch_failed(frontend, process_assets, key);
+pub(super) fn fail_watch(state: &mut AppState, service: &mut LiveService, key: &str) {
+    cancel_watch_start(state, service);
+    super::lobby::watch_failed(state, key);
 }
 
-pub(super) fn cancel_watch_start(
-    frontend: &mut FrontendState,
-    window: &Window,
-    match_state: &mut MatchState,
-    service: &mut LiveService,
-) {
+pub(super) fn cancel_watch_start(state: &mut AppState, service: &mut LiveService) {
     service.stop_watching();
-    end_room(frontend, window, match_state, service);
-    if match_state.session.network_setup().is_some() || frontend.network_setup_protocol.is_some() {
-        crate::app::shell_network_setup::abandon_for_wol_runner(frontend, match_state);
+    end_room(state, service);
+    if state.match_state.session.network_setup().is_some()
+        || state.frontend.network_setup_protocol.is_some()
+    {
+        crate::app::shell_network_setup::abandon_for_wol_runner(state);
     }
 }
 
@@ -518,10 +478,7 @@ pub(crate) fn begin_spawned_match(
         .collect();
     let host_name = users[0].0.clone();
     crate::app::shell_network_setup::install_external_setup(
-        state.platform.game_config.as_ref(),
-        &mut state.frontend,
-        &mut state.match_state,
-        &state.process_assets,
+        state,
         launch,
         crate::app::match_runtime::session::NetworkReturnContext::Wol,
     )?;
@@ -546,7 +503,7 @@ pub(crate) fn begin_spawned_match(
     );
     // Keep this visit's own worker even on failure: no lobby worker may
     // take its place while the process exits.
-    put_service(&mut state.frontend, service);
+    put_service(state, service);
     admitted
 }
 
@@ -554,26 +511,29 @@ pub(crate) fn begin_spawned_match(
 /// the ordinary cleanup owner, so an unacknowledged `finish` still settles
 /// before notifying the host and stopping the event loop.
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-pub(crate) fn discard_spawned_visit(frontend: &mut crate::app::frontend::state::FrontendState) {
-    if !crate::app::shell_wol::spawned_visit(frontend.wol.as_ref()) {
+pub(crate) fn discard_spawned_visit(state: &mut AppState) {
+    if !crate::app::shell_wol::spawned_visit(state) {
         return;
     }
-    let Some(mut visit) = frontend.wol.take() else {
+    let Some(mut visit) = state.frontend.wol.take() else {
         return;
     };
     if let Some(service) = visit.live_service.take() {
-        frontend.online_cleanup.retire(service, Instant::now());
+        state
+            .frontend
+            .online_cleanup
+            .retire(service, Instant::now());
     }
 }
 
-pub(super) fn spawned_visit_mut(wol: Option<&mut WolVisit>) -> Option<&mut SpawnedVisit> {
-    wol?.spawned.as_mut()
+pub(super) fn spawned_visit_mut(state: &mut AppState) -> Option<&mut SpawnedVisit> {
+    state.frontend.wol.as_mut()?.spawned.as_mut()
 }
 
 /// The external launch's match returned or failed: report it, then quit.
 /// False when this launch has no spawned online visit.
-pub(crate) fn end_spawned_match(wol: Option<&mut WolVisit>) -> bool {
-    let Some(spawned) = spawned_visit_mut(wol) else {
+pub(crate) fn end_spawned_match(state: &mut AppState) -> bool {
+    let Some(spawned) = spawned_visit_mut(state) else {
         return false;
     };
     spawned
@@ -584,21 +544,11 @@ pub(crate) fn end_spawned_match(wol: Option<&mut WolVisit>) -> bool {
 
 /// `finish` with the result after a match, else `leave` for a failed
 /// admission; the process quits on its acknowledgement or the deadline.
-pub(super) fn poll_spawned_exit(
-    platform: &PlatformState,
-    renderer: &RendererState,
-    diag: &DiagnosticsState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
-    audio: &mut AppAudioRuntime,
-    persistence: &PersistenceState,
-    service: &mut LiveService,
-) {
-    let result = crate::app::App::match_result(frontend)
+pub(super) fn poll_spawned_exit(state: &mut AppState, service: &mut LiveService) {
+    let result = crate::app::App::match_result(state)
         .unwrap_or(crate::app::cncnet::ExternalMatchResult::Quit);
-    let opponents_left = frontend.external_progress.opponents_left;
-    let Some(spawned) = spawned_visit_mut(frontend.wol.as_mut()) else {
+    let opponents_left = state.frontend.external_progress.opponents_left;
+    let Some(spawned) = spawned_visit_mut(state) else {
         return;
     };
     let Some(deadline) = spawned.exit_deadline.filter(|_| !spawned.quit) else {
@@ -619,16 +569,7 @@ pub(super) fn poll_spawned_exit(
     }
     if (service.finishing.is_none() && service.leaving.is_none()) || now >= deadline {
         spawned.quit = true;
-        crate::app::App::start_quit_cascade(
-            platform,
-            renderer,
-            diag,
-            frontend,
-            match_state,
-            process_assets,
-            audio,
-            persistence,
-        );
+        crate::app::App::start_quit_cascade(state);
     }
 }
 
@@ -640,25 +581,18 @@ fn enter_restored_start(
     match_id: String,
     pings: &[i32],
 ) -> Result<()> {
-    crate::app::lan_service::mark_online_restore(&mut state.match_state)?;
+    crate::app::lan_service::mark_online_restore(state)?;
     let start = enter_timed_start(state, service, match_id, pings);
     if service.watching.is_none() {
         return start;
     }
     match start {
         Ok(()) => {
-            super::lobby::watch_admitted(&mut state.frontend, &mut state.match_state.session);
+            super::lobby::watch_admitted(state);
         }
         Err(error) => {
             log::warn!("Could not start the watched match: {error:#}");
-            fail_watch(
-                &mut state.frontend,
-                &state.platform.window,
-                &mut state.match_state,
-                &state.process_assets,
-                service,
-                "VERA:WatchCouldNotStart",
-            );
+            fail_watch(state, service, "VERA:WatchCouldNotStart");
         }
     }
     Ok(())
@@ -682,7 +616,7 @@ pub(super) fn poll_relay(state: &mut AppState, service: &mut LiveService) -> Res
         if transport.relay_ready() {
             let transport = pending.transport.take().expect("ready pending relay");
             crate::app::lan_service::install_online_transport(
-                &mut state.match_state,
+                state,
                 transport,
                 &pending.host_name,
             )?;
@@ -696,7 +630,7 @@ pub(super) fn poll_relay(state: &mut AppState, service: &mut LiveService) -> Res
         }
     }
     if pending.probes_started && !pending.latencies_reported {
-        if let Some(pings) = crate::app::lan_service::online_peer_round_trips(&state.match_state) {
+        if let Some(pings) = crate::app::lan_service::online_peer_round_trips(state) {
             let pings: Vec<_> = pings.into_iter().map(|(source_index, round_trip_ms)|
                 json!({"source_index":source_index,"round_trip_ms":round_trip_ms})).collect();
             let match_id = pending.match_id.clone();

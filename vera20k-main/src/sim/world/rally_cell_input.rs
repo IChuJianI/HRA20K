@@ -9,14 +9,12 @@ use crate::rules::object_type::FactoryType;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::components::DriveCoord;
-use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::find_nearby_cell::{
     NearbyArgs, NearbyFootprint, NearbyQuery, PassabilityArgs, find_nearby_passable_cell,
     map_owned_radius_cap,
 };
 use crate::sim::occupancy::RawCellOccupationGrid;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
-use crate::sim::world::sim_map_services::map_size_diamond;
 
 impl Simulation {
     /// BuildingClass::SetRallyPoint443860 prepares each factory's cell before
@@ -70,7 +68,8 @@ impl Simulation {
         let bounds = self
             .playfield_bounds
             .ok_or("rally input lacks playfield bounds")?;
-        let size = map_size_diamond(self.playfield_bounds(), self.playfield_size_height())
+        let size = self
+            .map_size_diamond()
             .ok_or("rally input lacks native map dimensions")?;
         let cells = if control.is_none() {
             NativeCellQuery::canonical(terrain)
@@ -85,7 +84,6 @@ impl Simulation {
             bounds,
             size,
             self.session.binary_frame(),
-            rules.npatch_fixes(),
             &RallyCellClick {
                 clicked: (clicked.0 as i16, clicked.1 as i16),
                 location: crate::sim::movement::ground_pose::position_world_coord(&entity.position),
@@ -146,30 +144,20 @@ impl Simulation {
             i32::from((location.x / 256) as i16),
             i32::from((location.y / 256) as i16),
         );
-        let found = nearby_passable_cell(
-            self.playfield_bounds(),
-            self.playfield_size_height(),
-            &self.substrate.occupancy,
-            &self.substrate.raw_cell_occupation,
-            &self.substrate.entities,
-            &self.terrain_objects,
-            self.zone_grid.as_ref(),
-            self.path_grid.as_deref(),
-            self.resolved_terrain.as_ref(),
-            self.overlay_grid.as_ref(),
-            self.session.binary_frame(),
-            origin,
-            NearbyArgs::plain(
-                PassabilityArgs {
-                    speed_type: SpeedType::Float,
-                    required_zone_id: None,
-                    movement_zone: MovementZone::Water,
-                    bridge_aware_zone: false,
-                },
-                NearbyFootprint::new(5, 5),
-            ),
-        )
-        .unwrap_or((0, 0));
+        let found = self
+            .nearby_passable_cell(
+                origin,
+                NearbyArgs::plain(
+                    PassabilityArgs {
+                        speed_type: SpeedType::Float,
+                        required_zone_id: None,
+                        movement_zone: MovementZone::Water,
+                        bridge_aware_zone: false,
+                    },
+                    NearbyFootprint::new(5, 5),
+                ),
+            )
+            .unwrap_or((0, 0));
         let clicked = (found.0.wrapping_add(2), found.1.wrapping_add(2));
         if clicked == (0, 0) {
             return;
@@ -210,7 +198,6 @@ fn resolve_rally_cell_click(
     bounds: PlayfieldBounds,
     size: (i32, i32),
     frame: u32,
-    npatch: bool,
     click: &RallyCellClick,
 ) -> Result<Option<(u16, u16)>, String> {
     let (speed_type, movement_zone) = if click.naval {
@@ -258,27 +245,7 @@ fn resolve_rally_cell_click(
         },
         frame,
     )
-    .filter(|cell| *cell != (0, 0))
-    .filter(|&cell| {
-        // NPatch (NPExt bug-fix changelog item 17, issue #2953): a naval
-        // factory's rally accepts only a water cell. Native `SetRallyPoint`
-        // (`0x00443860`) resolves the click in the Amphibious zone (4), so a
-        // land cell there was accepted and beached the ships. RESIDUAL: a
-        // refused click still plays the new-rally announcement and keeps the
-        // Move cursor, and the opening shipyard rally takes no rally when its
-        // offset cell is not water.
-        !(npatch && click.naval)
-            || land_type(cells, cell)
-                == Some(crate::rules::terrain_rules::LandType::Water.as_index())
-    }))
-}
-
-/// A cell's land type, through the query's terrain.
-fn land_type(cells: &NativeCellQuery<'_>, cell: (u16, u16)) -> Option<u8> {
-    cells
-        .terrain()
-        .cell(cell.0, cell.1)
-        .map(|cell| cell.land_type)
+    .filter(|cell| *cell != (0, 0)))
 }
 
 #[cfg(all(test, tests_sim_world_p_s))]
@@ -339,11 +306,11 @@ mod tests {
             actor.position.set_sub_y_for_test(SimFixed::from_num(64));
             actor.set_archive_target(Some(TargetKind::Cell(6, 5)));
             sim.substrate.entities.insert(actor);
-            *sim.resolved_terrain = Some(terrain);
-            *sim.zone_grid = Some(zones.into());
-            *sim.substrate.raw_cell_occupation = raw;
-            *sim.playfield_bounds = Some(bounds());
-            *sim.playfield_size_height = Some(8);
+            sim.resolved_terrain = Some(terrain);
+            sim.zone_grid = Some(zones.into());
+            sim.substrate.raw_cell_occupation = raw;
+            sim.playfield_bounds = Some(bounds());
+            sim.playfield_size_height = Some(8);
             sim.session.set_binary_frame_for_test(100);
             let rng = sim.scenario_rng.state();
             let prepared = sim.factory_rally_cell_input(1, (11, 5), &rules).unwrap();
@@ -415,7 +382,6 @@ mod tests {
                 bounds(),
                 (8, 8),
                 input["frame"].as_u64().unwrap_or(100) as u32,
-                false,
                 &RallyCellClick {
                     clicked: (clicked.0 as i16, clicked.1 as i16),
                     location: coord(input.get("source").unwrap_or(&json!([1344, 1344, 0]))),
@@ -430,8 +396,6 @@ mod tests {
             )
             .unwrap();
             let expected = pair(&row["nearby"][0]["result"]);
-            // These native rows pin stock rules; the NPatch naval refusal is
-            // covered by `npatch_a_naval_rally_refuses_a_land_click`.
             assert_eq!(result, (expected != (0, 0)).then_some(expected), "{input}");
             let dummy = pair(&row["nearby"][0]["dummy_at_return"]);
             assert_eq!(
@@ -467,7 +431,6 @@ mod tests {
                     bounds(),
                     (8, 8),
                     100,
-                    false,
                     &click,
                 )
                 .unwrap()
@@ -476,54 +439,5 @@ mod tests {
         let walls = crate::sim::overlay_grid::test_wall_overlays(&mut terrain, &[(11, 5)]);
         let answer = resolve(&terrain, Some(&walls)).expect("a neighbour passes");
         assert_ne!(answer, (11, 5));
-    }
-}
-
-#[cfg(test)]
-mod npatch_rally_tests {
-    use serde_json::json;
-
-    use super::super::native_cell_input_test_fixture::{bounds, coord, native_fixture};
-    use super::*;
-
-    /// NPATCH (NPExt bug-fix changelog item 17, issue #2953): a naval
-    /// factory's rally click on a land cell is refused; a water click still
-    /// resolves. Stock resolves the land click through the amphibious zone.
-    #[test]
-    fn npatch_a_naval_rally_refuses_a_land_click() {
-        let (terrain, zones, raw) = native_fixture(&json!({}));
-        let cells = NativeCellQuery::isolated(&terrain);
-        let naval = RallyCellClick {
-            clicked: (11, 5),
-            location: coord(&json!([1344, 1344, 0])),
-            factory: Some(FactoryType::UnitType),
-            naval: true,
-        };
-        let stock = resolve_rally_cell_click(
-            &cells,
-            &zones,
-            &raw,
-            None,
-            bounds(),
-            (8, 8),
-            100,
-            false,
-            &naval,
-        )
-        .unwrap();
-        assert!(stock.is_some(), "stock accepts the land click");
-        let npatch = resolve_rally_cell_click(
-            &cells,
-            &zones,
-            &raw,
-            None,
-            bounds(),
-            (8, 8),
-            100,
-            true,
-            &naval,
-        )
-        .unwrap();
-        assert_eq!(npatch, None, "a land click is refused");
     }
 }

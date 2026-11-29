@@ -5,7 +5,6 @@ use crate::rules::foundation::Foundation;
 use crate::sim::anim_class::{AnimConstructorInput, AnimWorldCoord};
 use crate::sim::components::AnimClassSpawnDescriptor;
 use crate::sim::movement::ground_pose;
-use crate::sim::world::cell_grid;
 
 pub(super) fn spawn(
     world: &mut Simulation,
@@ -69,11 +68,7 @@ pub(super) fn spawn(
             1
         };
         let (x, y) = super::super::inviso_scatter::random_direction_coord(
-            cell_grid(
-                world.playfield_bounds(),
-                world.playfield_size_height(),
-                world.resolved_terrain.as_ref(),
-            ),
+            world.cell_grid(),
             &mut world.scenario_rng,
             x,
             y,

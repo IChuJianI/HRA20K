@@ -2,9 +2,7 @@ use super::*;
 use crate::sim::components::{DriveCoord, NavTargetRef};
 use crate::sim::house_state::HouseState;
 use crate::sim::mission::{MissionId, MissionType};
-use crate::sim::movement::foot_coordinate::foot_navigation_coordinate;
 use crate::sim::movement::{FacingClass, locomotor::LocomotorState};
-use crate::sim::world::owner_is_human;
 
 fn no_rules() -> RuleSet {
     RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str("")).unwrap()
@@ -548,23 +546,7 @@ fn unit_null_arm_moves_hover_and_jumpjet_units() {
     }
     let rng = sim.scenario_rng.state();
     let flags = ScatterFlags::new(true, true);
-    let cell = scatter_nearby_cell(
-        sim.playfield_bounds(),
-        sim.playfield_size_height(),
-        &sim.substrate.occupancy,
-        &sim.substrate.raw_cell_occupation,
-        &sim.substrate.entities,
-        &sim.interner,
-        &sim.terrain_objects,
-        sim.zone_grid.as_ref(),
-        sim.path_grid.as_deref(),
-        sim.resolved_terrain.as_ref(),
-        sim.overlay_grid.as_ref(),
-        sim.session.binary_frame(),
-        hover,
-        &rules,
-    )
-    .unwrap();
+    let cell = sim.scatter_nearby_cell(hover, &rules).unwrap();
     assert!(
         !sim.scatter(
             hover,
@@ -586,23 +568,7 @@ fn unit_null_arm_moves_hover_and_jumpjet_units() {
         Some(crate::sim::components::NavTargetRef::cell(cell.0, cell.1))
     );
     assert_eq!((unit.position.rx(), unit.position.ry()), (10, 10));
-    let cell = scatter_nearby_cell(
-        sim.playfield_bounds(),
-        sim.playfield_size_height(),
-        &sim.substrate.occupancy,
-        &sim.substrate.raw_cell_occupation,
-        &sim.substrate.entities,
-        &sim.interner,
-        &sim.terrain_objects,
-        sim.zone_grid.as_ref(),
-        sim.path_grid.as_deref(),
-        sim.resolved_terrain.as_ref(),
-        sim.overlay_grid.as_ref(),
-        sim.session.binary_frame(),
-        jumpjet,
-        &rules,
-    )
-    .unwrap();
+    let cell = sim.scatter_nearby_cell(jumpjet, &rules).unwrap();
     assert!(
         !sim.scatter(
             jumpjet,
@@ -672,35 +638,15 @@ fn unit_null_arm_matches_original_execution() {
             sim.substrate
                 .entities
                 .insert(with_mission(&actor, MissionType::Guard));
-            *sim.interner = crate::sim::intern::test_interner();
+            sim.interner = crate::sim::intern::test_interner();
             1
         };
-        let nav = foot_navigation_coordinate(
-            &sim.substrate.entities,
-            sim.resolved_terrain.as_ref(),
-            unit,
-        )
-        .unwrap();
+        let nav = sim.foot_navigation_coordinate(unit).unwrap();
         assert_eq!(
             serde_json::json!([nav.x / 256, nav.y / 256]),
             row["fnpc_seed"]
         );
-        let cell = scatter_nearby_cell(
-            sim.playfield_bounds(),
-            sim.playfield_size_height(),
-            &sim.substrate.occupancy,
-            &sim.substrate.raw_cell_occupation,
-            &sim.substrate.entities,
-            &sim.interner,
-            &sim.terrain_objects,
-            sim.zone_grid.as_ref(),
-            sim.path_grid.as_deref(),
-            sim.resolved_terrain.as_ref(),
-            sim.overlay_grid.as_ref(),
-            sim.session.binary_frame(),
-            unit,
-            &rules,
-        );
+        let cell = sim.scatter_nearby_cell(unit, &rules);
         assert_eq!(cell.is_some(), found, "{input}");
         let before = serde_json::to_value(sim.substrate.entities.get(unit).unwrap()).unwrap();
         let rng = sim.scenario_rng.state();
@@ -794,7 +740,7 @@ fn receive_damage_scatter_gates_match_original_execution() {
         }
         let owner = actor.owner();
         let mut sim = Simulation::new();
-        *sim.interner = crate::sim::intern::test_interner();
+        sim.interner = crate::sim::intern::test_interner();
         let mut house = HouseState::new(owner, 0, None, flag("human"), 0, 10);
         house.set_player_control_for_test(flag("player_control"));
         sim.houses.register(house);
@@ -809,7 +755,7 @@ fn receive_damage_scatter_gates_match_original_execution() {
             "refused" => DamageRetaliation::Refused,
             other => panic!("unknown retaliation {other}"),
         };
-        let human = owner_is_human(&sim.session, &sim.houses, owner);
+        let human = sim.owner_is_human(owner);
         let admitted = receive_damage_scatter_admitted(
             sim.substrate.entities.get(1).unwrap(),
             retaliation,
@@ -954,7 +900,7 @@ fn unit_source_arm_matches_original_execution() {
             );
         }
         let nav_before = actor.navigation.nav_com();
-        *sim.scenario_rng = crate::sim::rng::SimRng::new(input["seed"].as_u64().unwrap_or(1));
+        sim.scenario_rng = crate::sim::rng::SimRng::new(input["seed"].as_u64().unwrap_or(1));
         let checks = row["checks"].as_array().unwrap();
         fresh_oracle_seam::install(
             checks
@@ -1082,23 +1028,7 @@ fn an_idle_tank_behind_a_cliff_scatters_every_sixty_four_frames() {
         .set_nav_com_for_test(None);
     let rng = sim.scenario_rng.state();
     sim.session.set_binary_frame_for_test(127);
-    let cell = scatter_nearby_cell(
-        sim.playfield_bounds(),
-        sim.playfield_size_height(),
-        &sim.substrate.occupancy,
-        &sim.substrate.raw_cell_occupation,
-        &sim.substrate.entities,
-        &sim.interner,
-        &sim.terrain_objects,
-        sim.zone_grid.as_ref(),
-        sim.path_grid.as_deref(),
-        sim.resolved_terrain.as_ref(),
-        sim.overlay_grid.as_ref(),
-        sim.session.binary_frame(),
-        tank,
-        &rules,
-    )
-    .unwrap();
+    let cell = sim.scatter_nearby_cell(tank, &rules).unwrap();
     assert_eq!(
         idle_scatter(&mut sim, 127),
         Some(NavTargetRef::cell(cell.0, cell.1))

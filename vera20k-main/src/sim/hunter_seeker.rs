@@ -80,7 +80,7 @@ impl crate::sim::world::Simulation {
                 || candidate.lifecycle.in_limbo()
                 || !candidate.is_object_alive()
                 || !candidate.in_playfield()
-                || candidate.is_warped_out() // Ares 3.0 10043030..1004303A, vt+1D4
+                || candidate.temporal.is_warped()
                 || crate::sim::superweapon::invulnerability::is_invulnerable(
                     candidate.invulnerability.as_ref(),
                     self.session.binary_frame(),
@@ -261,13 +261,9 @@ impl crate::sim::world::Simulation {
             .resolved_terrain
             .as_ref()
             .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
-        let Some(mut at) = crate::sim::movement::ground_pose::target_get_coords(
-            target,
-            &self.substrate.entities,
-            &self.substrate.voxel_anims,
-            &self.terrain_objects,
-            cells.as_ref(),
-        ) else {
+        let Some(mut at) =
+            crate::sim::movement::ground_pose::target_get_coords(target, self, cells.as_ref())
+        else {
             return;
         };
         let floor = crate::sim::projectile::projectile_ground_z(
@@ -369,14 +365,9 @@ impl crate::sim::world::Simulation {
         };
         if distance < descend {
             let cells = terrain.map(crate::map::resolved_terrain::NativeCellQuery::canonical);
-            let target_z = crate::sim::movement::ground_pose::target_get_coords(
-                target,
-                &self.substrate.entities,
-                &self.substrate.voxel_anims,
-                &self.terrain_objects,
-                cells.as_ref(),
-            )
-            .map_or(0, |at| at.z);
+            let target_z =
+                crate::sim::movement::ground_pose::target_get_coords(target, self, cells.as_ref())
+                    .map_or(0, |at| at.z);
             let floor = floor_at(own.x, own.y, own.z);
             let height = floor.wrapping_add(flight_level);
             let ratio = X::div(X::load_i32(distance), X::load_i32(descend))

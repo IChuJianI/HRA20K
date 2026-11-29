@@ -15,7 +15,6 @@ use crate::sim::mission::MissionType;
 use crate::sim::movement::air_movement;
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::world::Simulation;
-use crate::sim::world::sim_house_ownership::owner_is_human;
 
 /// The cell-spread band `0x00500300` walks: its literal 0x171 entries
 /// (`0x0050033A`), the count table's radius 11.
@@ -71,7 +70,7 @@ impl Simulation {
         GuardFacts {
             height: air_movement::current_fly_height(entity, self.resolved_terrain.as_ref()),
             flight_level: air_movement::type_flight_level(entity, Some((rules, &self.interner))),
-            team: self.team_script_vm.team_of(id).is_some(),
+            team: self.team_script_vm.team_for_member(id).is_some(),
             nav_com: entity.navigation.nav_com().is_some(),
             weapon: object.is_some_and(|object| {
                 crate::sim::combat::combat_weapon::primary_for_tier(object, entity.veterancy.rank())
@@ -88,7 +87,7 @@ impl Simulation {
             }),
             ammo: entity.ammo().map_or(-1, |ammo| ammo.current()),
             type_ammo: object.map_or(0, |object| object.ammo),
-            human: owner_is_human(&self.session, &self.houses, entity.owner()),
+            human: self.owner_is_human(entity.owner()),
         }
     }
 

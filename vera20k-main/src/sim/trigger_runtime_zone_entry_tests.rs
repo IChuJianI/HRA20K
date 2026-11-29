@@ -9,7 +9,6 @@ use super::tests::{
 };
 use super::*;
 use crate::sim::movement::PerCellReason;
-use crate::sim::world::map_size_diamond;
 
 fn install_zone_event(
     sim: &mut Simulation,
@@ -127,7 +126,7 @@ fn zone_entry_country_predicate_rejects_another_house() {
 /// arrival consumer from the already-tested topology producer.
 fn separate_zone(sim: &mut Simulation, cell: (u16, u16)) {
     let (x, y) = crate::sim::pathfinding::zone_build::native_zone_grid_position(
-        map_size_diamond(sim.playfield_bounds(), sim.playfield_size_height()).unwrap(),
+        sim.map_size_diamond().unwrap(),
         (cell.0 as i16, cell.1 as i16),
     )
     .unwrap();
@@ -349,7 +348,7 @@ fn last_reference_line_tag_preserves_the_arrival_cells_independent_tag() {
         &mut terrain,
         (1..height).flat_map(|y| (1..width).map(move |x| (i32::from(x), i32::from(y)))),
     );
-    *sim.resolved_terrain = Some(terrain);
+    sim.resolved_terrain = Some(terrain);
     let arrival_cell = Simulation::trigger_cell_identity(&sim.resolved_terrain, (17, 15));
     let line_cell = Simulation::trigger_cell_identity(&sim.resolved_terrain, (19, 15));
     let other_tag = sim.trigger_runtime.cell_tags[&arrival_cell];

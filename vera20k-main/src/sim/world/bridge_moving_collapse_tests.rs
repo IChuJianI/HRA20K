@@ -10,7 +10,6 @@ use crate::sim::movement::at_coord::AtCoordQuery;
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::occupancy::{CellObjectMember, RawCellKey};
 use crate::sim::world::TickLane;
-use crate::sim::world::cell_content::cell_object_list_location;
 use crate::skirmish_launch::{AiDifficulty, LaunchCountry};
 
 fn hills_battle() -> Option<crate::headless_scenario::HeadlessScenario> {
@@ -96,15 +95,7 @@ fn retail_hills_ordinary_move_reserves_a_collapsing_deck_cell() {
             .substrate
             .raw_cell_occupation
             .bits_at(RawCellKey::Real(target.0, target.1), MovementLayer::Bridge);
-        let list = cell_object_list_location(
-            sim.playfield_bounds(),
-            sim.playfield_size_height(),
-            &sim.substrate.occupancy,
-            &sim.substrate.entities,
-            &sim.terrain_objects,
-            sim.resolved_terrain.as_ref(),
-            CellObjectMember::Entity(id),
-        );
+        let list = sim.cell_object_list_location(CellObjectMember::Entity(id));
         let matches = AtCoordQuery::from_entity(actor).is_some_and(|q| q.matches(probe));
         if step < 8 || raw != 0 {
             eprintln!(
@@ -167,16 +158,8 @@ fn retail_hills_ordinary_move_reserves_a_collapsing_deck_cell() {
                 "fatal receiver clears the committed deck reservation"
             );
             assert!(
-                cell_object_list_location(
-                    sim.playfield_bounds(),
-                    sim.playfield_size_height(),
-                    &sim.substrate.occupancy,
-                    &sim.substrate.entities,
-                    &sim.terrain_objects,
-                    sim.resolved_terrain.as_ref(),
-                    CellObjectMember::Entity(id)
-                )
-                .is_none()
+                sim.cell_object_list_location(CellObjectMember::Entity(id))
+                    .is_none()
             );
             assert_eq!(
                 sim.pending_bridge_collapses.at(0),
@@ -470,15 +453,7 @@ fn retail_hills_tanya_charge_collapses_under_an_ordinary_incoming_tank() {
         let at = actor
             .and_then(AtCoordQuery::from_entity)
             .is_some_and(|q| q.matches(probe));
-        let list = cell_object_list_location(
-            sim.playfield_bounds(),
-            sim.playfield_size_height(),
-            &sim.substrate.occupancy,
-            &sim.substrate.entities,
-            &sim.terrain_objects,
-            sim.resolved_terrain.as_ref(),
-            CellObjectMember::Entity(victim),
-        );
+        let list = sim.cell_object_list_location(CellObjectMember::Entity(victim));
         if raw != 0 && at && list.is_some_and(|(p, _)| p != (76, 75)) {
             observed_claim = Some(step + 1);
             eprintln!("C4chain claimstep{} raw{raw:x} list{list:?}", step + 1);

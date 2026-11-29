@@ -259,10 +259,7 @@ fn can_affect_target(
 
 /// `WarheadTypeExt::GetCritChance` (`Detonate.cpp:745..791`): zero for a
 /// warhead that cannot crit, else its `Crit.Chance`, the `CRITCHANCE` rank
-/// ability's `VeteranCritChance` and the AttachEffect fold. The owner's
-/// Wasm module `CritMultiplier` and `CritExtraChance` modifiers
-/// (`ext_modules::modifiers`) join that fold as one more effect for every
-/// warhead: the multiplier on the chance, the extra beside the effects'.
+/// ability's `VeteranCritChance` and the AttachEffect fold.
 #[cfg(feature = "phobos")]
 fn get_crit_chance(
     world: &Simulation,
@@ -293,12 +290,8 @@ fn get_crit_chance(
     // Phobos `GetCritChance`'s AttachEffect fold: every active effect whose
     // block is more than the identity multiplies the chance and adds its
     // extra chance, gated by the Allow/Disallow warhead lists.
-    let module = owner.module_crit_terms();
     if !owner.phobos_stat_multipliers().has_crit_modifiers {
-        return match module {
-            None => chance,
-            Some((multiplier, extra)) => chance * multiplier + extra,
-        };
+        return chance;
     }
     let effects = rules.attach_effect_types().types();
     let mut extra_chance = 0.0;
@@ -324,10 +317,7 @@ fn get_crit_chance(
         chance *= effect.crit_multiplier.max(0.0);
         extra_chance += effect.crit_extra_chance;
     }
-    match module {
-        None => chance + extra_chance,
-        Some((multiplier, extra)) => chance * multiplier + (extra_chance + extra),
-    }
+    chance + extra_chance
 }
 
 #[cfg(feature = "phobos")]

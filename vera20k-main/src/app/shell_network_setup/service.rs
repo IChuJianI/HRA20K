@@ -2,18 +2,11 @@
 //! share these shell boundaries; this owner applies admission and UI effects.
 
 use super::*;
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::session::MatchSession;
 use crate::app::match_runtime::session::PeerChoicesChange;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::process_assets::ProcessAssets;
-use crate::app::renderer_state::RendererState;
-use crate::app::shell_network_setup::NetworkSetupProtocol;
 use crate::app::shell_route::ShellRoute;
 use crate::skirmish_launch::{LaunchTeam, SkirmishLaunchSession, SkirmishLocalSlot};
 use crate::ui::lan_shell::LanChatLine;
 use crate::ui::shell::modal::ShellBox;
-use crate::util::config::GameConfig;
 use crate::util::time::Instant;
 
 /// A host's full options as `0x005E3D10`'s default (digit-led) arm decodes
@@ -109,14 +102,14 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
     // a lobby visitor's room goes on hidden behind the lobby page.
     anyhow::ensure!(
         (state.frontend.shell_route == ShellRoute::NetworkSetup
-            || crate::app::shell_wol::lobby::visiting(state.frontend.wol.as_ref())
-            || super::quick_match(state.frontend.network_setup_protocol.as_ref())
-            || super::external(state.frontend.network_setup_protocol.as_ref()))
+            || crate::app::shell_wol::lobby::visiting(state)
+            || super::quick_match(state)
+            || super::external(state))
             && state.frontend.network_setup_protocol.is_some(),
         "no network setup is active"
     );
-    let dialog = super::dialog(&state.frontend, &state.match_state);
-    if super::external(state.frontend.network_setup_protocol.as_ref())
+    let dialog = super::dialog(state);
+    if super::external(state)
         && !dialog.wol()
         && matches!(
             event,
@@ -167,40 +160,27 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
         NetworkSetupEvent::ParticipantJoined(human) if dialog.wol() => {
             let name = human.name.clone();
             state.match_state.session.add_network_participant(human)?;
-            tell_joined(
-                &state.renderer,
-                &mut state.frontend,
-                &state.match_state,
-                &state.process_assets,
-                dialog,
-                &name,
-            );
+            tell_joined(state, dialog, &name);
             // Join sink 0x7A6625: every acceptance clears, Accept enables.
-            super::wol::clear_guest_acceptance(
-                &mut state.frontend.network_setup_protocol,
-                &mut state.match_state.session,
-            )?;
+            super::wol::clear_guest_acceptance(state)?;
             // Sink vt+0x28 plays [AudioVisual] PlayerJoined (0x750920) for a
             // remote game-channel join.
-            App::play_shell_rules_sound(
-                &state.frontend,
-                &state.match_state,
-                &state.process_assets,
-                &mut state.audio.sfx_player,
-                |rules| rules.general.player_joined_sound(),
-            );
+            let sound = state
+                .rules()
+                .and_then(|rules| rules.general.player_joined_sound())
+                .map(str::to_owned);
+            App::play_shell_ui_sound_by_id(state, sound.as_deref());
             if dialog.host {
                 // VERA: the host may wait in another window, which hears no
                 // sound (the activation edge stops the primary output).
                 state.platform.request_attention(false);
             }
-            let quick_match = super::quick_match(state.frontend.network_setup_protocol.as_ref());
+            let quick_match = super::quick_match(state);
             if dialog.host && quick_match {
                 // 0x007A6DC2..0x007A6E50: modes 1/2 parse the matchbot's
                 // Start payload [0xB73714] (0x5E3D10) and select its
                 // scenario.
-                match crate::app::shell_wol::quick_match::start_options(state.frontend.wol.as_ref())
-                {
+                match crate::app::shell_wol::quick_match::start_options(state) {
                     Some(options) => service_event(state, NetworkSetupEvent::HostSetup(options))?,
                     None => log::warn!("WOL Quick Match host has no matchbot options"),
                 }
@@ -208,12 +188,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             if dialog.host {
                 // 0x7A6E5A: 0x5E2FA0, the mode's +94 (Cooperative's C0)
                 // before the observer row, names and options.
-                super::cooperative::guest_joined(
-                    &state.renderer,
-                    &mut state.frontend,
-                    &mut state.match_state,
-                    &state.process_assets,
-                )?;
+                super::cooperative::guest_joined(state)?;
             }
             if dialog.host {
                 // 0x7A6E7D..9E: observer row, slot names, options, then
@@ -242,33 +217,20 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
         NetworkSetupEvent::ParticipantJoined(mut human) => {
             if dialog.host {
                 // 0x5E1945..0x5E1973: the mode's +1C/+28 country check.
-                super::cooperative::admit_join_country(
-                    &state.frontend.multiplayer_shell_runtime,
-                    &state.match_state.session,
-                    &mut human.slot,
-                );
-                super::bans::admit_slot(&state.frontend, &state.match_state, &mut human.slot);
+                super::cooperative::admit_join_country(state, &mut human.slot);
+                super::bans::admit_slot(state, &mut human.slot);
             }
             let name = human.name.clone();
             state.match_state.session.add_network_participant(human)?;
-            tell_joined(
-                &state.renderer,
-                &mut state.frontend,
-                &state.match_state,
-                &state.process_assets,
-                dialog,
-                &name,
-            );
+            tell_joined(state, dialog, &name);
             // Type3 admission5E0770 and accepted host type6 at5E1B32.
             // This adapter is the admitted setup (membership>=2); repeated
             // discovery packets never manufacture another participant/cue.
-            App::play_shell_rules_sound(
-                &state.frontend,
-                &state.match_state,
-                &state.process_assets,
-                &mut state.audio.sfx_player,
-                |rules| rules.general.player_joined_sound(),
-            );
+            let sound = state
+                .rules()
+                .and_then(|rules| rules.general.player_joined_sound())
+                .map(str::to_owned);
+            App::play_shell_ui_sound_by_id(state, sound.as_deref());
             if dialog.host {
                 // VERA: as in a WOL room, the host may be in another window.
                 state.platform.request_attention(false);
@@ -280,12 +242,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                     .as_mut()
                     .expect("setup owns protocol");
                 protocol.republish_setup();
-                super::cooperative::guest_joined(
-                    &state.renderer,
-                    &mut state.frontend,
-                    &mut state.match_state,
-                    &state.process_assets,
-                )?;
+                super::cooperative::guest_joined(state)?;
             }
         }
         NetworkSetupEvent::ParticipantLeft { index } => {
@@ -304,25 +261,12 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             if !dialog.wol()
                 && let Some(name) = name
             {
-                tell_room(
-                    &state.renderer,
-                    &mut state.frontend,
-                    &state.match_state,
-                    &state.process_assets,
-                    dialog,
-                    "VERA:PlayerLeftRoom",
-                    &name,
-                );
+                tell_room(state, dialog, "VERA:PlayerLeftRoom", &name);
             }
             if dialog.wol() {
                 // The part sink 0x785740 played PlayerLeft and clears the
                 // acceptances itself (super::wol::user_left).
-                super::cooperative::guest_left(
-                    state.platform.game_config.as_ref(),
-                    &mut state.frontend,
-                    &mut state.match_state.session,
-                    &state.process_assets,
-                )?;
+                super::cooperative::guest_left(state)?;
                 return Ok(());
             }
             // A VERA room's host moves its open spectator row after a leave;
@@ -340,19 +284,12 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             // admitted setup (state2), not a participant-count predicate.
             // Host disappearance has already cleared native membership and
             // uses the separate silent HostLeft return below.
-            App::play_shell_rules_sound(
-                &state.frontend,
-                &state.match_state,
-                &state.process_assets,
-                &mut state.audio.sfx_player,
-                |rules| rules.general.player_left_sound(),
-            );
-            super::cooperative::guest_left(
-                state.platform.game_config.as_ref(),
-                &mut state.frontend,
-                &mut state.match_state.session,
-                &state.process_assets,
-            )?;
+            let sound = state
+                .rules()
+                .and_then(|rules| rules.general.player_left_sound())
+                .map(str::to_owned);
+            App::play_shell_ui_sound_by_id(state, sound.as_deref());
+            super::cooperative::guest_left(state)?;
         }
         NetworkSetupEvent::PlayerChoices {
             index,
@@ -365,22 +302,16 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                     .match_state
                     .session
                     .admit_network_team(index, &mut choices, &mut observer);
-            let mut change = accept_peer_choices(
-                &state.frontend,
-                &mut state.match_state,
-                index,
-                choices,
-                observer,
-            )?;
+            let mut change = accept_peer_choices(state, index, choices, observer)?;
             change.options |= refused;
-            publish_choices(&mut state.frontend, &state.match_state, change);
+            publish_choices(state, change);
         }
         NetworkSetupEvent::Teams(moves) => {
             // Moves made before one fails still publish.
             let mut change = PeerChoicesChange::default();
             let mut result = Ok(());
             for (index, team) in moves {
-                match move_team(&state.frontend, &mut state.match_state, index, team) {
+                match move_team(state, index, team) {
                     Ok(moved) => {
                         change.roster |= moved.roster;
                         change.options |= moved.options;
@@ -391,7 +322,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                     }
                 }
             }
-            publish_choices(&mut state.frontend, &state.match_state, change);
+            publish_choices(state, change);
             result?;
         }
         NetworkSetupEvent::PlayerReady { index, accepted } => {
@@ -436,17 +367,11 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                 _ => None,
             };
             if let Some(key) = key.filter(|_| news) {
-                let map = super::map_display_name(
-                    &state.frontend.scenario_catalog,
-                    &state.match_state.session,
-                )
-                .unwrap_or_default()
-                .to_owned();
+                let map = super::map_display_name(state)
+                    .unwrap_or_default()
+                    .to_owned();
                 super::chat_notice(
-                    &state.renderer,
-                    &mut state.frontend,
-                    &state.match_state,
-                    &state.process_assets,
+                    state,
                     key,
                     &[
                         crate::assets::csf_file::CsfArg::Str(&name),
@@ -456,24 +381,16 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             }
         }
         NetworkSetupEvent::CampaignHostSetup { options, room } => {
-            if super::start_phase(state.frontend.network_setup_protocol.as_ref()).submitted()
-                || crate::app::shell_wol::in_match(state.frontend.wol.as_ref())
-            {
+            if super::start_phase(state).submitted() || crate::app::shell_wol::in_match(state) {
                 return Ok(());
             }
             anyhow::ensure!(
-                dialog.wol()
-                    && !dialog.host
-                    && !super::quick_match(state.frontend.network_setup_protocol.as_ref()),
+                dialog.wol() && !dialog.host && !super::quick_match(state),
                 "invalid online campaign options receiver"
             );
             room.validate()?;
             let speed = options.launch.options.game_speed;
-            let verified = campaign_room::verify_current(
-                state.platform.game_config.as_ref(),
-                &state.process_assets,
-                &room,
-            );
+            let verified = campaign_room::verify_current(state, &room);
             state.match_state.session.accept_network_host_setup(
                 options.launch,
                 options.vacancies,
@@ -491,13 +408,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             if let Err(error) = &verified {
                 log::info!("Online campaign files refused: {error:#}");
             }
-            campaign_room::report_local_files(
-                &state.renderer,
-                &mut state.frontend,
-                &mut state.match_state,
-                &state.process_assets,
-                verified.is_ok(),
-            )?;
+            campaign_room::report_local_files(state, verified.is_ok())?;
         }
         NetworkSetupEvent::HostSetup(HostOptions {
             launch,
@@ -510,9 +421,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             // 0x5E3E73..0x5E3E90: a WOL parse drops every option text while
             // the game runs ([0xB77DC1]) or a StartGame is pending ([0xB77E28]).
             if dialog.wol()
-                && (crate::app::shell_wol::in_match(state.frontend.wol.as_ref())
-                    || super::start_phase(state.frontend.network_setup_protocol.as_ref())
-                        .submitted())
+                && (crate::app::shell_wol::in_match(state) || super::start_phase(state).submitted())
             {
                 return Ok(());
             }
@@ -523,7 +432,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                     .accept_campaign_room(None, launch.options.game_speed)?;
             }
             // Only a Quick Match host parses options it did not author.
-            let quick_match = super::quick_match(state.frontend.network_setup_protocol.as_ref());
+            let quick_match = super::quick_match(state);
             anyhow::ensure!(
                 !dialog.host || quick_match,
                 "a host cannot receive guest-authored host setup"
@@ -541,7 +450,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                 .ok_or_else(|| anyhow::anyhow!("no admitted setup"))?
                 .clone();
             // 0x5E5411..0x5E541D: the current mode's +24 on every parse.
-            if super::cooperative::current(&state.match_state.session) {
+            if super::cooperative::current(state) {
                 state
                     .frontend
                     .multiplayer_shell_runtime
@@ -614,31 +523,14 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                 map_changed,
             )?;
             if !dialog.host {
-                tell_moved(
-                    &state.renderer,
-                    &mut state.frontend,
-                    &state.match_state,
-                    &state.process_assets,
-                    mode_changed,
-                );
+                tell_moved(state, mode_changed);
             }
             // 0x5E542B..0x5E5466: a changed mode's +9C/+20, then +7C.
             if mode_changed {
-                super::cooperative::mode_entered(
-                    state.platform.game_config.as_ref(),
-                    &mut state.frontend,
-                    &mut state.match_state.session,
-                    &state.process_assets,
-                )?;
+                super::cooperative::mode_entered(state)?;
             }
             if let Some(admission) = map_admission {
-                apply_local_map_admission(
-                    &state.renderer,
-                    &mut state.frontend,
-                    &mut state.match_state,
-                    &state.process_assets,
-                    admission,
-                )?;
+                apply_local_map_admission(state, admission)?;
             }
             // 0x005E57DA → 0x005E74E0: a material change frees the preview
             // (0x005E74E9..0x005E7513). RESIDUAL: a guest that cannot verify
@@ -656,10 +548,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             }
             // 0x007A7F72: modes 1-3 skip the guest's preview handling.
             if dialog.wol() && !dialog.host && !quick_match {
-                super::wol::options_preview(
-                    &mut state.frontend.network_setup_protocol,
-                    &mut state.match_state.session,
-                );
+                super::wol::options_preview(state);
             }
             // Full options5E5AAB updates persistent Color for the local name,
             // independently of raw ColorEx and the two country preferences.
@@ -701,14 +590,11 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                 state.match_state.session.set_network_start_seed(seed)?;
             }
             if material {
-                invalidate_local_acceptance(
-                    &mut state.frontend.network_setup_protocol,
-                    &mut state.match_state.session,
-                )?;
+                invalidate_local_acceptance(state)?;
             }
             state.frontend.skirmish_preview_texture = None;
             if dialog.wol() && !dialog.host && quick_match {
-                super::wol::quick_match_accept(&mut state.frontend, &state.match_state.session);
+                super::wol::quick_match_accept(state);
             }
         }
         NetworkSetupEvent::StartPrompt => {
@@ -730,14 +616,9 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                 protocol.accept_eligible = true;
             }
             if !ready {
-                let text = state
-                    .process_assets
-                    .csf_label("GUI:HostGameStartJoiner", "GUI:HostGameStartJoiner");
+                let text = state.csf_label("GUI:HostGameStartJoiner", "GUI:HostGameStartJoiner");
                 crate::app::shell_lan::append_room_chat(
-                    &state.renderer,
-                    &mut state.frontend,
-                    &state.match_state,
-                    &state.process_assets,
+                    state,
                     LanChatLine {
                         text: text.encode_utf16().collect(),
                         color: u32::MAX,
@@ -825,29 +706,18 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             finish_go(state)?;
         }
         NetworkSetupEvent::ControlledGoCompleted => {
-            prepare_local_map_for_handoff(
-                state.platform.game_config.as_ref(),
-                &state.frontend,
-                &mut state.match_state.session,
-                &state.process_assets,
-            )?;
+            prepare_local_map_for_handoff(state)?;
             finish_go(state)?;
         }
         NetworkSetupEvent::CooperativeCampaign(text) => {
             // The 'C' arm (0x005E43CE) follows the parse's WOL drop of every
             // option text (0x005E3E73..0x005E3E90), as HostSetup does.
             if dialog.wol()
-                && (crate::app::shell_wol::in_match(state.frontend.wol.as_ref())
-                    || super::start_phase(state.frontend.network_setup_protocol.as_ref())
-                        .submitted())
+                && (crate::app::shell_wol::in_match(state) || super::start_phase(state).submitted())
             {
                 return Ok(());
             }
-            super::cooperative::campaign_received(
-                &mut state.frontend,
-                &mut state.match_state.session,
-                &text,
-            )?;
+            super::cooperative::campaign_received(state, &text)?;
         }
         NetworkSetupEvent::HostLeft => {
             // The setup closes: only Cooperative +0x90's last step, the
@@ -872,27 +742,13 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                     super::commit_back(state);
                     // VERA's notice belongs to the lobby opened after setup is retired.
                     if notice {
-                        crate::app::shell_lan::report_error(
-                            &state.renderer,
-                            &mut state.frontend,
-                            &state.match_state,
-                            &state.process_assets,
-                            &mut state.audio.sfx_player,
-                            HOST_LEFT_LABEL,
-                        );
+                        crate::app::shell_lan::report_error(state, HOST_LEFT_LABEL);
                     }
                 },
             );
         }
         NetworkSetupEvent::Kicked => {
-            crate::app::shell_lan::report_error(
-                &state.renderer,
-                &mut state.frontend,
-                &state.match_state,
-                &state.process_assets,
-                &mut state.audio.sfx_player,
-                "TXT_REQUEST_DENIED",
-            );
+            crate::app::shell_lan::report_error(state, "TXT_REQUEST_DENIED");
             App::leave_shell_dialog(
                 state,
                 crate::app::frontend::shell_transition::ShellSlideKind::NetworkSetup(dialog),
@@ -900,16 +756,14 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             );
         }
         NetworkSetupEvent::GameStarted { users, pings } => {
-            super::wol::game_started(&mut state.frontend, &mut state.match_state, users, pings)?;
+            super::wol::game_started(state, users, pings)?;
         }
         NetworkSetupEvent::VerifyStarted { pairs } => {
             if pairs {
-                super::wol::verify_connected(&mut state.frontend.network_setup_protocol, 0)?;
+                super::wol::verify_connected(state, 0)?;
             }
         }
-        NetworkSetupEvent::PeerConnected { node } => {
-            super::wol::verify_connected(&mut state.frontend.network_setup_protocol, node)?
-        }
+        NetworkSetupEvent::PeerConnected { node } => super::wol::verify_connected(state, node)?,
         NetworkSetupEvent::Negotiated { result } => super::wol::negotiated(state, result)?,
     }
     Ok(())
@@ -921,38 +775,37 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
 /// other modes' (0x5D67A0) any. LAN's Type18 receiver (`0x005E0D1C`) has no
 /// such check.
 fn accept_peer_choices(
-    frontend: &FrontendState,
-    match_state: &mut MatchState,
+    state: &mut AppState,
     index: usize,
     mut choices: SkirmishLocalSlot,
     observer: bool,
 ) -> anyhow::Result<PeerChoicesChange> {
-    super::bans::admit_slot(frontend, match_state, &mut choices);
-    if !super::dialog(frontend, match_state).wol() {
-        return match_state
+    super::bans::admit_slot(state, &mut choices);
+    if !super::dialog(state).wol() {
+        return state
+            .match_state
             .session
             .accept_lan_peer_choices(index, choices, observer);
     }
-    let countries = super::cooperative::current(&match_state.session)
+    let countries = super::cooperative::current(state)
         .then(|| {
-            frontend
+            state
+                .frontend
                 .multiplayer_shell_runtime
                 .cooperative_player_countries()
         })
         .flatten();
-    match_state
-        .session
-        .accept_network_peer_choices(index, choices, observer, countries.as_deref())
+    state.match_state.session.accept_network_peer_choices(
+        index,
+        choices,
+        observer,
+        countries.as_deref(),
+    )
 }
 
 /// `/balance`'s move of participant `index` to `team`.
-fn move_team(
-    frontend: &FrontendState,
-    match_state: &mut MatchState,
-    index: usize,
-    team: u8,
-) -> anyhow::Result<PeerChoicesChange> {
-    move_player(frontend, match_state, index, LaunchTeam::Team(team), false)
+fn move_team(state: &mut AppState, index: usize, team: u8) -> anyhow::Result<PeerChoicesChange> {
+    move_player(state, index, LaunchTeam::Team(team), false)
 }
 
 /// The host moves participant `index` to `team`, and to the spectators or
@@ -961,13 +814,13 @@ fn move_team(
 /// Team list does (`actions::select`). `/balance` and VERA's room headers
 /// and row lists move players through it.
 pub(super) fn move_player(
-    frontend: &FrontendState,
-    match_state: &mut MatchState,
+    state: &mut AppState,
     index: usize,
     team: LaunchTeam,
     observer: bool,
 ) -> anyhow::Result<PeerChoicesChange> {
-    let launch = match_state
+    let launch = state
+        .match_state
         .session
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("no network setup"))?;
@@ -977,20 +830,20 @@ pub(super) fn move_player(
         .ok_or_else(|| anyhow::anyhow!("unknown participant"))?;
     let mut choices = human.slot.clone();
     choices.team = team;
-    place_player(frontend, match_state, index, choices, observer)
+    place_player(state, index, choices, observer)
 }
 
 /// VERA's host sets a player's whole row: a guest's as the guest's own
 /// choices would (`accept_peer_choices`), checked as those are, its own as
 /// its own, watching or playing again as a guest would.
 pub(super) fn place_player(
-    frontend: &FrontendState,
-    match_state: &mut MatchState,
+    state: &mut AppState,
     index: usize,
     choices: SkirmishLocalSlot,
     observer: bool,
 ) -> anyhow::Result<PeerChoicesChange> {
-    let launch = match_state
+    let launch = state
+        .match_state
         .session
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("no network setup"))?;
@@ -999,15 +852,21 @@ pub(super) fn place_player(
         .get(index)
         .ok_or_else(|| anyhow::anyhow!("unknown participant"))?;
     if index != launch.local_player_index {
-        return accept_peer_choices(frontend, match_state, index, choices, observer);
+        return accept_peer_choices(state, index, choices, observer);
     }
     if observer != human.is_observer() {
-        return match_state.session.move_network_host(choices, observer);
+        return state
+            .match_state
+            .session
+            .move_network_host(choices, observer);
     }
     let row = human
         .raw_slot_index
         .ok_or_else(|| anyhow::anyhow!("moves name seated rows"))?;
-    match_state.session.set_network_row_choices(row, choices)?;
+    state
+        .match_state
+        .session
+        .set_network_row_choices(row, choices)?;
     Ok(PeerChoicesChange {
         roster: false,
         options: true,
@@ -1017,13 +876,10 @@ pub(super) fn place_player(
 /// 0x5EC9F0's advertisement 0x78F000, 0x77DB90's slot names, then 0x5E32D0's
 /// options and the repaint 0x783C80, for what accepted choices changed. A
 /// LAN room has no advertisement.
-pub(super) fn publish_choices(
-    frontend: &mut FrontendState,
-    match_state: &MatchState,
-    change: PeerChoicesChange,
-) {
-    let wol = super::dialog(frontend, match_state).wol();
-    let protocol = frontend
+pub(super) fn publish_choices(state: &mut AppState, change: PeerChoicesChange) {
+    let wol = super::dialog(state).wol();
+    let protocol = state
+        .frontend
         .network_setup_protocol
         .as_mut()
         .expect("setup owns protocol");
@@ -1044,29 +900,25 @@ pub(super) fn publish_choices(
 /// move (`actions::commit_row`), and a new mode may reset every team, so
 /// neither is told. A guest in the join queue hears its place when it joins
 /// or moves up, and when a seat comes free for it.
-fn tell_moved(
-    renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
-    mode_changed: bool,
-) {
-    let several = match_state.session.network_several_observers();
-    let Some(launch) = match_state.session.network_setup() else {
+fn tell_moved(state: &mut AppState, mode_changed: bool) {
+    let several = state.match_state.session.network_several_observers();
+    let Some(launch) = state.match_state.session.network_setup() else {
         return;
     };
     let local = launch.local_player();
     let place = (local.slot.team, local.is_observer());
-    let queue_place = match_state
+    let queue_place = state
+        .match_state
         .session
         .network_queue_place(launch.local_player_index);
     // Online the user list names the host; on LAN its admission does, and
     // VERA's rooms seat it first.
-    let host_name = frontend
+    let host_name = state
+        .frontend
         .network_setup_protocol
         .as_ref()
         .and_then(|protocol| protocol.wol_host.clone())
-        .or_else(|| crate::app::lan_service::admitted_host_room(match_state).map(|(name, _)| name))
+        .or_else(|| crate::app::lan_service::admitted_host_room(state).map(|(name, _)| name))
         .or_else(|| {
             launch
                 .humans
@@ -1075,7 +927,7 @@ fn tell_moved(
                 .map(|human| human.name.clone())
         })
         .unwrap_or_default();
-    let Some(protocol) = frontend.network_setup_protocol.as_mut() else {
+    let Some(protocol) = state.frontend.network_setup_protocol.as_mut() else {
         return;
     };
     let moved = protocol
@@ -1093,10 +945,7 @@ fn tell_moved(
             "VERA:HostMovedYouToTeam",
             &[
                 ("name", name),
-                (
-                    "letter",
-                    &super::view::team_letter(frontend, match_state, process_assets, team),
-                ),
+                ("letter", &super::view::team_letter(state, team)),
             ],
         ),
         (Some(HostMove::OffTeam), _) => {
@@ -1111,10 +960,7 @@ fn tell_moved(
         (None, _) => return,
     };
     crate::app::shell_lan::append_room_chat(
-        renderer,
-        frontend,
-        match_state,
-        process_assets,
+        state,
         LanChatLine {
             text: text.encode_utf16().collect(),
             color: u32::MAX,
@@ -1125,24 +971,13 @@ fn tell_moved(
 /// VERA's room tells everyone in it who came in (`VERA:PlayerJoinedRoom`)
 /// and who left (`VERA:PlayerLeftRoom`); gamemd's rooms only play
 /// [AudioVisual] PlayerJoined and PlayerLeft.
-pub(super) fn tell_room(
-    renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
-    dialog: SetupDialog,
-    key: &str,
-    name: &str,
-) {
+pub(super) fn tell_room(state: &mut AppState, dialog: SetupDialog, key: &str, name: &str) {
     if !dialog.modern {
         return;
     }
     let text = crate::i18n::tr_fill(key, &[("name", &name)]);
     crate::app::shell_lan::append_room_chat(
-        renderer,
-        frontend,
-        match_state,
-        process_assets,
+        state,
         LanChatLine {
             text: text.encode_utf16().collect(),
             color: u32::MAX,
@@ -1151,29 +986,15 @@ pub(super) fn tell_room(
 }
 
 /// VERA's room tells a join once it has settled (`quiet_joins_until`).
-fn tell_joined(
-    renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
-    dialog: SetupDialog,
-    name: &str,
-) {
-    let quiet = frontend
+fn tell_joined(state: &mut AppState, dialog: SetupDialog, name: &str) {
+    let quiet = state
+        .frontend
         .network_setup_protocol
         .as_ref()
         .and_then(|protocol| protocol.quiet_joins_until)
         .is_some_and(|until| Instant::now() < until);
     if !quiet {
-        tell_room(
-            renderer,
-            frontend,
-            match_state,
-            process_assets,
-            dialog,
-            "VERA:PlayerJoinedRoom",
-            name,
-        );
+        tell_room(state, dialog, "VERA:PlayerJoinedRoom", name);
     }
 }
 
@@ -1188,12 +1009,7 @@ pub(crate) fn prepare_lan_guest_handoff(state: &mut AppState) -> anyhow::Result<
             .is_some_and(|protocol| matches!(protocol.lan_go, Some(LanGoWait::GuestPreparing))),
         "no guest GO map preparation is pending"
     );
-    if let Err(error) = prepare_local_map_for_handoff(
-        state.platform.game_config.as_ref(),
-        &state.frontend,
-        &mut state.match_state.session,
-        &state.process_assets,
-    ) {
+    if let Err(error) = prepare_local_map_for_handoff(state) {
         fail_go_handoff(state);
         return Err(error);
     }
@@ -1210,16 +1026,12 @@ pub(crate) fn fail_go_handoff(state: &mut AppState) {
     fail_go_handoff_with_notice(state, "TXT_UNABLE_PLAY_WAAUGH", "TXT_UNABLE_PLAY_WAAUGH");
 }
 
-/// GO's delivery failed: the step that fails the handoff with the
-/// not-responding notice.
-pub(crate) fn fail_go_delivery() -> crate::app::shell_main_menu::ClientStep {
-    crate::app::shell_main_menu::ClientStep::Now(Box::new(|state: &mut AppState| {
-        fail_go_handoff_with_notice(
-            state,
-            "TXT_SYSTEM_NOT_RESPONDING",
-            "The other system is not responding.",
-        )
-    }))
+pub(crate) fn fail_go_delivery(state: &mut AppState) {
+    fail_go_handoff_with_notice(
+        state,
+        "TXT_SYSTEM_NOT_RESPONDING",
+        "The other system is not responding.",
+    );
 }
 
 fn fail_go_handoff_with_notice(state: &mut AppState, label: &str, fallback: &str) {
@@ -1236,15 +1048,15 @@ fn fail_go_handoff_with_notice(state: &mut AppState, label: &str, fallback: &str
     {
         return;
     }
-    if super::external(state.frontend.network_setup_protocol.as_ref()) {
+    if super::external(state) {
         if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
             protocol.lan_go = Some(LanGoWait::Failed);
         }
         App::fail_external_launch(state, "the direct start handshake failed");
         return;
     }
-    let message = state.process_assets.csf_label(label, fallback);
-    let ok = state.process_assets.csf_label("TXT_OK", "OK");
+    let message = state.csf_label(label, fallback);
+    let ok = state.csf_label("TXT_OK", "OK");
     state
         .frontend
         .multiplayer_setup
@@ -1264,21 +1076,17 @@ fn fail_go_handoff_with_notice(state: &mut AppState, label: &str, fallback: &str
         .push(crate::ui::shell::descriptor::DialogResourceId(0xCE));
 }
 
-fn prepare_local_map_for_handoff(
-    game_config: Option<&GameConfig>,
-    frontend: &FrontendState,
-    session: &mut MatchSession,
-    process_assets: &ProcessAssets,
-) -> anyhow::Result<()> {
+fn prepare_local_map_for_handoff(state: &mut AppState) -> anyhow::Result<()> {
     // DD8A0 calls6951F0 again after GO, independently of the setup's earlier
     // title/K probe. Only this successful local-file path canonicalizes the
     // accepted filename at695451..695479.
+    let session = &state.match_state.session;
     if let Some(room) = session.campaign_room() {
-        return super::campaign_room::verify_current(game_config, process_assets, room);
+        return super::campaign_room::verify_current(state, room);
     }
     // A direct spawn's map is the launcher's file beside spawn.ini, loaded
     // by the same owner as a relay spawn's; no host options describe it.
-    if session.host() || super::external(frontend.network_setup_protocol.as_ref()) {
+    if session.host() || super::external(state) {
         return Ok(());
     }
     let file = session
@@ -1309,7 +1117,8 @@ fn prepare_local_map_for_handoff(
                 "generated map preview has not been verified"
             );
             super::maps::checked_staging(
-                &frontend
+                &state
+                    .frontend
                     .multiplayer_shell_runtime
                     .start_staging()
                     .to_w_text(),
@@ -1327,12 +1136,17 @@ fn prepare_local_map_for_handoff(
     let metadata = session
         .network_map_metadata()
         .ok_or_else(|| anyhow::anyhow!("map preparation requires host metadata"))?;
-    let config =
-        game_config.ok_or_else(|| anyhow::anyhow!("map preparation requires the retail root"))?;
-    let assets = process_assets
+    let config = state
+        .platform
+        .game_config
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("map preparation requires the retail root"))?;
+    let assets = state
+        .process_assets
         .manager()
         .ok_or_else(|| anyhow::anyhow!("map preparation requires active retail sources"))?;
-    let file = frontend
+    let file = state
+        .frontend
         .scenario_catalog
         .verify_network_map(file, metadata, &config.paths.ra2_dir, assets)
         .ok_or_else(|| {
@@ -1341,11 +1155,14 @@ fn prepare_local_map_for_handoff(
         .record
         .file_name
         .clone();
-    session.accept_prepared_network_map_filename(file)
+    state
+        .match_state
+        .session
+        .accept_prepared_network_map_filename(file)
 }
 
 pub(super) fn install_received_preview_image(
-    protocol: &mut Option<NetworkSetupProtocol>,
+    state: &mut AppState,
     mut image: crate::map::preview::DecodedPreview,
 ) -> anyhow::Result<()> {
     // CreatePreviewSurface writes the colours into the 16-bit surface.
@@ -1354,7 +1171,11 @@ pub(super) fn install_received_preview_image(
         let [r, g, b] = format.storage_roundtrip_rgb8([pixel[0], pixel[1], pixel[2]]);
         *pixel = [r, g, b, pixel[3]];
     }
-    let protocol = protocol.as_mut().expect("setup owns protocol");
+    let protocol = state
+        .frontend
+        .network_setup_protocol
+        .as_mut()
+        .expect("setup owns protocol");
     protocol.accept_preview_bounds(None);
     protocol.received_preview_count += 1;
     protocol.received_preview = Some((protocol.received_preview_count, image));
@@ -1362,20 +1183,22 @@ pub(super) fn install_received_preview_image(
 }
 
 fn apply_local_map_admission(
-    renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
+    state: &mut AppState,
     admission: crate::app::match_runtime::session::NetworkMapAdmission,
 ) -> anyhow::Result<()> {
     let status = admission.status();
-    let index = match_state
+    let index = state
+        .match_state
         .session
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("no admitted setup"))?
         .local_player_index;
-    match_state.session.set_network_map_status(index, status)?;
-    let protocol = frontend
+    state
+        .match_state
+        .session
+        .set_network_map_status(index, status)?;
+    let protocol = state
+        .frontend
         .network_setup_protocol
         .as_mut()
         .expect("setup owns protocol");
@@ -1390,17 +1213,13 @@ fn apply_local_map_admission(
         2 => Some("GUI:JoinerMapTransfer"),
         _ => None,
     } {
-        let map_name = super::map_display_name(&frontend.scenario_catalog, &match_state.session)
-            .unwrap_or_default();
+        let map_name = super::map_display_name(state).unwrap_or_default();
         let text = crate::assets::csf_file::format_csf(
-            &process_assets.csf_label(key, key),
+            &state.csf_label(key, key),
             &[crate::assets::csf_file::CsfArg::Str(map_name)],
         );
         crate::app::shell_lan::append_room_chat(
-            renderer,
-            frontend,
-            match_state,
-            process_assets,
+            state,
             LanChatLine {
                 text: text.encode_utf16().collect(),
                 color: u32::MAX,
@@ -1412,48 +1231,40 @@ fn apply_local_map_admission(
 
 /// Verified map prefetch uses the editable lobby's existing progress owner
 /// before either LAN GO or WOL negotiation starts.
-pub(crate) fn set_network_map_progress(
-    protocol: &mut Option<NetworkSetupProtocol>,
-    session: &MatchSession,
-    progress: Option<(u32, u32)>,
-) {
-    if let Some(protocol) = protocol.as_mut() {
+pub(crate) fn set_network_map_progress(state: &mut AppState, progress: Option<(u32, u32)>) {
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
         protocol.transfer_progress = progress;
-        if progress.is_some() && !session.host() {
+        if progress.is_some() && !state.match_state.session.host() {
             protocol.accept_eligible = false;
         }
     }
 }
 
 pub(crate) fn accept_network_map_source(
-    renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
+    state: &mut AppState,
     source: crate::map::source::LoadedMapSource,
     effective_digest: String,
 ) -> anyhow::Result<()> {
-    match_state
+    state
+        .match_state
         .session
         .accept_verified_network_map_source(source, effective_digest)?;
-    let protocol = frontend
+    let protocol = state
+        .frontend
         .network_setup_protocol
         .as_mut()
         .ok_or_else(|| anyhow::anyhow!("no editable network setup"))?;
     protocol.accept_verified_map_source();
     apply_local_map_admission(
-        renderer,
-        frontend,
-        match_state,
-        process_assets,
+        state,
         crate::app::match_runtime::session::NetworkMapAdmission::Present,
     )?;
     // VERA: a Quick Match guest accepts with the host's options
     // (`0x007A7F72`), but the online lobby verifies the map after them and
     // VERA's live service refuses an acceptance before then; the verified
     // map accepts again.
-    if super::quick_match(frontend.network_setup_protocol.as_ref()) && !match_state.session.host() {
-        super::wol::quick_match_accept(frontend, &match_state.session);
+    if super::quick_match(state) && !state.match_state.session.host() {
+        super::wol::quick_match_accept(state);
     }
     Ok(())
 }
@@ -1484,30 +1295,30 @@ fn finish_go(state: &mut AppState) -> anyhow::Result<()> {
     // VERA: a guest's match starts without a click. Call back a player in
     // another window now: a hidden window's slide waits for its frames.
     state.platform.request_attention(true);
-    if super::external(state.frontend.network_setup_protocol.as_ref()) {
+    if super::external(state) {
         // A direct spawn has no dialog to slide out.
         super::commit_start(state, seed);
         return Ok(());
     }
-    App::leave_shell_dialog_for_network_start(
-        state,
-        super::dialog(&state.frontend, &state.match_state),
-        seed,
-    );
+    App::leave_shell_dialog_for_network_start(state, super::dialog(state), seed);
     Ok(())
 }
 
 /// Apply an authoritative revision through the same admission/protocol owners as
 /// native unacceptance. Existing map-transfer eligibility remains decisive.
-pub(crate) fn invalidate_network_agreement(
-    protocol: &mut Option<NetworkSetupProtocol>,
-    session: &mut MatchSession,
-) -> anyhow::Result<()> {
-    session.invalidate_network_agreement()?;
-    let local_map = session
+pub(crate) fn invalidate_network_agreement(state: &mut AppState) -> anyhow::Result<()> {
+    state.match_state.session.invalidate_network_agreement()?;
+    let local_map = state
+        .match_state
+        .session
         .network_setup()
-        .and_then(|launch| session.network_map_status(launch.local_player_index));
-    if let Some(protocol) = protocol.as_mut() {
+        .and_then(|launch| {
+            state
+                .match_state
+                .session
+                .network_map_status(launch.local_player_index)
+        });
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
         protocol.start_requested = false;
         protocol.accept_eligible = local_map == Some(1) && protocol.transfer_progress.is_none();
         protocol
@@ -1517,19 +1328,25 @@ pub(crate) fn invalidate_network_agreement(
     Ok(())
 }
 
-fn invalidate_local_acceptance(
-    protocol: &mut Option<NetworkSetupProtocol>,
-    session: &mut MatchSession,
-) -> anyhow::Result<()> {
-    let index = session
+fn invalidate_local_acceptance(state: &mut AppState) -> anyhow::Result<()> {
+    let index = state
+        .match_state
+        .session
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("no admitted setup"))?
         .local_player_index;
-    let ready = session.network_player_ready(index);
+    let ready = state.match_state.session.network_player_ready(index);
     if ready {
-        session.set_network_player_ready(index, false)?;
+        state
+            .match_state
+            .session
+            .set_network_player_ready(index, false)?;
     }
-    let protocol = protocol.as_mut().expect("setup owns protocol");
+    let protocol = state
+        .frontend
+        .network_setup_protocol
+        .as_mut()
+        .expect("setup owns protocol");
     protocol.start_requested = false;
     if ready {
         protocol.requests.push(NetworkSetupRequest::Ready(false));
@@ -1576,22 +1393,15 @@ fn choices_material(a: &SkirmishLocalSlot, b: &SkirmishLocalSlot) -> bool {
         || a.team != b.team
 }
 
-pub(crate) fn poll(
-    platform: &PlatformState,
-    renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
-) -> Option<Instant> {
-    auto_accept(renderer, frontend, match_state, process_assets);
-    seat_queue(frontend, match_state);
-    point_out_briefing(platform, renderer, frontend, match_state, process_assets);
-    let go = poll_go(frontend.network_setup_protocol.as_ref());
+pub(crate) fn poll(state: &mut AppState) -> Option<Instant> {
+    auto_accept(state);
+    seat_queue(state);
+    point_out_briefing(state);
+    let go = poll_go(state);
     // A direct spawn's LAN service renews setup leases and waits for its
     // peers before GO; keep the frame loop servicing it.
-    let direct = (super::external(frontend.network_setup_protocol.as_ref())
-        && !super::dialog(frontend, match_state).wol())
-    .then(|| Instant::now() + std::time::Duration::from_millis(16));
+    let direct = (super::external(state) && !super::dialog(state).wol())
+        .then(|| Instant::now() + std::time::Duration::from_millis(16));
     go.into_iter().chain(direct).min()
 }
 
@@ -1599,26 +1409,22 @@ pub(crate) fn poll(
 /// whenever the player could, so nobody readies up by hand: after joining,
 /// after every host change, and for the final settings Start publishes.
 /// Quick Match and external launches have no setup dialog.
-fn auto_accept(
-    renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
-) {
-    let dialog = super::dialog(frontend, match_state);
+fn auto_accept(state: &mut AppState) {
+    let dialog = super::dialog(state);
     if !dialog.modern
         || dialog.host
-        || super::quick_match(frontend.network_setup_protocol.as_ref())
-        || super::external(frontend.network_setup_protocol.as_ref())
-        || frontend
+        || super::quick_match(state)
+        || super::external(state)
+        || state
+            .frontend
             .network_setup_protocol
             .as_ref()
             .is_none_or(|protocol| protocol.locked)
-        || !super::view::accept_enabled(frontend, &match_state.session)
+        || !super::view::accept_enabled(state)
     {
         return;
     }
-    if let Err(error) = super::actions::accept(renderer, frontend, match_state, process_assets) {
+    if let Err(error) = super::actions::accept(state) {
         log::warn!("automatic Accept refused: {error:#}");
     }
 }
@@ -1629,9 +1435,10 @@ fn auto_accept(
 /// set. A seat frees when a
 /// player leaves or starts watching, or the host adds a seat or takes an AI
 /// out.
-fn seat_queue(frontend: &mut FrontendState, match_state: &mut MatchState) {
-    if super::start_phase(frontend.network_setup_protocol.as_ref()).in_progress()
-        || frontend
+fn seat_queue(state: &mut AppState) {
+    if super::start_phase(state).in_progress()
+        || state
+            .frontend
             .network_setup_protocol
             .as_ref()
             .is_none_or(|protocol| protocol.locked)
@@ -1640,13 +1447,13 @@ fn seat_queue(frontend: &mut FrontendState, match_state: &mut MatchState) {
     }
     let mut change = PeerChoicesChange::default();
     let mut seated = Vec::new();
-    while let Some(index) = match_state.session.network_queue_next() {
+    while let Some(index) = state.match_state.session.network_queue_next() {
         // Each spectator once: one this could not seat stays in the queue.
         if seated.contains(&index) {
             break;
         }
         seated.push(index);
-        match move_player(frontend, match_state, index, LaunchTeam::None, false) {
+        match move_player(state, index, LaunchTeam::None, false) {
             Ok(moved) => {
                 change.roster |= moved.roster;
                 change.options |= moved.options;
@@ -1658,7 +1465,7 @@ fn seat_queue(frontend: &mut FrontendState, match_state: &mut MatchState) {
         }
     }
     if change != PeerChoicesChange::default() {
-        publish_choices(frontend, match_state, change);
+        publish_choices(state, change);
     }
 }
 
@@ -1670,40 +1477,32 @@ const BRIEFING_HINT: &str = "VERA:MapHasBriefing";
 /// VERA's game room tells the player in their own chat, once per map, that
 /// the room's map has a briefing: when they enter the room on such a map and
 /// when the room changes to one. Nothing is sent to the others.
-fn point_out_briefing(
-    platform: &PlatformState,
-    renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
-) {
-    if frontend.shell_route != ShellRoute::NetworkSetup
-        || !super::dialog(frontend, match_state).modern
-        || super::quick_match(frontend.network_setup_protocol.as_ref())
-        || super::external(frontend.network_setup_protocol.as_ref())
-        || frontend.network_setup_protocol.is_none()
+fn point_out_briefing(state: &mut AppState) {
+    if state.frontend.shell_route != ShellRoute::NetworkSetup
+        || !super::dialog(state).modern
+        || super::quick_match(state)
+        || super::external(state)
+        || state.frontend.network_setup_protocol.is_none()
     {
         return;
     }
-    let Some(index) = super::view::local_map_index(frontend, &match_state.session) else {
+    let Some(index) = super::view::local_map_index(state) else {
         return;
     };
-    let Some(record) = frontend.scenario_catalog.records().get(index) else {
+    let Some(record) = state.frontend.scenario_catalog.records().get(index) else {
         return;
     };
-    if !frontend
+    if !state
+        .frontend
         .multiplayer_setup
         .as_mut()
         .is_some_and(|ui| ui.first_briefing_check(&record.file_name))
-        || crate::app::map_library::briefing(platform, frontend, process_assets, index).is_none()
+        || crate::app::map_library::briefing(state, index).is_none()
     {
         return;
     }
     crate::app::shell_lan::append_room_chat(
-        renderer,
-        frontend,
-        match_state,
-        process_assets,
+        state,
         LanChatLine {
             text: crate::i18n::tr(BRIEFING_HINT).encode_utf16().collect(),
             color: u32::MAX,
@@ -1714,23 +1513,30 @@ fn point_out_briefing(
 /// The service could not take the local acceptance. It stays withdrawn
 /// until the room changes (a new revision or a verified map makes Accept
 /// eligible again), so the automatic Accept never repeats a refused request.
-pub(crate) fn refuse_local_acceptance(
-    protocol: &mut Option<NetworkSetupProtocol>,
-    session: &mut MatchSession,
-) -> anyhow::Result<()> {
-    let index = session
+pub(crate) fn refuse_local_acceptance(state: &mut AppState) -> anyhow::Result<()> {
+    let index = state
+        .match_state
+        .session
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("no admitted setup"))?
         .local_player_index;
-    session.set_network_player_ready(index, false)?;
-    if let Some(protocol) = protocol.as_mut() {
+    state
+        .match_state
+        .session
+        .set_network_player_ready(index, false)?;
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
         protocol.accept_eligible = false;
     }
     Ok(())
 }
 
-fn poll_go(protocol: Option<&NetworkSetupProtocol>) -> Option<Instant> {
-    let phase = protocol?.lan_go.as_ref()?;
+fn poll_go(state: &mut AppState) -> Option<Instant> {
+    let phase = state
+        .frontend
+        .network_setup_protocol
+        .as_ref()?
+        .lan_go
+        .as_ref()?;
     let now = super::super::match_runtime::frame_pacer::frame_bucket(
         super::super::match_runtime::frame_pacer::wall_clock_ms(),
     );
@@ -1750,12 +1556,14 @@ fn poll_go(protocol: Option<&NetworkSetupProtocol>) -> Option<Instant> {
 /// Verified RandMap.img keeps the existing preview surface owner. Its local
 /// path is retained separately from the shared logical scenario name.
 pub(crate) fn accept_network_random_map_preview(
-    protocol: &mut Option<NetworkSetupProtocol>,
-    session: &mut MatchSession,
+    state: &mut AppState,
     seed_digest: &str,
     source: crate::map::source::LoadedMapSource,
     image: crate::map::preview::DecodedPreview,
 ) -> anyhow::Result<()> {
-    session.accept_network_random_map_preview(seed_digest, source)?;
-    install_received_preview_image(protocol, image)
+    state
+        .match_state
+        .session
+        .accept_network_random_map_preview(seed_digest, source)?;
+    install_received_preview_image(state, image)
 }

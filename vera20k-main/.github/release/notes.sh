@@ -48,9 +48,8 @@ if [ -n "$base" ]; then
     if [ -z "$title" ]; then
       title="$(git log -1 --format=%s "$sha")"
     fi
-    # Capitalize ASCII initials and preserve UTF-8 bytes, including on macOS awk.
     changes+=("$(sed -E 's/^[a-z]+(\([^)]*\))?!?: //; s/ \(#[0-9]+\)$//' <<< "$title" \
-      | LC_ALL=C awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')")
+      | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')")
   done < <(git rev-list --first-parent "$base..$COMMIT")
 fi
 

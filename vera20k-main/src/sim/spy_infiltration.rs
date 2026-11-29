@@ -46,7 +46,6 @@ use crate::rules::ruleset::RuleSet;
 use crate::sim::credit_income;
 use crate::sim::intern::InternedId;
 use crate::sim::radar::{RadarEventRequest, RadarEventType};
-use crate::sim::world::owner_is_human;
 use crate::sim::world::{SimSoundEvent, Simulation};
 use crate::util::native_x87::NativeF32Bits;
 
@@ -285,9 +284,7 @@ impl Simulation {
         effect: InfiltrationEffect,
         radar: RadarEventRequest,
     ) {
-        if owner_is_human(&self.session, &self.houses, owner)
-            || owner_is_human(&self.session, &self.houses, infiltrator)
-        {
+        if self.owner_is_human(owner) || self.owner_is_human(infiltrator) {
             self.sound_events.emit(SimSoundEvent::BuildingInfiltrated {
                 owner,
                 infiltrator,

@@ -32,12 +32,10 @@ use crate::sim::intern::StringInterner;
 use crate::sim::mission::authority::LiveReadyInputProvider;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement::ScatterFlags;
-use crate::sim::movement::navcom::navigation_target_coordinate;
 use crate::sim::radio::{RadioMessage, RadioPayload, RadioResponse, transmit};
 #[cfg(any(test, feature = "test-support"))]
 use crate::sim::world::LifecycleTestEvent;
 use crate::sim::world::ObjectSubstrate;
-use crate::sim::world::entity_object_type;
 use crate::sim::world::{FrameEffects, Simulation};
 
 /// The hull facing a Unit turns to on PREPARE_TO_DOCK (`0x007376E6`): east.
@@ -142,7 +140,7 @@ fn building_receive(
                     );
                 }
                 if let Some(entity) = sim.substrate.entities.get(building)
-                    && let Some(object) = entity_object_type(&sim.interner, entity, rules)
+                    && let Some(object) = sim.entity_object_type(entity, rules)
                     && object.construction_yard
                 {
                     let damaged = crate::sim::building_art::requested_damage_state(
@@ -166,7 +164,7 @@ fn building_receive(
                 .substrate
                 .entities
                 .get(building)
-                .and_then(|entity| entity_object_type(&sim.interner, entity, rules))
+                .and_then(|entity| sim.entity_object_type(entity, rules))
             else {
                 return RadioResponse::None;
             };
@@ -196,7 +194,7 @@ fn building_receive(
                 .substrate
                 .entities
                 .get(building)
-                .and_then(|entity| entity_object_type(&sim.interner, entity, rules))
+                .and_then(|entity| sim.entity_object_type(entity, rules))
                 .is_some_and(|object| object.weapons_factory || object.unit_repair || object.bunker)
             {
                 RadioResponse::Queued //43CE18 returns literal0x17.
@@ -211,7 +209,7 @@ fn building_receive(
                 .substrate
                 .entities
                 .get(building)
-                .and_then(|entity| entity_object_type(&sim.interner, entity, rules))
+                .and_then(|entity| sim.entity_object_type(entity, rules))
                 .is_some_and(|object| object.weapons_factory)
             {
                 RadioResponse::Roger
@@ -354,14 +352,10 @@ pub(crate) fn can_load(
         }
     }
     // `0x0043C4F8..0x0043C500`: a `Grinding=` building (`+0x16AD`) takes
-    // anyone the gates above admit, vehicles included. Original RA2 has no
-    // Grinding= field: refund-on-entry is hardcoded on the Cloning vats and
-    // is an infantry-only behavior there. On the RA2 profile a `Cloning=`
-    // building therefore takes only an admitted infantryman; a vehicle is
-    // not a vat customer and must be refused (issue: tanks were recycled).
-    if building_type.grinding
-        || (rules.ra2() && building_type.cloning && unit.category() == EntityCategory::Infantry)
-    {
+    // anyone the gates above admit. Original RA2 has no Grinding= field: the
+    // refund-on-entry behavior is hardcoded on the Cloning vats, so on the
+    // RA2 profile a `Cloning=` building also takes any admitted foot here.
+    if building_type.grinding || (rules.ra2() && building_type.cloning) {
         return CanLoad::Answer(RadioResponse::Roger);
     }
     // 0x0043C506..0x0043C541, a `Bunker=` building (+0x16AB): CanEnterBunker
@@ -1035,16 +1029,7 @@ fn unit_want_ride(sim: &Simulation, unit: u64, rules: &RuleSet) -> RadioResponse
     }
     let in_tube = entity.low_bridge_tube_state.is_some();
     if let Some(terrain) = sim.resolved_terrain.as_ref()
-        && let Ok(coord) = navigation_target_coordinate(
-            &sim.substrate.entities,
-            &sim.substrate.voxel_anims,
-            &sim.interner,
-            &sim.terrain_objects,
-            sim.resolved_terrain.as_ref(),
-            NavTargetRef::object(unit),
-            None,
-            rules,
-        )
+        && let Ok(coord) = sim.navigation_target_coordinate(NavTargetRef::object(unit), None, rules)
     {
         let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
         let under_bridge = cells.flags(cells.lookup_world(coord.x, coord.y)) & 0x100 != 0
@@ -1532,7 +1517,7 @@ fn aircraft_receive(
         return RadioResponse::None;
     }
     let ammo = entity.ammo().map_or(-1, |ammo| ammo.current());
-    let object = entity_object_type(&sim.interner, entity, rules);
+    let object = sim.entity_object_type(entity, rules);
     let type_ammo = object.map_or(-1, |object| object.ammo);
     let transport = AircraftHold {
         carryall: object.is_some_and(|object| object.carryall),
@@ -1649,7 +1634,7 @@ fn aircraft_can_enter_radio(
     }) else {
         return RadioResponse::None;
     };
-    let Some(object) = entity_object_type(&sim.interner, transport, rules) else {
+    let Some(object) = sim.entity_object_type(transport, rules) else {
         return RadioResponse::None;
     };
     let ares = rules.ares_form();
@@ -1675,7 +1660,7 @@ fn aircraft_can_enter_radio(
         return RadioResponse::Negatory;
     }
     if ares
-        && let Some(from_type) = entity_object_type(&sim.interner, passenger, rules)
+        && let Some(from_type) = sim.entity_object_type(passenger, rules)
         && !object
             .techno_combat()
             .movement()
@@ -1697,7 +1682,7 @@ fn aircraft_dock_now(
     effects: &mut FrameEffects<'_>,
 ) -> RadioResponse {
     if let Some(entity) = sim.substrate.entities.get(aircraft)
-        && let Some(object) = entity_object_type(&sim.interner, entity, rules)
+        && let Some(object) = sim.entity_object_type(entity, rules)
         && entity
             .passenger_role()
             .cargo()
@@ -1754,7 +1739,8 @@ fn aircraft_docking(
     if crate::sim::movement::motion_query::is_moving(entity) == Some(true) {
         return RadioResponse::Roger;
     }
-    let ticks = entity_object_type(&sim.interner, entity, rules)
+    let ticks = sim
+        .entity_object_type(entity, rules)
         .map_or(0, |object| object.deploy_time_ticks);
     let now = sim.session.binary_frame();
     sim.substrate
@@ -2509,8 +2495,7 @@ fn radio_hello(
     let Some(this) = substrate.entities.get_mut(receiver) else {
         return RadioResponse::None;
     };
-    let note = this.note_names();
-    match this.seldom.radio_contacts.admit(from, note) {
+    match this.seldom.radio_contacts.insert(from) {
         Some(_) => RadioResponse::Roger,
         None => RadioResponse::Negatory,
     }
@@ -3250,99 +3235,6 @@ mod tests {
                 .tether
                 .partner(),
             Some(1)
-        );
-    }
-
-    /// An ORCA already in its `Enter` mission next to a helipad that has one
-    /// free contact slot.  `health` decides whether it is still alive.
-    fn docking_fixture(health: i32) -> (Simulation, crate::rules::ruleset::RuleSet) {
-        use crate::rules::ini_parser::IniFile;
-        use crate::rules::ruleset::RuleSet;
-        let rules = RuleSet::from_ini(&IniFile::from_str(
-            "[AircraftTypes]\n0=ORCA\n[BuildingTypes]\n0=GAAIRC\n\
-             [ORCA]\nAirportBound=yes\nAmmo=1\nPrimary=Maverick\n\
-             [GAAIRC]\nHelipad=yes\nNumberOfDocks=4\nStrength=600\n\
-             [Maverick]\nDamage=40\nRange=6\nROF=20\n",
-        ))
-        .unwrap();
-        let mut sim = Simulation::new();
-        spawn_refinery(&mut sim, 2, "Americans", 1);
-        {
-            let dock = sim.substrate.entities.get_mut(2).unwrap();
-            dock.set_type_ref_for_test(sim.interner.intern("GAAIRC"));
-            dock.position.set_rx_for_test(10);
-            dock.position.set_ry_for_test(10);
-        }
-        spawn_miner(&mut sim, 1, "Americans");
-        {
-            let plane = sim.substrate.entities.get_mut(1).unwrap();
-            plane.set_category_for_test(EntityCategory::Aircraft);
-            plane.set_type_ref_for_test(sim.interner.intern("ORCA"));
-            plane.position.set_rx_for_test(30);
-            plane.position.set_ry_for_test(30);
-            plane.seldom.radio_contacts.set_capacity(1);
-            plane.health.set_for_test(health);
-            plane.mission.set_current_for_test(
-                crate::sim::mission::MissionId::from_known(crate::sim::mission::MissionType::Enter),
-                0,
-            );
-        }
-        (sim, rules)
-    }
-
-    /// A dead aircraft (health 0, not yet removed) must not run the dock
-    /// handshake.  The dock's HELLO is refused by the dead receiver
-    /// (`radio_hello`: "a dead receiver answers 0"), so the link can never be
-    /// established; CAN_DOCK -> MOVE_HERE -> class setter -> CAN_DOCK then
-    /// repeats until the 8 MiB worker stack is gone.
-    ///
-    /// Evidence: `vera20k.exe.4676.dmp` (0xC00000FD) and the 2026-11-26 mass
-    /// skirmish stress capture, where the temporary bound reported
-    /// `ORCA hp=0 alive=false contacts=[-]` sending DOCKING to a helipad with
-    /// one free slot, which answered HELLO/NEED_TO_MOVE/MOVE_HERE every round.
-    #[test]
-    fn dead_aircraft_does_not_send_docking() {
-        use crate::sim::world::FrameEffects;
-        let (mut sim, rules) = docking_fixture(0);
-        let mut effects = FrameEffects::default();
-        crate::sim::radio::take_transmit_log();
-        let _ = sim.assign_aircraft_destination(
-            1,
-            Some(crate::sim::components::NavTargetRef::object(2)),
-            &rules,
-            &mut effects,
-        );
-        let sent: Vec<u8> = crate::sim::radio::take_transmit_log()
-            .into_iter()
-            .map(|record| record.msg)
-            .collect();
-        assert!(
-            !sent.contains(&0x0E),
-            "a dead aircraft sent DOCKING: {sent:?}"
-        );
-    }
-
-    /// The same state with a live aircraft still opens the handshake, so the
-    /// test above cannot pass just by never sending radio.
-    #[test]
-    fn live_aircraft_opens_the_dock_handshake() {
-        use crate::sim::world::FrameEffects;
-        let (mut sim, rules) = docking_fixture(200);
-        let mut effects = FrameEffects::default();
-        crate::sim::radio::take_transmit_log();
-        let _ = sim.assign_aircraft_destination(
-            1,
-            Some(crate::sim::components::NavTargetRef::object(2)),
-            &rules,
-            &mut effects,
-        );
-        let sent: Vec<u8> = crate::sim::radio::take_transmit_log()
-            .into_iter()
-            .map(|record| record.msg)
-            .collect();
-        assert!(
-            sent.contains(&0x0E),
-            "a live aircraft did not send DOCKING: {sent:?}"
         );
     }
 

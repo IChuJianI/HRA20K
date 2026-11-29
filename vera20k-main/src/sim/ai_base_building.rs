@@ -83,7 +83,6 @@ use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::ObjectSubstrate;
-use crate::sim::world::cell_overlay;
 use crate::sim::world::{PlacementEvidence, Simulation};
 
 /// The computer's production state on its House.
@@ -200,6 +199,7 @@ impl AiFactorySlot {
 }
 
 impl HouseAiProduction {
+    #[cfg(feature = "npatch")]
     fn parallel_slot_mut(&mut self, category: ObjectCategory, naval: bool) -> &mut i32 {
         let index = match category {
             ObjectCategory::Aircraft => 0,
@@ -219,6 +219,7 @@ impl HouseAiProduction {
     /// NPSE 2.0 Factory_AI C2F07C..C2F11F reserves before naval
     /// compatibility, allocation and StartProduction. Only vehicles split
     /// on Naval. Failure and PointerExpired do not compensate this write.
+    #[cfg(feature = "npatch")]
     pub(crate) fn reserve_parallel(&mut self, category: ObjectCategory, naval: bool) -> bool {
         let counter = self.parallel_slot_mut(category, naval);
         if *counter > 0 {
@@ -232,6 +233,7 @@ impl HouseAiProduction {
     /// and AbandonProduction C2EFB4..C2F06D decrement unconditionally,
     /// then clamp signed negatives to zero. Callers own the admission phase
     /// and House identity; no per-object reservation flag changes that rule.
+    #[cfg(feature = "npatch")]
     pub(crate) fn release_parallel(&mut self, category: ObjectCategory, naval: bool) {
         let counter = self.parallel_slot_mut(category, naval);
         *counter = counter.wrapping_sub(1).max(0);
@@ -333,7 +335,10 @@ pub(crate) fn economy_state_machine(
     let Some(house) = houses.get(&owner) else {
         return;
     };
-    if house.is_controlled_by_human(policy) || !policy.uses_managed_ai_base() {
+    if house.is_controlled_by_human(policy)
+        || house.command_driven()
+        || !session.rule_policy().uses_managed_ai_base()
+    {
         return;
     }
     let mode = house.ai_production().mode;
@@ -410,18 +415,13 @@ pub(crate) fn update_production_choices(
     if (sim.session.binary_frame() as i32) % 8 != 0 {
         return;
     }
-    // VERA: a Wasm module that claimed `Production` chooses instead
-    // (RFC 0001 6i, `sim::ext_modules::claims`).
-    if sim.module_claims(owner, vera20k_wasm_ext::DOMAIN_PRODUCTION) {
-        return;
-    }
     let choose_units = |sim: &mut Simulation, kinds: &[UnitChoiceKind]| {
         for &kind in kinds {
             ai_unit_choice::choose(sim, rules, owner, kind);
             // NPSE 2.0 House::Update's C33AB0 wrapper (4F90F2/4F9252)
             // always asks land, then naval. Mode-2 admission below still
             // reads the original three choices only.
-            if rules.npatch() && kind == UnitChoiceKind::Unit {
+            if crate::rules::NPATCH_ENABLED && kind == UnitChoiceKind::Unit {
                 ai_unit_choice::choose(sim, rules, owner, UnitChoiceKind::NavalUnit);
             }
         }
@@ -688,13 +688,7 @@ fn scan_base_perimeter(sim: &mut Simulation, rules: &RuleSet, owner: InternedId)
                 (i32::from(cells.ground_fields(current).0 as i8) - center_level).abs() <= 2;
             let lands = [cells.land_type(current), cells.land_type(outer)];
             let land_clear = lands.into_iter().all(|land| !matches!(land, 2 | 3 | 8));
-            let overlay_clear = cell_overlay(
-                sim.resolved_terrain.as_ref(),
-                sim.overlay_grid.as_ref(),
-                current,
-            )
-            .overlay_id
-            .is_none();
+            let overlay_clear = sim.cell_overlay(current).overlay_id.is_none();
             let building_clear = [current, outer].into_iter().all(|identity| {
                 if let NativeCellIdentity::Real(_) = identity {
                     let (x, y) = cells.coord(identity);
@@ -843,7 +837,7 @@ fn power_plant_to_splice(
     let side = sim.houses.get(&owner)?.side_index();
     let unpowered = PowerState::default();
     let power = sim.power_states.get(&owner).unwrap_or(&unpowered);
-    let drain = ty.power_drain();
+    let drain = crate::sim::power_system::native_building_power_drain(ty.power);
     // `0x004FE6FC..0x004FE71D`: dword SUB, ADD and a signed compare.
     let output = power
         .total_output()
@@ -1119,9 +1113,8 @@ fn place_building(
         }
         // NPSE 2.0 building Exit_Object C2F1A3 releases only after
         // Unlimbo succeeds, including a wall that deleted its own object.
-        if rules.npatch()
-            && let Some(house) = sim.houses.get_mut(&owner)
-        {
+        #[cfg(feature = "npatch")]
+        if let Some(house) = sim.houses.get_mut(&owner) {
             house
                 .ai_production_mut()
                 .release_parallel(ObjectCategory::Building, false);
@@ -1147,9 +1140,8 @@ fn place_building(
     }
     // NPSE 2.0 building Exit_Object C2F1A3 precedes slave handoff and
     // mission callbacks after successful Unlimbo; failed placement retains it.
-    if rules.npatch()
-        && let Some(house) = sim.houses.get_mut(&owner)
-    {
+    #[cfg(feature = "npatch")]
+    if let Some(house) = sim.houses.get_mut(&owner) {
         house
             .ai_production_mut()
             .release_parallel(ObjectCategory::Building, false);
@@ -1270,11 +1262,9 @@ pub(crate) fn suggest_new_object<'r>(
     // FindFactory's exact class comparison. Other RTTIs return null.
     match FactoryType::for_production_rtti(factory_rtti)? {
         FactoryType::BuildingType => rules.building_type_at(house.ai_production().building_choice),
-        FactoryType::UnitType => unit_choice(UnitChoiceKind::of(
-            ObjectCategory::Vehicle,
-            producer_naval,
-            rules.npatch(),
-        )?),
+        FactoryType::UnitType => {
+            unit_choice(UnitChoiceKind::of(ObjectCategory::Vehicle, producer_naval)?)
+        }
         FactoryType::InfantryType => unit_choice(UnitChoiceKind::Infantry),
         FactoryType::AircraftType => unit_choice(UnitChoiceKind::Aircraft),
     }

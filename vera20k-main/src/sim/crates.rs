@@ -58,13 +58,11 @@ use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::rules::terrain_rules::LandType;
 use crate::sim::cell_rect::cell_is_in_playfield_height_aware;
-use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs};
 pub use crate::sim::overlay_mark_host::RuntimeOverlayError;
 use crate::sim::overlay_mark_host::{OverlayRecalc, SimulationMarkHost};
 use crate::sim::world::FrameEffects;
 use crate::sim::world::Simulation;
-use crate::sim::world::cell_grid;
 
 /// Retry budget inside one placer call. Every attempt spends its two draws
 /// whether or not the cell works out; after this many failures the call gives up
@@ -587,12 +585,7 @@ enum CrateMarkCellRef {
 fn resolve_crate_mark_cell(sim: &Simulation, cell: (i16, i16)) -> CrateMarkCellRef {
     let x = i32::from(cell.0);
     let y = i32::from(cell.1);
-    if let Some((rx, ry)) = cell_grid(
-        sim.playfield_bounds(),
-        sim.playfield_size_height(),
-        sim.resolved_terrain.as_ref(),
-    )
-    .canonical_coord(x, y)
+    if let Some((rx, ry)) = sim.cell_grid().canonical_coord(x, y)
         && sim
             .resolved_terrain
             .as_ref()
@@ -652,12 +645,7 @@ fn crate_surface_at(sim: &Simulation, cell: (u16, u16)) -> CrateSurface {
 }
 
 fn crate_surface_at_packed(sim: &Simulation, cell: (i32, i32)) -> CrateSurface {
-    let Some((rx, ry)) = cell_grid(
-        sim.playfield_bounds(),
-        sim.playfield_size_height(),
-        sim.resolved_terrain.as_ref(),
-    )
-    .canonical_coord(cell.0, cell.1) else {
+    let Some((rx, ry)) = sim.cell_grid().canonical_coord(cell.0, cell.1) else {
         return CrateSurface::Land;
     };
     crate_surface_at(sim, (rx, ry))
@@ -678,18 +666,7 @@ fn snap_to_passable(
     // CellRect passability (caller PlaceCrateAtRandomCell @ 0x0056BD40), and
     // PlaceCrateAtRandomCell initializes the reference to the engine zero
     // cell, which FNPC @ 0x0056DC20 reads as "no target": the plain shape.
-    nearby_passable_cell(
-        sim.playfield_bounds(),
-        sim.playfield_size_height(),
-        &sim.substrate.occupancy,
-        &sim.substrate.raw_cell_occupation,
-        &sim.substrate.entities,
-        &sim.terrain_objects,
-        sim.zone_grid.as_ref(),
-        sim.path_grid.as_deref(),
-        sim.resolved_terrain.as_ref(),
-        sim.overlay_grid.as_ref(),
-        sim.session.binary_frame(),
+    sim.nearby_passable_cell(
         drawn,
         NearbyArgs::plain(
             PassabilityArgs {
@@ -926,7 +903,7 @@ pub(crate) mod tests {
     pub(crate) fn sim_with_grid(seed: u64) -> Simulation {
         let mut sim = Simulation::new();
         sim.session.set_seed_for_test(seed);
-        *sim.scenario_rng = crate::sim::rng::SimRng::new(seed);
+        sim.scenario_rng = crate::sim::rng::SimRng::new(seed);
         sim.session.set_map_width_for_test(MAP);
         sim.session.set_map_height_for_test(MAP);
         // Production installs MapClass authority before Post_Map_Init reaches
@@ -941,8 +918,8 @@ pub(crate) mod tests {
         }));
         sim.set_playfield_size_height_for_test(Some(20));
         sim.session.game_options_mut_for_test().crates = true;
-        *sim.overlay_grid = Some(OverlayGrid::new(MAP, MAP));
-        *sim.resolved_terrain = Some(uniform_terrain(false));
+        sim.overlay_grid = Some(OverlayGrid::new(MAP, MAP));
+        sim.resolved_terrain = Some(uniform_terrain(false));
         sim
     }
 
@@ -970,7 +947,7 @@ pub(crate) mod tests {
 
     fn first_random_cell(sim: &Simulation) -> ((u16, u16), crate::sim::rng::SimRng) {
         let frame = crate_random_frame(sim).expect("valid crate random frame");
-        let mut replay = (*sim.scenario_rng).clone();
+        let mut replay = sim.scenario_rng.clone();
         let cell =
             (
                 frame.left.wrapping_add(
@@ -2853,7 +2830,7 @@ pub(crate) mod tests {
             } else {
                 decoy.speed_costs.float = Some(crate::util::native_x87::NativeF32Bits::ONE);
             }
-            *sim.resolved_terrain = Some(terrain);
+            sim.resolved_terrain = Some(terrain);
 
             let result = place_scenario_start_crates(&mut sim, &rules, registry, 1);
 
@@ -2901,7 +2878,7 @@ pub(crate) mod tests {
         let selected = terrain.cell_mut_for_test(11, 20).expect("candidate B");
         selected.speed_costs.track = Some(crate::util::native_x87::NativeF32Bits::ONE);
         selected.bridge_facts.raw_flags |= BRIDGE_FLAG_STRUCTURAL;
-        *sim.resolved_terrain = Some(terrain);
+        sim.resolved_terrain = Some(terrain);
 
         // An ordinary overlay would fail occupancy-rect checking, but this
         // caller passes occupancy_rect_check=false. Crate placement itself
@@ -2950,7 +2927,7 @@ pub(crate) mod tests {
             .expect("in-diamond candidate")
             .speed_costs
             .track = Some(crate::rules::terrain_rules::test_speed_percent(100));
-        *sim.resolved_terrain = Some(terrain);
+        sim.resolved_terrain = Some(terrain);
         sim.set_playfield_bounds_for_test(Some(PlayfieldBounds {
             base: 10,
             off_fc: 2,

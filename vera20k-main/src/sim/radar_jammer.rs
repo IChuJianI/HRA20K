@@ -20,7 +20,6 @@
 use crate::map::entities::EntityCategory;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::world::Simulation;
-use crate::sim::world::entity_object_type;
 
 /// TechnoExt+18 JammerClass: LastScan and Registered ("jammed anything").
 #[derive(
@@ -72,7 +71,8 @@ impl Simulation {
             }
             return;
         }
-        let radius = entity_object_type(&self.interner, entity, rules)
+        let radius = self
+            .entity_object_type(entity, rules)
             .map_or(0, |object| object.cloak_power().radar_jam_radius());
         if radius == 0 {
             return;
@@ -107,7 +107,8 @@ impl Simulation {
                         owner,
                         target.owner(),
                     )
-                    && entity_object_type(&self.interner, target, rules)
+                    && self
+                        .entity_object_type(target, rules)
                         .is_some_and(|object| object.radar || object.spy_sat)
             })
             .map(|(building, _)| building)

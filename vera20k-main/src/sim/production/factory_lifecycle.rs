@@ -20,7 +20,6 @@ use crate::map::entities::EntityCategory;
 use crate::rules::object_type::ObjectCategory;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::ai_unit_choice::UnitChoiceKind;
-use crate::sim::command::CommandRefusal;
 use crate::sim::houses::Houses;
 use crate::sim::intern::StringInterner;
 use crate::sim::intern::{InternKey, InternedId};
@@ -30,7 +29,6 @@ use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::world::FrameChannel;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::LifecycleOutput;
-use crate::sim::world::entity_object_type;
 use crate::sim::world::{SimSoundEvent, Simulation};
 
 /// An admitted HouseAbandon4FAA10 keeps this registry identity through
@@ -136,24 +134,19 @@ impl HouseFactoryAbandonment {
 /// Building Production Queue option also sets through the scenario's rules)
 /// skips both the busy refusal (`0x4FA520`) and the held-product abandon
 /// (`0x4C9C7B`), so the PRODUCE appends to the factory queue instead.
-///
-/// A refusal says why (VERA, for a module's `OrderRefused`; the native
-/// receiver refuses silently): no factory is `Prerequisite`, the busy
-/// building factory and a refused append `QueueFull`, a module's
-/// `ProductionQueued` refusal `Vetoed`.
-pub fn enqueue_by_type<'k>(
+pub fn enqueue_by_type(
     sim: &mut Simulation,
     rules: &RuleSet,
-    owner: impl Into<InternKey<'k>>,
-    type_id: impl Into<InternKey<'k>>,
+    owner: &str,
+    type_id: &str,
     effects: &mut FrameEffects<'_>,
     force: bool,
-) -> Result<(), CommandRefusal> {
-    let Some(obj) = sim.interner.key_object_type(type_id.into(), rules) else {
-        return Err(CommandRefusal::Other);
+) -> bool {
+    let Some(obj) = rules.object(type_id) else {
+        return false;
     };
     let Some(selection) = super::ProductionSelection::for_type(rules, obj) else {
-        return Err(CommandRefusal::Other);
+        return false;
     };
     enqueue_selected(sim, rules, owner, selection, effects, force)
 }
@@ -168,12 +161,12 @@ pub(crate) fn enqueue_selected<'k>(
     selection: super::ProductionSelection,
     effects: &mut FrameEffects<'_>,
     force: bool,
-) -> Result<(), CommandRefusal> {
+) -> bool {
     let Some(obj) = selection.object_type(rules) else {
-        return Err(CommandRefusal::Other);
+        return false;
     };
     let Some(category) = selection.category(rules) else {
-        return Err(CommandRefusal::Other);
+        return false;
     };
     let type_id = obj.id.as_str();
     let owner_id = sim.interner.intern_key(owner.into());
@@ -195,7 +188,7 @@ pub(crate) fn enqueue_selected<'k>(
         // House4FA45B's forced fallback alone supplies Resume(1).
         true
     } else {
-        return Err(CommandRefusal::Prerequisite);
+        return false;
     };
     let type_interned = sim.interner.intern(type_id);
     let building = obj.category == ObjectCategory::Building;
@@ -209,7 +202,7 @@ pub(crate) fn enqueue_selected<'k>(
             .view(owner_id, category)
             .is_some_and(|factory| factory.is_running())
     {
-        return Err(CommandRefusal::QueueFull);
+        return false;
     }
     if let Some((active, suspended)) = sim.production.factories().active_object(owner_id, category)
         && active == type_interned
@@ -241,13 +234,7 @@ pub(crate) fn enqueue_selected<'k>(
             category,
             type_interned,
         );
-        return Ok(());
-    }
-    // VERA: a Wasm module `ProductionQueued` decision may refuse a PRODUCE
-    // before StartProduction (RFC 0001 6f, `sim::ext_modules::decide`);
-    // StartNext's reissue (`force`) is already queued.
-    if !force && !sim.module_allows_production(rules, owner_id, obj) {
-        return Err(CommandRefusal::Vetoed);
+        return true;
     }
     let holder = FactoryHolder::House(owner_id, category);
     // Phobos `FactoryClass_QueueProduction_ForceCheckBuilding 0x4C9C7B`:
@@ -273,7 +260,7 @@ pub(crate) fn enqueue_selected<'k>(
     if outcome == EnqueueOutcome::AppendRefused {
         sim.sound_events
             .emit(SimSoundEvent::ProductionRefused { owner: owner_id });
-        return Err(CommandRefusal::QueueFull);
+        return false;
     }
     if outcome == EnqueueOutcome::Started {
         start_active_production(
@@ -286,19 +273,19 @@ pub(crate) fn enqueue_selected<'k>(
         )
         .expect("validated StartProduction type must construct one Techno");
     }
-    Ok(())
+    true
 }
 
 /// The SUSPEND event: `HouseClass::Suspend_Production @ 0x004FA910` puts the
 /// category's running build on hold.
-pub(crate) fn suspend_production<'k>(
+pub(crate) fn suspend_production(
     interner: &StringInterner,
     production: &mut ProductionState,
     session: &ScenarioSession,
-    owner: impl Into<InternKey<'k>>,
+    owner: &str,
     category: ProductionCategory,
 ) -> bool {
-    let Some(owner_id) = interner.key_id(owner.into()) else {
+    let Some(owner_id) = interner.get(owner) else {
         return false;
     };
     let frame = session.binary_frame();
@@ -433,13 +420,12 @@ pub(super) fn settle_abandoned(
     // NPSE 2.0 AbandonProduction C2EFB4..C2F06D releases the held
     // object's House before refund, even for human factories or while the
     // switch is off. Later choice cleanup keeps the Factory's own House.
-    if rules.npatch()
-        && let Some((owner, category, naval)) = abandoned.entity_id.and_then(|id| {
-            let entity = sim.substrate.entities.get(id)?;
-            let ty = entity_object_type(&sim.interner, entity, rules)?;
-            Some((entity.owner(), ty.category, ty.naval))
-        })
-        && let Some(house) = sim.houses.get_mut(&owner)
+    #[cfg(feature = "npatch")]
+    if let Some((owner, category, naval)) = abandoned.entity_id.and_then(|id| {
+        let entity = sim.substrate.entities.get(id)?;
+        let ty = sim.entity_object_type(entity, rules)?;
+        Some((entity.owner(), ty.category, ty.naval))
+    }) && let Some(house) = sim.houses.get_mut(&owner)
     {
         house.ai_production_mut().release_parallel(category, naval);
     }
@@ -464,7 +450,7 @@ pub(super) fn settle_abandoned(
         && let Some(house) = sim.houses.get_mut(&owner_id)
         && !house.is_controlled_by_human(sim.session.rule_policy())
     {
-        match UnitChoiceKind::of(category, naval, rules.npatch()) {
+        match UnitChoiceKind::of(category, naval) {
             Some(kind) => house.ai_unit_choices_mut().clear(kind),
             None => house.ai_production_mut().clear_building_choice(),
         }
@@ -582,12 +568,7 @@ fn refund_abandoned(
                     ),
                 )
             },
-            |entity| {
-                (
-                    entity.owner(),
-                    entity_object_type(&sim.interner, entity, rules),
-                )
-            },
+            |entity| (entity.owner(), sim.entity_object_type(entity, rules)),
         );
     let Some(object) = object else {
         return;
@@ -603,7 +584,7 @@ fn refund_abandoned(
 /// remains the sole owner of the held object, queue and Factory lifetime.
 #[derive(Debug, Clone, Copy)]
 pub enum ProductionCancellation<'a> {
-    Type { type_id: InternKey<'a>, naval: bool },
+    Type { type_id: &'a str, naval: bool },
     Category(ProductionCategory),
     Selected(super::ProductionSelection),
 }
@@ -622,7 +603,7 @@ pub fn cancel_production_for_owner<'k>(
 ) -> bool {
     let request = match request {
         ProductionCancellation::Type { type_id, naval } => {
-            let Some(object) = sim.interner.key_object_type(type_id, rules) else {
+            let Some(object) = rules.object(type_id) else {
                 return false;
             };
             let Some(mut selection) = super::ProductionSelection::for_type(rules, object) else {
@@ -825,8 +806,6 @@ pub(in crate::sim) fn release_delivered_mobile(
             owner,
             object,
         );
-        // Wasm module `Birth` (RFC 0001 appendix 4.3).
-        sim.raise_module_birth(rules, effects, product, None);
     }
 }
 
@@ -1239,7 +1218,7 @@ pub(in crate::sim) fn detach_building_production(
     super::factory_ai::detach_all(sim, rules, building, effects);
     let Some((owner, category, factory_rtti)) =
         sim.substrate.entities.get(building).and_then(|entity| {
-            let object = entity_object_type(&sim.interner, entity, rules)?;
+            let object = sim.entity_object_type(entity, rules)?;
             Some((
                 entity.owner(),
                 factory_category_for_building(object)?,

@@ -9,7 +9,6 @@ use crate::sim::command::{
 };
 use crate::sim::intern::InternedId;
 use crate::sim::runtime::{SimResources, SimRuntime};
-use crate::sim::world::entity_object_type;
 use crate::sim::world::{FrameEffects, Simulation, TickLane};
 
 fn rules(collision: bool) -> RuleSet {
@@ -146,7 +145,10 @@ fn assert_type(runtime: &SimRuntime, id: u64, family: ObjectCategory, name: &str
     let object = rules.object_in_category(family, name).unwrap();
     assert_eq!(entity.category(), EntityCategory::from(family));
     assert!(std::ptr::eq(
-        entity_object_type(&runtime.simulation.interner, entity, rules).unwrap(),
+        runtime
+            .simulation
+            .entity_object_type(entity, rules)
+            .unwrap(),
         object
     ));
     assert_eq!(entity.health.current(), object.strength);
@@ -426,7 +428,7 @@ fn typed_duplicate_snapshot_rebind_continues_paid_queue_and_rejects_wrong_identi
         assert!(live.simulation.houses[&owner].economy().spent_credits() > 0);
         // Match native player-load resets of Scenario RNG and the unsaved
         // planner before comparing whole state and continuing both copies.
-        *live.simulation.scenario_rng = crate::sim::rng::SimRng::new(0);
+        live.simulation.scenario_rng = crate::sim::rng::SimRng::new(0);
         live.simulation.reset_planning_after_player_load();
         let rules = &live.resources.rules;
         // Validate player-load admission against the supplied synthetic map

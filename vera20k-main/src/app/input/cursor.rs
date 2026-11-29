@@ -5,23 +5,15 @@
 
 use crate::util::time::Instant;
 
-use crate::app::PlatformState;
-use crate::app::frontend::state::FrontendState;
+use crate::app::AppState;
 use crate::app::input::commands::preferred_local_owner_name;
 use crate::app::input::entity_pick::HoverObject;
-use crate::app::input::state::MatchInputState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
-use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::presentation::instances::CellVisibilityState;
-use crate::app::process_assets::ProcessAssets;
-use crate::app::renderer_state::RendererState;
 use crate::app::types::{
     CursorFeedbackKind, CursorId, HoverTargetKind, ScrollDir, SoftwareCursorSequence,
 };
 use crate::render::cursor_atlas::CURSOR_TIMER_UNIT_MS;
 use crate::sim::combat;
-use crate::ui::game_screen::GameScreen;
 
 /// WWMouse's display depth, separate from Scenario's authoritative input
 /// lock. Lock684240 hides only at depth0; Unlock684290 unwinds negative
@@ -101,21 +93,13 @@ pub(crate) struct CursorTargets {
 }
 
 impl CursorTargets {
-    pub(crate) fn read(
-        platform: &PlatformState,
-        frontend: &FrontendState,
-        match_state: &MatchState,
-    ) -> Self {
+    pub(crate) fn read(state: &AppState) -> Self {
         crate::app::match_runtime::sim_host::home_answer(
-            &match_state.sim_runtime,
-            &match_state.input.cursor_targets_seen,
+            &state.match_state.sim_runtime,
+            &state.match_state.input.cursor_targets_seen,
             || Self {
-                selected: crate::app::input::dispatch::selected_in_order(frontend, match_state),
-                hover: crate::app::input::entity_pick::cursor_hover_object(
-                    platform,
-                    frontend,
-                    match_state,
-                ),
+                selected: crate::app::input::dispatch::selected_in_order(state),
+                hover: crate::app::input::entity_pick::cursor_hover_object(state),
             },
         )
     }
@@ -125,26 +109,13 @@ impl CursorTargets {
 /// objects, so it is answered with the world home and kept for the draws
 /// beside a lent tick (`sim_host::home_answer`).
 pub(crate) fn current_cursor_feedback_kind(
-    platform: &PlatformState,
-    renderer: &RendererState,
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    persistence: &PersistenceState,
+    state: &AppState,
     targets: &CursorTargets,
 ) -> Option<CursorFeedbackKind> {
     crate::app::match_runtime::sim_host::home_answer(
-        &match_state.sim_runtime,
-        &match_state.input.cursor_feedback_seen,
-        || {
-            find_cursor_feedback_kind(
-                platform,
-                renderer,
-                frontend,
-                match_state,
-                persistence,
-                targets,
-            )
-        },
+        &state.match_state.sim_runtime,
+        &state.match_state.input.cursor_feedback_seen,
+        || find_cursor_feedback_kind(state, targets),
     )
 }
 
@@ -153,144 +124,68 @@ pub(crate) fn current_cursor_feedback_kind(
 /// and action, the ferry's armed drop and the planning hover. Asked before
 /// each tick leaves (`sim_tick::advance_one_simulation_frame`), when no draw
 /// may find the world home until the ticks stop being lent.
-pub(crate) fn answer_kept_questions(
-    platform: &PlatformState,
-    renderer: &RendererState,
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
-    persistence: &PersistenceState,
-) {
-    let targets = CursorTargets::read(platform, frontend, match_state);
-    current_cursor_feedback_kind(
-        platform,
-        renderer,
-        frontend,
-        match_state,
-        persistence,
-        &targets,
-    );
-    crate::app::input::ferry::armed_click_accepted(match_state);
-    crate::app::input::guard_zone::armed_click_accepted(match_state);
-    crate::app::input::planning_mode::hover_node(
-        platform,
-        renderer,
-        frontend,
-        match_state,
-        persistence,
-    );
-    crate::app::input::tooltips::answer_kept_tactical_tip(
-        platform,
-        renderer,
-        frontend,
-        match_state,
-        process_assets,
-        persistence,
-    );
+pub(crate) fn answer_kept_questions(state: &AppState) {
+    let targets = CursorTargets::read(state);
+    current_cursor_feedback_kind(state, &targets);
+    crate::app::input::ferry::armed_click_accepted(state);
+    crate::app::input::planning_mode::hover_node(state);
+    crate::app::input::tooltips::answer_kept_tactical_tip(state);
 }
 
 fn find_cursor_feedback_kind(
-    platform: &PlatformState,
-    renderer: &RendererState,
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    persistence: &PersistenceState,
+    state: &AppState,
     targets: &CursorTargets,
 ) -> Option<CursorFeedbackKind> {
     // State_Machine entry (`StateMachine__EnterPause` 0x00683EB0) sets the
-    // normal arrow (`SetCursor(0)`) for the whole modal.
-    if match_state.match_presentation.in_game_menu.is_open() {
+    // normal arrow (`SetCursor(0)`) for the whole modal; the in-match 0xCF
+    // shows it over the battlefield.
+    if state.match_state.match_presentation.in_game_menu.is_open() {
         return None;
     }
-    let (x, y) = (match_state.input.cursor_x, match_state.input.cursor_y);
+    let (x, y) = (
+        state.match_state.input.cursor_x,
+        state.match_state.input.cursor_y,
+    );
     if let Some(kind) = scroll_or_arrow_cursor(
-        over_radar_top_button(
-            platform,
-            renderer,
-            &frontend.screen,
-            match_state,
-            persistence,
-        ) || command_bar_arrow_hit(
-            crate::app::state::sidebar_frame(
-                platform,
-                persistence,
-                renderer,
-                &frontend.screen,
-                &match_state.match_presentation.sidebar_layout_spec,
-            ),
-            x,
-            y,
-        ),
-        crate::app::input::camera::right_drag_pan_cursor_state(
-            platform,
-            renderer,
-            &frontend.screen,
-            match_state,
-            persistence,
-        ),
-        match_state.input.captured_cursor(),
-        crate::app::input::camera::edge_scroll_cursor_state(
-            platform,
-            renderer,
-            &frontend.screen,
-            match_state,
-            persistence,
-        ),
+        over_radar_top_button(state) || command_bar_arrow_hit(state.sidebar_frame(), x, y),
+        crate::app::input::camera::right_drag_pan_cursor_state(state),
+        state.match_state.input.captured_cursor(),
+        crate::app::input::camera::edge_scroll_cursor_state(state),
     ) {
         return kind;
     }
-    if let Some(radar) =
-        crate::app::input::radar::cursor(platform, renderer, frontend, match_state, persistence)
-    {
+    if let Some(radar) = crate::app::input::radar::cursor(state) {
         use crate::app::input::radar::RadarCursor;
         return match radar {
-            RadarCursor::Kept => match_state.input.shown_cursor(),
+            RadarCursor::Kept => state.match_state.input.shown_cursor(),
             RadarCursor::Arrow => None,
             RadarCursor::Mini(id) => Some(CursorFeedbackKind::Minimap(id)),
         };
     }
-    if current_sidebar_view_hit(
-        platform,
-        renderer,
-        &frontend.screen,
-        match_state,
-        persistence,
-    ) {
-        return match_state.input.sidebar_cursor();
+    if current_sidebar_view_hit(state) {
+        return state.match_state.input.sidebar_cursor();
     }
-    let (x, y) = crate::app::presentation::super_timers::cursor_in_view(
-        platform,
-        renderer,
-        &frontend.screen,
-        match_state,
-        persistence,
-    );
-    if match_state
+    let (x, y) = crate::app::presentation::super_timers::cursor_in_view(state);
+    if state
+        .match_state
         .match_presentation
         .super_timer_dock
         .over_toggle(x, y)
     {
         return Some(CursorFeedbackKind::Default);
     }
-    if match_state.input.skirmish_spawn.is_some()
-        && super::camera::spawn_pointer_world_point(
-            platform,
-            renderer,
-            &frontend.screen,
-            match_state,
-            persistence,
-        )
-        .is_some()
+    if state.match_state.input.skirmish_spawn.is_some()
+        && super::camera::spawn_pointer_world_point(state).is_some()
     {
         return Some(CursorFeedbackKind::Deploy);
     }
-    let runtime = match_state.sim_runtime.runtime();
+    let runtime = state.match_state.sim_runtime.runtime();
     let selected = runtime.map_or(
         std::borrow::Cow::Borrowed(targets.selected.as_slice()),
         |rt| {
             super::context_order::projected_order_selection(
                 &rt.simulation,
-                crate::app::state::active_rules(frontend, match_state),
+                state.rules(),
                 &targets.selected,
                 targets
                     .hover
@@ -305,20 +200,20 @@ fn find_cursor_feedback_kind(
     // only renders on the tactical map. DetermineAction answers the armed
     // superweapon only with nothing selected (`0x00692610..0x00692673`); with
     // a selection the best object's What_Action answers below.
-    let pointer_mode = match_state.input.tactical_pointer_mode(
-        &match_state.match_presentation.sidebar_gadget_state,
+    let pointer_mode = state.match_state.input.tactical_pointer_mode(
+        &state.match_state.match_presentation.sidebar_gadget_state,
         selected.is_empty(),
     );
     if let super::state::TacticalPointerMode::SuperWeapon(section) = pointer_mode {
-        if let Some(runtime) = match_state.sim_runtime.runtime()
-            && let Some(owner) = preferred_local_owner_name(match_state)
+        if let Some(runtime) = state.match_state.sim_runtime.runtime()
+            && let Some(owner) = preferred_local_owner_name(state)
                 .and_then(|name| runtime.simulation.interner().get(&name))
             && let Some(sw_type) = runtime.simulation.interner().get(section)
         {
             let cell = crate::app::match_runtime::sim_tick::screen_point_to_world_cell(
-                match_state,
-                match_state.input.cursor_x,
-                match_state.input.cursor_y,
+                state,
+                state.match_state.input.cursor_x,
+                state.match_state.input.cursor_y,
             );
             let allowed = runtime
                 .simulation
@@ -338,30 +233,28 @@ fn find_cursor_feedback_kind(
             }
         }
         if !crate::app::input::commands::super_weapon_pointer_target_at_cursor_is_valid(
-            platform,
-            frontend,
-            match_state,
-            section,
+            state, section,
         ) {
             return Some(CursorFeedbackKind::SuperWeaponTarget(
                 CursorId::NoForceShield,
             ));
         }
-        let cursor_id = crate::app::state::active_rules(frontend, match_state)
+        let cursor_id = state
+            .rules()
             .and_then(|r| r.super_weapon(section))
             .and_then(|sw| sw.action.as_deref())
             .and_then(super_weapon_cursor_id)
             .unwrap_or(CursorId::Default);
         return Some(CursorFeedbackKind::SuperWeaponTarget(cursor_id));
     }
-    if let Some(preview) = match_state.input.building_placement_preview.as_ref() {
+    if let Some(preview) = state.match_state.input.building_placement_preview.as_ref() {
         return Some(if preview.valid {
             CursorFeedbackKind::PlaceValid
         } else {
             CursorFeedbackKind::PlaceInvalid
         });
     }
-    if match_state.input.armed_building_type().is_some() {
+    if state.armed_building_type().is_some() {
         return Some(CursorFeedbackKind::Invalid);
     }
     let sim = &runtime?.simulation;
@@ -369,52 +262,29 @@ fn find_cursor_feedback_kind(
     // armed Super overrides it. Use the same priority as the release owner;
     // its target admission still supplies wrench/dollar or refusal feedback.
     if matches!(pointer_mode, super::state::TacticalPointerMode::RepairSell) {
-        let repair = match_state
+        let repair = state
+            .match_state
             .match_presentation
             .sidebar_gadget_state
             .repair_mode_on;
         let (wx, wy) = crate::app::match_runtime::sim_tick::screen_point_to_world(
-            &match_state.input,
-            match_state.input.cursor_x,
-            match_state.input.cursor_y,
+            state,
+            state.match_state.input.cursor_x,
+            state.match_state.input.cursor_y,
         );
         // Ares 3.0 10057E70 (hook 0x6929FC): an own sellable Unit or
         // Aircraft answers SellUnit.
         if !repair
-            && crate::app::input::commands::own_sellable_unit_under_point(
-                platform,
-                frontend,
-                match_state,
-                wx,
-                wy,
-            )
-            .is_some()
+            && crate::app::input::commands::own_sellable_unit_under_point(state, wx, wy).is_some()
         {
             return Some(CursorFeedbackKind::SellUnit);
         }
         let valid = if repair {
-            crate::app::input::commands::own_repairable_building_under_point(
-                platform,
-                frontend,
-                match_state,
-                wx,
-                wy,
-            )
-            .is_some()
+            crate::app::input::commands::own_repairable_building_under_point(state, wx, wy)
+                .is_some()
         } else {
-            crate::app::input::commands::own_sellable_building_under_point(
-                platform,
-                frontend,
-                match_state,
-                wx,
-                wy,
-            )
-            .is_some()
-                || crate::app::input::commands::sell_wall_under_cursor_is_eligible(
-                    platform,
-                    frontend,
-                    match_state,
-                )
+            crate::app::input::commands::own_sellable_building_under_point(state, wx, wy).is_some()
+                || crate::app::input::commands::sell_wall_under_cursor_is_eligible(state)
         };
         return Some(if repair {
             CursorFeedbackKind::RepairMode(valid)
@@ -427,13 +297,13 @@ fn find_cursor_feedback_kind(
     // entries.
     if matches!(pointer_mode, super::state::TacticalPointerMode::Power) {
         let kind = CursorFeedbackKind::TogglePower(
-            super::power_mode::building_under_cursor(platform, frontend, match_state).is_some(),
+            super::power_mode::building_under_cursor(state).is_some(),
         );
         return Some(super::ares_cursor::tactical(
             kind,
             &super::ares_cursor::CursorOverrides::default(),
             0,
-            crate::app::state::active_rules(frontend, match_state),
+            state.rules(),
         ));
     }
     // No early return for an empty selection here. `242c79ad0` carried
@@ -447,9 +317,9 @@ fn find_cursor_feedback_kind(
     // refusal where the click would give no transport a route. With the
     // waypoint key held the click is a waypoint: the Move cursor, or its
     // refusal on a cell no selected transport can move to.
-    if match_state.input.ferry.armed() {
-        let refused = crate::app::input::ferry::armed_click_accepted(match_state) == Some(false);
-        let waypoint = match_state.input.ferry.waypoint_click();
+    if state.match_state.input.ferry.armed() {
+        let refused = crate::app::input::ferry::armed_click_accepted(state) == Some(false);
+        let waypoint = state.match_state.input.ferry.waypoint_click();
         return Some(match (waypoint, refused) {
             (true, false) => CursorFeedbackKind::Move,
             (true, true) => CursorFeedbackKind::Invalid,
@@ -457,27 +327,8 @@ fn find_cursor_feedback_kind(
             (false, true) => CursorFeedbackKind::NoDeploy,
         });
     }
-    // VERA guard zone: the armed area click shows the guard-area cursor, or
-    // its refusal outside the playfield.
-    if match_state.input.guard_zone.armed() {
-        let refused =
-            crate::app::input::guard_zone::armed_click_accepted(match_state) == Some(false);
-        return Some(if refused {
-            CursorFeedbackKind::Invalid
-        } else {
-            CursorFeedbackKind::GuardArea
-        });
-    }
     // PlanMgr63AC41 selects native action0 over a planning node.
-    if crate::app::input::planning_mode::node_at_cursor(
-        platform,
-        renderer,
-        frontend,
-        match_state,
-        persistence,
-    )
-    .is_some()
-    {
+    if crate::app::input::planning_mode::node_at_cursor(state).is_some() {
         return Some(CursorFeedbackKind::Default);
     }
     // DetermineAction's no-selection arm, reached once the node hover
@@ -487,26 +338,26 @@ fn find_cursor_feedback_kind(
     // (0x006928A9) would replace 0x3D is never set in YR: its only write of
     // 1, SetWaypointMode 0x004AC7A7, is only ever called with 0.
     if selected.is_empty() {
-        if crate::app::input::beacon::mode_active(&match_state.match_presentation) {
+        if crate::app::input::beacon::mode_active(state) {
             return Some(CursorFeedbackKind::PlaceBeacon);
         }
         let cell = crate::app::match_runtime::sim_tick::screen_point_to_world_cell(
-            match_state,
-            match_state.input.cursor_x,
-            match_state.input.cursor_y,
+            state,
+            state.match_state.input.cursor_x,
+            state.match_state.input.cursor_y,
         );
-        if crate::app::input::beacon::beacon_at_cell(match_state, cell) {
+        if crate::app::input::beacon::beacon_at_cell(state, cell) {
             return Some(CursorFeedbackKind::Select);
         }
     }
     let cell = crate::app::match_runtime::sim_tick::screen_point_to_world_cell(
-        match_state,
-        match_state.input.cursor_x,
-        match_state.input.cursor_y,
+        state,
+        state.match_state.input.cursor_x,
+        state.match_state.input.cursor_y,
     );
     // The cursor update asks the Cell's What_Action with mouse-over set
     // (`0x0069300B`).
-    let query = ActionQuery::new(frontend, match_state, sim, selected, true);
+    let query = ActionQuery::new(state, sim, selected, true);
     // Ares DisplayClass_SetAction_CustomCursor 10057F10 (hook 0x4AB35A)
     // draws the What_Action answer with the cursor its hooks chose.
     let ares = |kind: CursorFeedbackKind, overrides: &super::ares_cursor::CursorOverrides| {
@@ -526,10 +377,10 @@ fn find_cursor_feedback_kind(
             ares(kind, &overrides)
         });
     }
-    let owner = preferred_local_owner_name(match_state)?;
+    let owner = preferred_local_owner_name(state)?;
     let hover_object = targets.hover;
     if selected.is_empty() {
-        let fog = (!match_state.sandbox_full_visibility).then(|| sim.fog());
+        let fog = (!state.match_state.sandbox_full_visibility).then(|| sim.fog());
         let player = sim.interner().get(&owner);
         let hover = hover_object.and_then(HoverObject::techno).filter(|hover| {
             sim.entities().get(hover.stable_id).is_some_and(|entity| {
@@ -571,24 +422,19 @@ pub(crate) struct ActionQuery<'a> {
 
 impl<'a> ActionQuery<'a> {
     pub(crate) fn new(
-        frontend: &'a FrontendState,
-        match_state: &'a MatchState,
+        state: &'a AppState,
         sim: &'a crate::sim::world::Simulation,
         selected: &'a [u64],
         mouse_over: bool,
     ) -> Self {
         let mut modifier = crate::app::input::context_order::resolve_order_modifiers(
-            crate::app::input::dispatch::is_ctrl_held(&match_state.input),
-            crate::app::input::dispatch::is_shift_held(&match_state.input),
-            crate::app::input::dispatch::is_alt_held(&match_state.input),
+            crate::app::input::dispatch::is_ctrl_held(state),
+            crate::app::input::dispatch::is_shift_held(state),
+            crate::app::input::dispatch::is_alt_held(state),
         );
-        let force_move_key = crate::app::input::dispatch::is_alt_held(&match_state.input);
+        let force_move_key = crate::app::input::dispatch::is_alt_held(state);
         if modifier == super::context_order::OrderModifier::AttackMove
-            && !super::context_order::selection_can_attack_move(
-                sim,
-                crate::app::state::active_rules(frontend, match_state),
-                selected,
-            )
+            && !super::context_order::selection_can_attack_move(sim, state.rules(), selected)
         {
             modifier = if force_move_key {
                 super::context_order::OrderModifier::ForceMove
@@ -598,18 +444,17 @@ impl<'a> ActionQuery<'a> {
         }
         Self {
             sim,
-            rules: crate::app::state::active_rules(frontend, match_state),
-            overlays: crate::app::state::active_overlay_registry(frontend, match_state),
-            viewer: preferred_local_owner_name(match_state)
-                .and_then(|owner| sim.interner().get(&owner)),
+            rules: state.rules(),
+            overlays: state.overlay_registry(),
+            viewer: preferred_local_owner_name(state).and_then(|owner| sim.interner().get(&owner)),
             selected,
             modifier,
             force_move_key,
-            force_fire_key: crate::app::input::dispatch::is_ctrl_held(&match_state.input),
-            order_mode: match_state.input.queued_order_mode,
-            planning: match_state.input.planning.active(),
+            force_fire_key: crate::app::input::dispatch::is_ctrl_held(state),
+            order_mode: state.match_state.input.queued_order_mode,
+            planning: state.match_state.input.planning.active(),
             mouse_over,
-            full_visibility: match_state.sandbox_full_visibility,
+            full_visibility: state.match_state.sandbox_full_visibility,
         }
     }
 
@@ -1994,9 +1839,7 @@ pub(crate) fn select_best_for_action(
             let cells = terrain.map(crate::map::resolved_terrain::NativeCellQuery::canonical);
             let coords = crate::sim::movement::ground_pose::target_get_coords(
                 combat::TargetKind::Entity(id),
-                sim.entities(),
-                sim.voxel_anims(),
-                sim.terrain_objects(),
+                sim,
                 cells.as_ref(),
             )?;
             [coords.x, coords.y, coords.z]
@@ -2014,9 +1857,7 @@ pub(crate) fn select_best_for_action(
         let obj = rules.and_then(|r| sim.interner().object_type(entity.type_ref(), r));
         let priority = if entity.berserk.is_active() {
             0
-        } else if entity.is_immobilized(sim.session().binary_frame() as i32) {
-            // Firestorm 2.0's ranker `0x004E86F0` asks Is_Immobilized, which
-            // also ranks a webbed infantryman 1 (`0x004D5B10`).
+        } else if entity.is_under_emp() {
             1
         } else if !obj.zip(rules).is_some_and(|(obj, rules)| {
             is_armed(entity, obj, sim.entities(), rules, sim.interner())
@@ -2368,28 +2209,15 @@ fn command_bar_arrow_hit(frame: crate::ui::sidebar::SidebarFrame, x: f32, y: f32
 /// (`0x00653865..0x006538F3`), on every pass and with any button held, after
 /// the radar's own press drew its row: a radar press dragged onto them shows
 /// the arrow too.
-fn over_radar_top_button(
-    platform: &PlatformState,
-    renderer: &RendererState,
-    screen: &GameScreen,
-    match_state: &MatchState,
-    persistence: &PersistenceState,
-) -> bool {
-    crate::app::presentation::sidebar_render::current_sidebar_view(&match_state.match_presentation)
-        .is_some_and(|view| {
-            top_button_hit(
-                crate::app::state::sidebar_frame(
-                    platform,
-                    persistence,
-                    renderer,
-                    screen,
-                    &match_state.match_presentation.sidebar_layout_spec,
-                ),
-                view.top_buttons.iter().map(|button| button.rect),
-                match_state.input.cursor_x,
-                match_state.input.cursor_y,
-            )
-        })
+fn over_radar_top_button(state: &AppState) -> bool {
+    crate::app::presentation::sidebar_render::current_sidebar_view(state).is_some_and(|view| {
+        top_button_hit(
+            state.sidebar_frame(),
+            view.top_buttons.iter().map(|button| button.rect),
+            state.match_state.input.cursor_x,
+            state.match_state.input.cursor_y,
+        )
+    })
 }
 
 /// Whether (`x`, `y`) lies in one of `rects`, placed by `frame`: left and
@@ -2405,23 +2233,11 @@ fn top_button_hit(
         .any(|rect| frame.rect_to_frame(rect).contains(x, y))
 }
 
-pub(crate) fn current_sidebar_view_hit(
-    platform: &PlatformState,
-    renderer: &RendererState,
-    screen: &GameScreen,
-    match_state: &MatchState,
-    persistence: &PersistenceState,
-) -> bool {
+pub(crate) fn current_sidebar_view_hit(state: &AppState) -> bool {
     sidebar_view_hit(
-        crate::app::state::sidebar_frame(
-            platform,
-            persistence,
-            renderer,
-            screen,
-            &match_state.match_presentation.sidebar_layout_spec,
-        ),
-        match_state.input.cursor_x,
-        match_state.input.cursor_y,
+        state.sidebar_frame(),
+        state.match_state.input.cursor_x,
+        state.match_state.input.cursor_y,
     )
 }
 
@@ -2490,8 +2306,8 @@ pub(crate) fn super_weapon_cursor_id(action: &str) -> Option<CursorId> {
 /// The OS drops the clip on focus loss (alt-tab), so callers re-apply this on
 /// every focus regain. A platform that cannot confine (some Wayland setups)
 /// logs and leaves the cursor free rather than failing the frame.
-pub(crate) fn apply_cursor_confinement(platform: &mut PlatformState) {
-    apply_cursor_confinement_impl(platform, true);
+pub(crate) fn apply_cursor_confinement(state: &mut AppState) {
+    apply_cursor_confinement_impl(state, true);
 }
 
 /// Keep the player's cursor-lock choice alive every frame clips
@@ -2502,12 +2318,12 @@ pub(crate) fn apply_cursor_confinement(platform: &mut PlatformState) {
 /// we never trap it inside another application. A cleared lock always releases.
 /// Silent (no per-frame log spam), and a no-op once the OS clip already matches
 /// what the player chose, so re-asserting per frame issues no `ClipCursor` call.
-pub(crate) fn reassert_cursor_confinement(platform: &mut PlatformState) {
-    if !platform.window_active && platform.cursor_confined {
+pub(crate) fn reassert_cursor_confinement(state: &mut AppState) {
+    if !state.platform.window_active && state.platform.cursor_confined {
         // Backgrounded: don't fight other apps; Focused(false) already released.
         return;
     }
-    apply_cursor_confinement_impl(platform, false);
+    apply_cursor_confinement_impl(state, false);
 }
 
 /// The OS pointer clip this thread currently holds, as `(left, top, right,
@@ -2553,7 +2369,7 @@ fn cursor_clip_wanted(cursor_confined: bool, window_foreground: bool) -> bool {
     cursor_confined && window_foreground
 }
 
-fn apply_cursor_confinement_impl(platform: &mut PlatformState, verbose: bool) {
+fn apply_cursor_confinement_impl(state: &mut AppState, verbose: bool) {
     // Windows: clip to the client rectangle with the Win32 ClipCursor API.
     // winit's own grab path is deliberately not used here: `refresh_os_cursor`
     // clips a hidden cursor to a one-pixel box at the client centre
@@ -2570,18 +2386,18 @@ fn apply_cursor_confinement_impl(platform: &mut PlatformState, verbose: bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             ClipCursor, GetClientRect, GetForegroundWindow,
         };
-        let handle = match platform.window.window_handle() {
+        let handle = match state.platform.window.window_handle() {
             Ok(h) => h,
             Err(err) => {
                 if verbose {
                     log::warn!("cursor confinement: no window handle ({err})");
                 }
-                platform.pointer_held = false;
+                state.platform.pointer_held = false;
                 return;
             }
         };
         let RawWindowHandle::Win32(w) = handle.as_raw() else {
-            platform.pointer_held = false;
+            state.platform.pointer_held = false;
             return;
         };
         let hwnd = w.hwnd.get() as *mut c_void;
@@ -2650,7 +2466,7 @@ fn apply_cursor_confinement_impl(platform: &mut PlatformState, verbose: bool) {
                         clip.bottom
                     );
                 }
-                platform.pointer_held = false;
+                state.platform.pointer_held = false;
                 return;
             }
             // Only issue a call when the clip actually changes. Re-issuing
@@ -2658,13 +2474,13 @@ fn apply_cursor_confinement_impl(platform: &mut PlatformState, verbose: bool) {
             // `WM_MOUSEMOVE` (winit guards the same way in `refresh_os_cursor`),
             // and each spurious move re-runs the enter/leave bookkeeping that
             // decides who owns the pointer image.
-            let wanted = if cursor_clip_wanted(platform.cursor_confined, window_foreground) {
+            let wanted = if cursor_clip_wanted(state.platform.cursor_confined, window_foreground) {
                 Some((clip.left, clip.top, clip.right, clip.bottom))
             } else {
                 None
             };
             if current_cursor_clip() == wanted {
-                platform.pointer_held = wanted.is_some();
+                state.platform.pointer_held = wanted.is_some();
                 return;
             }
             if verbose {
@@ -2674,7 +2490,7 @@ fn apply_cursor_confinement_impl(platform: &mut PlatformState, verbose: bool) {
                     clip.top,
                     clip.right,
                     clip.bottom,
-                    platform.cursor_confined,
+                    state.platform.cursor_confined,
                     window_foreground
                 );
             }
@@ -2686,7 +2502,7 @@ fn apply_cursor_confinement_impl(platform: &mut PlatformState, verbose: bool) {
             if ok == 0 && verbose {
                 log::warn!("cursor confinement: ClipCursor failed");
             }
-            platform.pointer_held = wanted.is_some() && ok != 0;
+            state.platform.pointer_held = wanted.is_some() && ok != 0;
         }
     }
     // macOS: winit 0.30 refuses a Confined grab there, so the lock is VERA's
@@ -2695,8 +2511,8 @@ fn apply_cursor_confinement_impl(platform: &mut PlatformState, verbose: bool) {
     #[cfg(target_os = "macos")]
     {
         let _ = verbose;
-        platform.pointer_held =
-            cursor_clip_wanted(platform.cursor_confined, platform.window_active);
+        state.platform.pointer_held =
+            cursor_clip_wanted(state.platform.cursor_confined, state.platform.window_active);
     }
     // Other platforms: use winit's Confined grab. On X11 this confines the
     // pointer to the window; on pure Wayland cursor confinement is unsupported
@@ -2707,19 +2523,20 @@ fn apply_cursor_confinement_impl(platform: &mut PlatformState, verbose: bool) {
         use winit::window::CursorGrabMode;
         // Other backends expose focus through winit's activation edges; a
         // backgrounded window must leave the pointer free for other apps.
-        let wanted = cursor_clip_wanted(platform.cursor_confined, platform.window_active);
+        let wanted =
+            cursor_clip_wanted(state.platform.cursor_confined, state.platform.window_active);
         let mode = if wanted {
             CursorGrabMode::Confined
         } else {
             CursorGrabMode::None
         };
-        let grabbed = platform.window.set_cursor_grab(mode);
+        let grabbed = state.platform.window.set_cursor_grab(mode);
         if let Err(err) = &grabbed {
             if verbose {
                 log::warn!("cursor confinement unavailable on this platform: {err:#}");
             }
         }
-        platform.pointer_held = wanted && grabbed.is_ok();
+        state.platform.pointer_held = wanted && grabbed.is_ok();
     }
 }
 
@@ -2729,9 +2546,9 @@ fn apply_cursor_confinement_impl(platform: &mut PlatformState, verbose: bool) {
 /// full-screen switch or a visit to the title bar the arrow can stand next to
 /// mouse.shp; the app-wide `NSCursor` hide holds it hidden regardless.
 /// Presentation-only.
-pub(crate) fn set_os_cursor_visible(platform: &mut PlatformState, visible: bool) {
-    platform.os_cursor_visible = Some(visible);
-    platform.window.set_cursor_visible(visible);
+pub(crate) fn set_os_cursor_visible(state: &mut AppState, visible: bool) {
+    state.platform.os_cursor_visible = Some(visible);
+    state.platform.window.set_cursor_visible(visible);
     #[cfg(target_os = "macos")]
     super::mac_pointer::set_arrow_hidden(!visible);
 }
@@ -2745,43 +2562,31 @@ pub(crate) fn set_os_cursor_visible(platform: &mut PlatformState, visible: bool)
 /// did; false when nothing holds the pointer (the lock is off and it left
 /// another way, the window is not active, or the platform clips the pointer
 /// itself). Presentation-only.
-pub(crate) fn hold_pointer_in_window(
-    platform: &PlatformState,
-    renderer: &RendererState,
-    screen: &GameScreen,
-    input: &mut MatchInputState,
-) -> bool {
+pub(crate) fn hold_pointer_in_window(state: &mut AppState) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let Some(pointer) = super::mac_pointer::pointer_in_view(&platform.window) else {
+        let Some(pointer) = super::mac_pointer::pointer_in_view(&state.platform.window) else {
             return false;
         };
-        let beside_housing = platform.window_active
+        let beside_housing = state.platform.window_active
             && pointer.in_strip_above(super::mac_pointer::strip_above_full_screen(
-                &platform.window,
+                &state.platform.window,
             ));
-        if !platform.pointer_held && !beside_housing {
+        if !state.platform.pointer_held && !beside_housing {
             return false;
         }
         let (x, y) = pointer.nearest_inside();
         let position = winit::dpi::LogicalPosition::new(x, y);
-        if platform.window.set_cursor_position(position).is_err() {
+        if state.platform.window.set_cursor_position(position).is_err() {
             return false;
         }
-        let physical = position.to_physical::<f64>(platform.window.scale_factor());
-        crate::app::state::set_cursor_from_window(
-            platform,
-            renderer,
-            screen,
-            input,
-            physical.x as f32,
-            physical.y as f32,
-        );
+        let physical = position.to_physical::<f64>(state.platform.window.scale_factor());
+        state.set_cursor_from_window(physical.x as f32, physical.y as f32);
         true
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (platform, renderer, screen, input);
+        let _ = state;
         false
     }
 }
@@ -2790,20 +2595,20 @@ pub(crate) fn hold_pointer_in_window(
 /// becomes active. macOS reports leaving and entering only on movement, so a
 /// window activated with the pointer elsewhere (a Dock click, Cmd-Tab) would
 /// otherwise keep the last answer and hide the arrow away from the game.
-pub(crate) fn refresh_pointer_in_client(platform: &mut PlatformState) {
+pub(crate) fn refresh_pointer_in_client(state: &mut AppState) {
     #[cfg(target_os = "macos")]
-    if let Some(pointer) = super::mac_pointer::pointer_in_view(&platform.window) {
-        platform.pointer_in_client = pointer.inside();
+    if let Some(pointer) = super::mac_pointer::pointer_in_view(&state.platform.window) {
+        state.platform.pointer_in_client = pointer.inside();
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = platform;
+    let _ = state;
 }
 
 /// Drop the OS cursor clip entirely. Called on focus loss so alt-tab releases
 /// the pointer instead of leaving it trapped over the game window (
 /// behaviour). Presentation-only.
-pub(crate) fn release_cursor_confinement(platform: &mut PlatformState) {
-    platform.pointer_held = false;
+pub(crate) fn release_cursor_confinement(state: &mut AppState) {
+    state.platform.pointer_held = false;
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
@@ -2817,7 +2622,8 @@ pub(crate) fn release_cursor_confinement(platform: &mut PlatformState) {
         // Best-effort: releasing an already-free grab can error on some
         // compositors (pure Wayland), which we tolerate so the per-frame
         // re-assert path never spams the log.
-        let _ = platform
+        let _ = state
+            .platform
             .window
             .set_cursor_grab(winit::window::CursorGrabMode::None);
     }
@@ -2826,24 +2632,24 @@ pub(crate) fn release_cursor_confinement(platform: &mut PlatformState) {
 /// Lock the cursor again on a click over the active window's client area,
 /// when the player's Lock Cursor choice is on but the lock key freed it.
 /// Presentation-only.
-pub(crate) fn relock_cursor_on_click(
-    platform: &mut PlatformState,
-    options_profile: &RetailOptionsProfile,
-) {
-    if options_profile.lock_cursor && !platform.cursor_confined && platform.owns_pointer() {
-        platform.cursor_confined = true;
-        apply_cursor_confinement(platform);
+pub(crate) fn relock_cursor_on_click(state: &mut AppState) {
+    if state.persistence.options_profile.lock_cursor
+        && !state.platform.cursor_confined
+        && state.platform.owns_pointer()
+    {
+        state.platform.cursor_confined = true;
+        apply_cursor_confinement(state);
     }
 }
 
 /// Flip the window cursor lock  and re-apply it immediately.
 /// Bound to the runtime cursor-lock hotkey; never part of the sim or replay.
-pub(crate) fn toggle_cursor_confinement(platform: &mut PlatformState) {
-    platform.cursor_confined = !platform.cursor_confined;
-    apply_cursor_confinement(platform);
+pub(crate) fn toggle_cursor_confinement(state: &mut AppState) {
+    state.platform.cursor_confined = !state.platform.cursor_confined;
+    apply_cursor_confinement(state);
     log::info!(
         "cursor confinement {}",
-        if platform.cursor_confined {
+        if state.platform.cursor_confined {
             "enabled"
         } else {
             "disabled"

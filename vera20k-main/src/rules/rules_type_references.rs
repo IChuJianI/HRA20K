@@ -77,7 +77,7 @@ impl RulesTypeReferences {
             .iter()
             .chain(&DEFAULT_PARTICLE_SYSTEMS)
             .chain(ares_pointers())
-            .chain(NPATCH_POINTERS)
+            .chain(npatch_pointers())
         {
             publish(rules, self.pointers.get(key).map_or("", String::as_str));
         }
@@ -106,13 +106,23 @@ fn ares_pointers() -> &'static [(&'static str, PublishPointer)] {
     }
 }
 
+/// The extension pointers this build's rules processor keeps: none without
+/// the capability, which never reads their keys.
+fn npatch_pointers() -> &'static [(&'static str, PublishPointer)] {
+    if crate::rules::NPATCH_ENABLED {
+        NPATCH_POINTERS
+    } else {
+        &[]
+    }
+}
+
 /// Whether the processor keeps `key` as a pointer.
 fn kept_pointer(key: &str) -> bool {
     POINTERS
         .iter()
         .chain(&DEFAULT_PARTICLE_SYSTEMS)
         .chain(ares_pointers())
-        .chain(NPATCH_POINTERS)
+        .chain(npatch_pointers())
         .any(|&(kept, _)| kept == key)
 }
 
@@ -223,11 +233,6 @@ const POINTERS: &[(&str, PublishPointer)] = &[
     // ReadAudioVisual's Dig +294 (constructor `0x00665A10`, read
     // `0x0066A587..0x0066A5B1`), the Tunnel locomotor's dig anim.
     ("Dig", |rules, id| rules.general.dig_anim = named(id)),
-    // Firestorm 2.0's WebbedInfantry +F68 (constructor `0x005C57FF`, read
-    // `0x005C8498` through `0x005D39A0`), which gamemd lacks.
-    ("WebbedInfantry", |rules, id| {
-        rules.general.webbed_infantry = named(id);
-    }),
     // WarpIn +338, WarpOut +33C, WarpAway +340, ChronoSparkle1 +344,
     // IronCurtainInvokeAnim +348, ForceShieldInvokeAnim +34C (constructor
     // `0x00665B02..0x00665B20`, read `0x0066E188..0x0066E327`).
@@ -310,9 +315,11 @@ const ARES_POINTERS: &[(&str, PublishPointer)] = &[
 ];
 
 /// The pointers an installed extension keeps, by reader. They are part of the
-/// same retained set as [`POINTERS`]: the extension's reader runs in every
-/// build inside the rules load, so its FindOrAllocate identity must survive
-/// later passes exactly like a vanilla pointer's.
+/// same retained set as [`POINTERS`] when the capability is compiled in: the
+/// extension's reader runs inside the rules load, so its FindOrAllocate
+/// identity must survive later passes exactly like a vanilla pointer's.
+/// Without the capability nothing reads the key, the type is never allocated,
+/// and the name is not admitted here.
 const NPATCH_POINTERS: &[(&str, PublishPointer)] = &[
     // NPSE's `[General] VehicleParachute=`: the canopy an airdropped
     // non-infantry object takes instead of `Parachute=` (`0xC30FF8..0xC3101F`

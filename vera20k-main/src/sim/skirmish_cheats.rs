@@ -3,7 +3,6 @@
 use crate::map::cell_index::square_ring_cells;
 use crate::rules::object_type::ObjectCategory;
 use crate::rules::ruleset::RuleSet;
-use crate::sim::cell_rect::cell_passability_map;
 use crate::sim::cell_rect::{CellPassabilityArgs, CellRef, check_cell_passability};
 use crate::sim::find_nearby_cell::RADIUS_HARD_CAP;
 use crate::sim::intern::InternedId;
@@ -206,12 +205,7 @@ impl Simulation {
                 || !check_cell_passability(
                     &CellRef::Real(cell),
                     passability,
-                    &cell_passability_map(
-                        &self.substrate.raw_cell_occupation,
-                        self.zone_grid.as_ref(),
-                        self.resolved_terrain.as_ref(),
-                        self.overlay_grid.as_ref(),
-                    ),
+                    &self.cell_passability_map(),
                 )
                 .admits()
             {

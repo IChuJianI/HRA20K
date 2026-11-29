@@ -13,7 +13,6 @@ use crate::sim::conversion_health::ConversionHealth;
 use crate::sim::house_tracking::HouseTracking;
 use crate::sim::movement::locomotor::LocomotorState;
 use crate::sim::movement::{FacingClass, ground_pose};
-use crate::sim::world::entity_object_type;
 use crate::sim::world::{FrameEffects, Simulation, UninitContext};
 
 /// Only the live type store can request a fresh projection for a registered actor.
@@ -33,7 +32,7 @@ impl Simulation {
         let Some(actor) = self.substrate.entities.get(id) else {
             return;
         };
-        let Some(source) = entity_object_type(&self.interner, actor, rules) else {
+        let Some(source) = self.entity_object_type(actor, rules) else {
             return;
         };
         if source.surface_conversion(true).is_none() && source.surface_conversion(false).is_none() {
@@ -121,7 +120,7 @@ impl Simulation {
             return false;
         };
         let old_type = actor.type_ref();
-        let Some(source) = entity_object_type(&self.interner, actor, rules) else {
+        let Some(source) = self.entity_object_type(actor, rules) else {
             return false;
         };
         let old_locomotor = source.locomotor;
@@ -179,16 +178,15 @@ impl Simulation {
         self.destroy_spotlight_for_parent(id, UninitContext::new(rules).with_effects(effects));
         self.construct_spotlight(id, rules);
         let frame = self.session.binary_frame();
-        // Conversion writes both native FacingClass rates, even on Infantry;
-        // the constructor's special Infantry ROT127 does not run here. The
-        // body's goes through a module `ROTMultiplier`.
-        self.set_body_rot(id, destination.turret_rot);
         let Some(actor) = self.substrate.entities.get_mut(id) else {
             return false;
         };
         if let Some(ammo) = actor.ammo_mut() {
             ammo.change_type_capacity(destination.ammo);
         }
+        // Conversion writes both native FacingClass rates, even on Infantry;
+        // the constructor's special Infantry ROT127 does not run here.
+        actor.body_facing.set_rot(destination.turret_rot);
         // 10043839 writes +0x3B4 unconditionally, but only a turreted Unit or
         // an Aircraft reads its Secondary. Keep construction's rule so a
         // turretless destination aims its body, not a phantom turret.

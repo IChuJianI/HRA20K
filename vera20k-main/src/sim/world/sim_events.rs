@@ -505,9 +505,9 @@ pub enum SimSoundEvent {
         line: bool,
         eva: Option<AllianceEva>,
     },
-    /// Stock ForceShield plays StartSound before its receivers (6CD176).
-    /// Stock nuclear plays its launch EVA before or after DigSound (6CDC98
-    /// or 6CDE01), including when the Ares handler resumes this stock arm.
+    /// ForceShield Launch6CD176 plays StartSound before its blackout/curtain
+    /// receivers. The later SuperWeaponLaunched owns only that case's local
+    /// selection/Ready-line cleanup; the original signed deck is retained.
     SuperWeaponActivation {
         sw_type: InternedId,
         world: crate::sim::anim_class::AnimWorldCoord,
@@ -528,8 +528,6 @@ pub enum SimSoundEvent {
     /// what lets the app read both the case index and `StartSound=` off one
     /// object, as `param_1[10]` does. ForceShield carries its activation
     /// through SuperWeaponActivation at the original earlier call site.
-    /// Stock nuclear reports this after its ordered activation, DigSound and
-    /// local cleanup. Accepted Ares handlers report it from their own Launch.
     SuperWeaponLaunched {
         owner: InternedId,
         sw_type: InternedId,
@@ -537,12 +535,6 @@ pub enum SimSoundEvent {
         /// launch case names its own coordinate. Cases with no positional
         /// cue carry the target cell's centre at Z 0, which nothing reads.
         world: crate::sim::anim_class::AnimWorldCoord,
-    },
-    /// Stock nuclear Launch reached the PlayerPtr tail (6CDCB3 / 6CDE06).
-    /// Its local targeting and Ready cleanup also runs when no silo was found.
-    NuclearLaunchFinished {
-        owner: InternedId,
-        sw_type: InternedId,
     },
     /// A `CreateRadarEvent` with no local-player test and no sound, on every
     /// client: each admits it on its own radar. Type 13 from

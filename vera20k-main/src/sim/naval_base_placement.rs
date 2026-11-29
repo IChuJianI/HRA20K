@@ -9,7 +9,6 @@ use crate::map::entities::EntityCategory;
 use crate::rules::locomotor_type::{MovementZone, SpeedType};
 use crate::rules::object_type::ObjectType;
 use crate::rules::ruleset::RuleSet;
-use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs};
 use crate::sim::house_state::HouseState;
 use crate::sim::world::Simulation;
@@ -42,18 +41,7 @@ pub(crate) fn find_naval_base_placement(
     let origin = house.base_origin();
 
     let resolved_terrain = sim.resolved_terrain.as_ref()?;
-    let candidate = nearby_passable_cell(
-        sim.playfield_bounds(),
-        sim.playfield_size_height(),
-        &sim.substrate.occupancy,
-        &sim.substrate.raw_cell_occupation,
-        &sim.substrate.entities,
-        &sim.terrain_objects,
-        sim.zone_grid.as_ref(),
-        sim.path_grid.as_deref(),
-        sim.resolved_terrain.as_ref(),
-        sim.overlay_grid.as_ref(),
-        sim.session.binary_frame(),
+    let candidate = sim.nearby_passable_cell(
         (i32::from(origin.0 as i16), i32::from(origin.1 as i16)),
         NearbyArgs::plain(
             PassabilityArgs {

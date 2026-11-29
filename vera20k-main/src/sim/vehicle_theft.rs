@@ -3,7 +3,6 @@
 
 use crate::map::entities::EntityCategory;
 use crate::rules::{ares_driver::OperatorRequirement, ruleset::RuleSet};
-use crate::sim::world::entity_object_type;
 use crate::sim::{mission::MissionType, world::Simulation};
 
 mod driver_kill;
@@ -138,7 +137,8 @@ impl Simulation {
             return false;
         };
         if actor.category() != EntityCategory::Infantry
-            || !entity_object_type(&self.interner, actor, rules)
+            || !self
+                .entity_object_type(actor, rules)
                 .is_some_and(|ty| ty.vehicle_thief || ty.driver_rules().can_drive())
         {
             return false;
@@ -231,7 +231,8 @@ impl Simulation {
             return Ok(VehicleCaptureOutcome::default());
         };
         //10045B8A retains the entry type through every later callback.
-        let actor_type = entity_object_type(&self.interner, actor, rules)
+        let actor_type = self
+            .entity_object_type(actor, rules)
             .ok_or("capture actor has no InfantryType")?;
         let captor_index = rules
             .type_array_index(
@@ -279,7 +280,7 @@ impl Simulation {
                 .substrate
                 .entities
                 .get(target_id)
-                .and_then(|target| entity_object_type(&self.interner, target, rules))
+                .and_then(|target| self.entity_object_type(target, rules))
                 .is_some_and(|ty| {
                     !matches!(ty.driver_rules().operator(), OperatorRequirement::None)
                 });
@@ -385,7 +386,7 @@ impl Simulation {
                 .substrate
                 .entities
                 .get(actor_id)
-                .and_then(|actor| entity_object_type(&self.interner, actor, rules))
+                .and_then(|actor| self.entity_object_type(actor, rules))
                 .map_or(1.0, |ty| ty.size);
             if !self.add_passenger_with_context(target_id, &[(actor_id, size)], context.reborrow())
             {
@@ -431,23 +432,7 @@ impl Simulation {
             .get(target_id)
             .is_some_and(|target| target.lifecycle.object_alive())
         {
-            self.dispatch_object_tag_event(
-                target_id,
-                69,
-                Some(target_id),
-                None,
-                context.reborrow(),
-            );
-        }
-        // Wasm module `ThievedBy` (stock 3) on the taken vehicle, the captor
-        // as `other`, before the caller consumes the captor.
-        if self
-            .substrate
-            .entities
-            .get(target_id)
-            .is_some_and(|target| target.lifecycle.object_alive())
-        {
-            self.raise_module_infiltration_event(rules, context.effects(), 3, target_id, actor_id);
+            self.dispatch_object_tag_event(target_id, 69, Some(target_id), None, context);
         }
         Ok(VehicleCaptureOutcome {
             consumed: !board_driver,
@@ -462,7 +447,7 @@ impl Simulation {
         let Some(actor) = self.substrate.entities.get(id) else {
             return false;
         };
-        let Some(ty) = entity_object_type(&self.interner, actor, rules) else {
+        let Some(ty) = self.entity_object_type(actor, rules) else {
             return false;
         };
         let cargo = actor.passenger_role().cargo();
@@ -474,7 +459,7 @@ impl Simulation {
                     self.substrate
                         .entities
                         .get(id)
-                        .and_then(|passenger| entity_object_type(&self.interner, passenger, rules))
+                        .and_then(|passenger| self.entity_object_type(passenger, rules))
                         .is_some_and(|passenger| {
                             types.iter().any(|required| {
                                 required.category == passenger.category
@@ -503,8 +488,8 @@ impl Simulation {
         {
             return None;
         }
-        let actor_type = entity_object_type(&self.interner, actor, rules)?;
-        let target_type = entity_object_type(&self.interner, target, rules)?;
+        let actor_type = self.entity_object_type(actor, rules)?;
+        let target_type = self.entity_object_type(target, rules)?;
         let driver = actor_type.driver_rules();
         if (!actor_type.vehicle_thief && !driver.can_drive())
             // Infantry5228D0 also requires the type's Deployer byte.

@@ -11,11 +11,9 @@ use crate::sim::movement::locomotor::MovementLayer;
 use crate::util::direction::DIRECTION_DELTAS;
 
 use super::{FrameEffects, Simulation, UninitContext};
-use crate::sim::cell_kernel::nearest_cell_object;
 use crate::sim::world::FrameChannel;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::SimSoundEvent;
-use crate::sim::world::sim_house_ownership::owner_is_human;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SensorCloakReevaluation {
@@ -39,8 +37,7 @@ impl Simulation {
 
 /// `HasStealthAbility`: the live `+0x3D2` byte; Phobos'
 /// `TechnoClass_IsReadyToCloak_Wrapper` / `ShouldNotCloak_Wrapper` OR the
-/// active effects' `Cloakable` into it, with Wasm module `Cloakable`
-/// modifiers composed on (`ext_modules::modifiers`).
+/// active effects' `Cloakable` into it.
 fn has_stealth_ability(
     entity: &crate::sim::game_entity::GameEntity,
     object: &crate::rules::object_type::ObjectType,
@@ -50,7 +47,8 @@ fn has_stealth_ability(
         entity.category(),
         object,
         ares,
-    )) || entity.effect_cloakable()
+    ))
+        || entity.phobos_cloakable()
 }
 
 /// `FootClass::IsCloakable @ 0x004DBDA0` (vtable +0x288) while Ares plays:
@@ -133,10 +131,7 @@ fn stock_cloak_tick_facts(
     // Original active-YR producer reachability remains unproven: the
     // dormant TS EMPulse body alone does not establish an original scenario
     // caller. Ares's Bullet hook is a separate, established producer.
-    // Firestorm 2.0 `Cloaking_AI` 0x0062EFA0 (`0x0062EFC7`) and vt+0x240
-    // `0x0062F4A0` (`0x0062F523`) ask Is_Immobilized here, which also holds
-    // a webbed infantryman (`0x004D5B10`).
-    let emp_active = entity.is_immobilized(sim.session.binary_frame() as i32);
+    let emp_active = entity.is_under_emp();
     let paralyzed = entity.parasite.is_paralyzed(sim.session.binary_frame());
     // Ares ShouldNotCloak10043A40 applies the same blockers to rank cloak
     // and raw ability, and rejects parachutes and deactivated self-cloakers.
@@ -154,8 +149,7 @@ fn stock_cloak_tick_facts(
     let sonar_active = rules.ares()
         && entity.seldom.ares.sonar_timer.start_frame() != -1
         && entity
-            .seldom
-            .ares
+            .seldom.ares
             .sonar_timer
             .remaining(sim.session.binary_frame() as i32)
             > 0;
@@ -176,8 +170,7 @@ fn stock_cloak_tick_facts(
     // resolving to a WeaponsFactory building (naval-yard repair contact), not
     // an arbitrary movement destination.
     let destination_is_weapons_factory = entity
-        .seldom
-        .radio_contacts
+        .seldom.radio_contacts
         .slot(0)
         .is_some_and(|contact| sim.is_weapons_factory(contact, rules));
     let current_frame = sim.session.binary_frame() as i32;
@@ -249,7 +242,7 @@ fn stock_cloak_tick_facts(
             || crate::sim::movement::air_movement::current_fly_height(entity, sim.resolved_terrain.as_ref()) < 1)
         // `IsReadyToCloak_Wrapper`: a ready object still refuses while any
         // active effect forces a decloak.
-        && !entity.effect_force_decloak();
+        && !entity.phobos_force_decloak();
 
     // `TechnoClass::ShouldUncloak @ 0x006FBC90`:
     //   if ((IsCloakable() || +0x3D2) && !EMP && !vt+0x380 && !WarpIn && !WarpOut)
@@ -275,7 +268,7 @@ fn stock_cloak_tick_facts(
     };
     // `ShouldNotBeCloaked_Wrapper`: a passing object still reports
     // should-uncloak while an active effect forces the decloak.
-    let should_uncloak = should_uncloak || entity.effect_force_decloak();
+    let should_uncloak = should_uncloak || entity.phobos_force_decloak();
     Some(crate::sim::cloak_disguise::CloakTickFacts::new(
         current_frame,
         // CloakingTick6FB7FD..6FB823 applies this contact exclusion before
@@ -331,13 +324,7 @@ fn enemy_sensor_by_foundation(sim: &Simulation, id: u64, rules: &RuleSet) -> boo
             }
             let (x, y) = query.coord(cell);
             let (x, y) = (x as u16, y as u16);
-            let found = match nearest_cell_object(
-                &sim.substrate.occupancy,
-                &sim.substrate.entities,
-                (x, y),
-                MovementLayer::Ground,
-                None,
-            ) {
+            let found = match sim.nearest_cell_object((x, y), MovementLayer::Ground, None) {
                 Some(nearest) if nearest == id => sim.substrate.occupancy.first_category_on_layer(
                     x,
                     y,
@@ -388,12 +375,6 @@ fn tick_building_cloak(
     else {
         return;
     };
-    // Wasm module `Cloaked` / `Decloaked` at the fade's edges.
-    match edge {
-        Some(BuildingFadeEdge::Cloaked) => sim.raise_module_cloak_edge(rules, effects, id, true),
-        Some(BuildingFadeEdge::Uncloaked) => sim.raise_module_cloak_edge(rules, effects, id, false),
-        None => {}
-    }
     match edge {
         // 0x00454E7F..0x00454E9E: the system goes through its vt+0x20 with 1.
         Some(BuildingFadeEdge::Cloaked) => {
@@ -777,18 +758,12 @@ pub(crate) fn uncloak_on_sensor_neighbour_after_cell_entry(
         // seam.
         if !crate::sim::cell_rect::cell_is_in_playfield_height_aware(
             (i32::from(nx), i32::from(ny)),
-            *sim.playfield_bounds,
+            sim.playfield_bounds,
             sim.resolved_terrain.as_ref(),
         ) {
             continue;
         }
-        let Some(nearest) = nearest_cell_object(
-            &sim.substrate.occupancy,
-            &sim.substrate.entities,
-            (nx, ny),
-            MovementLayer::Ground,
-            None,
-        ) else {
+        let Some(nearest) = sim.nearest_cell_object((nx, ny), MovementLayer::Ground, None) else {
             continue;
         };
         let Some(other) = sim.substrate.entities.get(nearest) else {
@@ -952,15 +927,17 @@ pub(crate) fn cloak_producer_ticks(
         entity.category(),
         object,
         ares,
-    )) || has_weapon_ability(
-        rank_from_u16(entity.veterancy.rank()),
-        object,
-        Ability::Cloak,
-    ) || entity
-        .cloak
-        .as_ref()
-        .is_some_and(|cloak| cloak.state() != 0)
-        || entity.effect_cloakable()
+    ))
+        || has_weapon_ability(
+            rank_from_u16(entity.veterancy.rank()),
+            object,
+            Ability::Cloak,
+        )
+        || entity
+            .cloak
+            .as_ref()
+            .is_some_and(|cloak| cloak.state() != 0)
+        || entity.phobos_cloakable()
 }
 
 /// The cloak virtual (vt+0x410): `TechnoClass::CloakingTick @ 0x006FB740`
@@ -1015,11 +992,6 @@ pub(super) fn tick_stock_cloak_producer(
     if result.is_some_and(|result| result.began_cloaking) {
         start_cloaking_detach(sim, id, rules, effects);
     }
-    // Wasm module `Decloaked` once wholly visible again (`Cloaked` follows
-    // the cloak completion's own work below).
-    if result.is_some_and(|result| result.completed_uncloak) {
-        sim.raise_module_cloak_edge(rules, effects, id, false);
-    }
     if result.is_some_and(|result| result.completed_cloak) {
         // The 1 → 2 completion at `0x006FBA98` snapshots the still-admitted
         // targeters (sensed-or-same-owner), runs `Detach_All(false)` again, then
@@ -1055,7 +1027,7 @@ pub(super) fn tick_stock_cloak_producer(
             .get(id)
             .filter(|entity| entity.category() == EntityCategory::Unit)
             .map(|entity| entity.owner());
-        if owner.is_some_and(|owner| !owner_is_human(&sim.session, &sim.houses, owner)) {
+        if owner.is_some_and(|owner| !sim.owner_is_human(owner)) {
             sim.scatter(
                 id,
                 None,
@@ -1066,9 +1038,6 @@ pub(super) fn tick_stock_cloak_producer(
             )
             .unwrap_or_else(|cause| panic!("cloak completion Scatter: {cause}"));
         }
-    }
-    if result.is_some_and(|result| result.completed_cloak) {
-        sim.raise_module_cloak_edge(rules, effects, id, true);
     }
     if let Some(result) = result.filter(|result| result.play_cloak_sound) {
         // CloakingTick's only sounding transitions are StartCloaking(0) from

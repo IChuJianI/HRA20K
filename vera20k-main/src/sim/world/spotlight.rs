@@ -18,7 +18,6 @@ use super::{Simulation, UninitContext};
 use crate::map::entities::EntityCategory;
 use crate::rules::ruleset::{RuleSet, SpotlightRules};
 use crate::sim::movement::{ground_pose, locomotor::MovementLayer};
-use crate::sim::world::world_spawn::entity_object_type;
 use crate::util::native_x87::{
     MaskedX87Chop53 as M, MaskedX87Ordering, MaskedX87Value, NativeF32Bits, NativeF64Bits,
     X87Chop53 as X, X87Value,
@@ -28,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct Spotlight {
     stable_id: u64,
     native_id: i32,
@@ -86,7 +85,7 @@ impl SpotlightStore {
             self.order.hash(h);
             // The derived +98 flag is rebuilt from Logic after load.
             for id in &self.order {
-                let mut light = self.objects[id];
+                let mut light = self.objects[id].clone();
                 light.in_logic_vector = false;
                 light.hash(h);
             }
@@ -288,7 +287,7 @@ impl Simulation {
         // heights from `Spotlight.StartHeight`; Draw_Spotlight (1004EAC0,
         // hook 0x435CD3) sets the colour flags.
         let (start_height, middle_height, edge_height, glow_flags) = if rules.ares() {
-            entity_object_type(&self.interner, parent, rules).map_or(
+            self.entity_object_type(parent, rules).map_or(
                 (start_height, middle_height, edge_height, glow_flags),
                 |object| {
                     let options = object.spotlight_rules();
@@ -348,12 +347,6 @@ impl Simulation {
         })
     }
 
-    /// Every stored spotlight's id, ascending: what
-    /// [`Self::building_spotlight`] answers.
-    pub fn spotlight_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.substrate.spotlights.iter().map(|(&id, _)| id)
-    }
-
     pub(super) fn spotlight_alive(&self, id: u64) -> Option<bool> {
         self.substrate.spotlights.get(id).map(|l| l.alive)
     }
@@ -403,7 +396,8 @@ impl Simulation {
     pub(crate) fn construct_spotlight(&mut self, parent_id: u64, rules: &RuleSet) {
         let Some(parent) = self.substrate.entities.get(parent_id).filter(|e| {
             (e.category() == EntityCategory::Structure || (rules.ares() && e.category().is_foot()))
-                && entity_object_type(&self.interner, e, rules)
+                && self
+                    .entity_object_type(e, rules)
                     .map_or(e.building.building_light.spotlight_capable(), |o| {
                         o.has_spotlight
                     })
@@ -447,9 +441,13 @@ impl Simulation {
         };
         self.substrate.spotlights.objects.insert(id, light);
         self.substrate.spotlights.order.push(id);
-        let parent = self.substrate.entities.get_mut(parent_id).unwrap();
-        let note = parent.note_names();
-        parent.building.building_light.attach(id, note);
+        self.substrate
+            .entities
+            .get_mut(parent_id)
+            .unwrap()
+            .building
+            .building_light
+            .attach(id);
         // BuildingLightClass::GetLayer @ 0x004369F0 returns Air (3).
         Self::submit_object_display(&mut self.substrate, id, DisplayLayer::AIR);
         // BuildingLightClass::Unlimbo @ 0x00437050 registers it with Logic;
@@ -624,10 +622,7 @@ impl Simulation {
         rules: &RuleSet,
         mut context: UninitContext<'_>,
     ) {
-        // Changed on a copy and committed below only once the mode arm
-        // finds its coordinate: an arm whose rotate fails returns and leaves
-        // the light as it was.
-        let Some(mut light) = self.substrate.spotlights.get(id).copied() else {
+        let Some(mut light) = self.substrate.spotlights.get(id).cloned() else {
             return;
         };
         let Some(parent) = light
@@ -650,7 +645,7 @@ impl Simulation {
                     // BuildingLight_AI1004EC10..1004EDD2: both endpoint
                     // and pivot follow the current Foot facing, not its old
                     // construction cell; the native angle bound becomes0.
-                    if let Some(object) = entity_object_type(&self.interner, parent, rules) {
+                    if let Some(object) = self.entity_object_type(parent, rules) {
                         let options = object.spotlight_rules();
                         let frame = self.session.binary_frame();
                         let facing = if options.follows_secondary() {

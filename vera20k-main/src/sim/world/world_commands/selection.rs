@@ -133,10 +133,9 @@ impl Simulation {
         }) {
             return false;
         }
-        let Some(object) = self.interner.object_type(entity.type_ref(), rules) else {
-            return true;
-        };
-        object.selectable
+        self.interner
+            .object_type(entity.type_ref(), rules)
+            .is_none_or(|object| object.selectable)
     }
 
     /// Object5F4520's state/type admission, shared by provisional local input

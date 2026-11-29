@@ -21,15 +21,11 @@ use crate::sim::find_nearby_cell::{
     NearbyFootprint, NearbyQuery, PassabilityArgs, find_nearby_passable_cell, map_owned_radius_cap,
 };
 use crate::sim::intern::InternedId;
-use crate::sim::movement::foot_current_coordinate;
-use crate::sim::movement::foot_navigation_coordinate;
 use crate::sim::movement::ground_pose;
 use crate::sim::movement::ground_pose::query_ground_height as query_ground;
 use crate::sim::movement::infantry_entry::{EntryQueryMode, InfantryEntryArgs};
-use crate::sim::movement::navcom::navigation_target_coordinate;
 use crate::sim::occupancy::RawCellOccupationGrid;
 use crate::sim::pathfinding::zone_map::{ZoneGrid, ZoneQueryCell};
-use crate::sim::world::sim_map_services::map_size_diamond;
 
 /// What_Action's answer, on a Cell (vt+0x70) or over an object (vt+0x74), in
 /// the rungs a Move click reaches.
@@ -178,7 +174,7 @@ impl Simulation {
         let clicked = (cell.0 as i16, cell.1 as i16);
         let in_playfield = cell_is_in_playfield_height_aware_in_query(
             (i32::from(clicked.0), i32::from(clicked.1)),
-            *self.playfield_bounds,
+            self.playfield_bounds,
             Some(terrain),
             Some(&cells),
         );
@@ -336,7 +332,7 @@ impl Simulation {
         let clicked = (cell.0 as i16, cell.1 as i16);
         let in_playfield = cell_is_in_playfield_height_aware_in_query(
             (i32::from(clicked.0), i32::from(clicked.1)),
-            *self.playfield_bounds,
+            self.playfield_bounds,
             Some(terrain),
             Some(&cells),
         );
@@ -387,14 +383,8 @@ impl Simulation {
             .as_ref()
             .ok_or("What_Action needs map cells")?;
         let cells = NativeCellQuery::isolated(terrain);
-        let coords = ground_pose::target_get_coords(
-            TargetKind::Entity(target),
-            &self.substrate.entities,
-            &self.substrate.voxel_anims,
-            &self.terrain_objects,
-            Some(&cells),
-        )
-        .ok_or("What_Action target disappeared")?;
+        let coords = ground_pose::target_get_coords(TargetKind::Entity(target), self, Some(&cells))
+            .ok_or("What_Action target disappeared")?;
         // `CDQ; AND EDX,0xFF; ADD; SAR 8` (`0x0044745D..0x00447479`), kept
         // as the signed words the rungs read.
         let cell = (
@@ -448,16 +438,8 @@ impl Simulation {
             .ok_or("IsInSameZoneAsCoords receiver lacks its type")?;
         let cell = crate::util::lepton::lepton_to_cell_packed;
         let destination = (cell(coord.x), cell(coord.y));
-        let navigation = navigation_target_coordinate(
-            &self.substrate.entities,
-            &self.substrate.voxel_anims,
-            &self.interner,
-            &self.terrain_objects,
-            self.resolved_terrain.as_ref(),
-            NavTargetRef::Object { id },
-            None,
-            rules,
-        )?;
+        let navigation =
+            self.navigation_target_coordinate(NavTargetRef::Object { id }, None, rules)?;
         let source = (cell(navigation.x), cell(navigation.y));
         let destination_bridge = cells.flags(cells.lookup(destination))
             & crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL
@@ -471,7 +453,7 @@ impl Simulation {
         )?;
         let (Some(zones), Some(bounds), Some(height)) = (
             self.zone_grid.as_ref(),
-            *self.playfield_bounds,
+            self.playfield_bounds,
             self.playfield_size_height(),
         ) else {
             return Err("IsInSameZoneAsCoords needs native zone topology".into());
@@ -497,8 +479,7 @@ impl Simulation {
     /// What_Action on it. Without bounds or map cells it keeps the Cell:
     /// VERA-internal, as a live gamemd session always has both.
     pub fn clamped_click_cell(&self, cell: (u16, u16)) -> (u16, u16) {
-        let (Some(bounds), Some(terrain)) =
-            (*self.playfield_bounds, self.resolved_terrain.as_ref())
+        let (Some(bounds), Some(terrain)) = (self.playfield_bounds, self.resolved_terrain.as_ref())
         else {
             return cell;
         };
@@ -653,10 +634,7 @@ impl Simulation {
             object,
             &combat_weapon::attacker_facts(entity, object),
             Some(target),
-            &self.substrate.entities,
-            &self.terrain_objects,
-            self.overlay_grid.as_ref(),
-            self.session.binary_frame(),
+            self,
             &self.interner,
             cells.as_ref(),
             Some(&self.house_alliances),
@@ -752,7 +730,7 @@ impl Simulation {
         let clicked = (cell.0 as i16, cell.1 as i16);
         let in_playfield = cell_is_in_playfield_height_aware_in_query(
             (i32::from(clicked.0), i32::from(clicked.1)),
-            *self.playfield_bounds,
+            self.playfield_bounds,
             Some(terrain),
             Some(&cells),
         );
@@ -961,13 +939,8 @@ impl Simulation {
         }
         let object = self.interner.object_type(entity.type_ref(), rules)?;
         let cells = NativeCellQuery::isolated(self.resolved_terrain.as_ref()?);
-        let coords = ground_pose::target_get_coords(
-            TargetKind::Entity(target),
-            &self.substrate.entities,
-            &self.substrate.voxel_anims,
-            &self.terrain_objects,
-            Some(&cells),
-        )?;
+        let coords =
+            ground_pose::target_get_coords(TargetKind::Entity(target), self, Some(&cells))?;
         let point = grounded_coordinate(&cells, coords.x, coords.y).ok()?;
         crate::sim::vision::point_is_shrouded(&self.fog, &cells, viewer, point).then_some(
             if object.move_to_shroud {
@@ -1143,13 +1116,8 @@ impl Simulation {
             .resolved_terrain
             .as_ref()
             .map(NativeCellQuery::canonical);
-        let coords = ground_pose::target_get_coords(
-            TargetKind::Entity(target),
-            &self.substrate.entities,
-            &self.substrate.voxel_anims,
-            &self.terrain_objects,
-            cells.as_ref(),
-        )?;
+        let coords =
+            ground_pose::target_get_coords(TargetKind::Entity(target), self, cells.as_ref())?;
         Some(((coords.x / 256) as u16, (coords.y / 256) as u16))
     }
 
@@ -1246,14 +1214,9 @@ impl Simulation {
             ))
         };
         // The object's vt+0x48: a Techno's, or a Terrain object's under Ctrl.
-        let coords = ground_pose::target_get_coords(
-            TargetKind::Entity(target),
-            &self.substrate.entities,
-            &self.substrate.voxel_anims,
-            &self.terrain_objects,
-            Some(&map.cells),
-        )
-        .ok_or("Move click target disappeared")?;
+        let coords =
+            ground_pose::target_get_coords(TargetKind::Entity(target), self, Some(&map.cells))
+                .ok_or("Move click target disappeared")?;
         if action == MoveAction::NoMove
             && crate::sim::vision::coordinate_is_shrouded(&map.cells, coords, &open)?
             && !object.move_to_shroud
@@ -1279,9 +1242,7 @@ impl Simulation {
         let navigation = crate::sim::movement::nav_target_coordinate(
             NavTargetRef::object(target),
             None,
-            &self.substrate.entities,
-            &self.substrate.voxel_anims,
-            &self.terrain_objects,
+            self,
             Some(terrain),
             Some((rules, &self.interner)),
         )?;
@@ -1309,7 +1270,8 @@ impl Simulation {
         let bounds = self
             .playfield_bounds
             .ok_or("Move click needs the playfield")?;
-        let size = map_size_diamond(self.playfield_bounds(), self.playfield_size_height())
+        let size = self
+            .map_size_diamond()
             .ok_or("Move click needs the map Size")?;
         //One fresh query identity starts from the canonical retained bytes.
         let cells = NativeCellQuery::isolated(terrain);
@@ -1342,12 +1304,8 @@ impl Simulation {
             .get(id)
             .ok_or("Move click receiver disappeared")?;
         Ok(ClickMover {
-            current: foot_current_coordinate(&self.substrate.entities, id)?,
-            coordinate: foot_navigation_coordinate(
-                &self.substrate.entities,
-                self.resolved_terrain.as_ref(),
-                id,
-            )?,
+            current: self.foot_current_coordinate(id)?,
+            coordinate: self.foot_navigation_coordinate(id)?,
             marked: entity.lifecycle.cell_marked(),
             on_bridge: entity.on_bridge(),
             in_tube: entity.active_tube().is_some(),

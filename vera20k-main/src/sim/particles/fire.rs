@@ -30,7 +30,6 @@ use crate::sim::combat::{
 use crate::sim::intern::InternedId;
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::occupancy::CellObjectMember;
-use crate::sim::world::cell_objects;
 use crate::sim::world::{Simulation, UninitContext};
 use crate::util::native_x87::{
     MaskedX87Chop53 as X87, MaskedX87Ordering, NativeF32Bits, NativeF64Bits, X87Chop53,
@@ -135,13 +134,7 @@ impl FireWorld for LiveFire<'_> {
             })
             .and_then(|target| {
                 let cells = terrain.map(crate::map::resolved_terrain::NativeCellQuery::canonical);
-                let target = target_get_coords(
-                    target,
-                    &sim.substrate.entities,
-                    &sim.substrate.voxel_anims,
-                    &sim.terrain_objects,
-                    cells.as_ref(),
-                )?;
+                let target = target_get_coords(target, sim, cells.as_ref())?;
                 let location = object_location(entity, terrain);
                 let flh = fire_coordinate(
                     sim,
@@ -242,14 +235,7 @@ pub(super) fn tick_system_with(
     let (owner, owner_house) = (sys.owner_entity, sys.owner_house);
     // 0x0062F9AE..0x0062F9CF: each particle's AI (0x0062CE40) and move
     // (0x0062D5E0), last first.
-    let Some(walk) = sim
-        .substrate
-        .particle_systems
-        .take_reverse_walk(system, |_| true)
-    else {
-        return;
-    };
-    for &(index, id) in &walk {
+    for (index, id) in super::gas::reverse_ids(sys) {
         let Some(mut p) = sim.particle_systems().particle_for_tick(system, index, id) else {
             continue;
         };
@@ -264,17 +250,19 @@ pub(super) fn tick_system_with(
             .particle_systems
             .commit_particle_tick(system, index, p);
     }
-    sim.substrate.particle_systems.return_walk(walk);
 
     // 0x0062F9D1..0x0062F9F6: destroy the marked ones, last first.
-    let Some(marked) = sim
-        .substrate
-        .particle_systems
-        .take_reverse_walk(system, |p| p.marked_for_deletion)
-    else {
+    let Some(sys) = sim.particle_systems().get(system) else {
         return;
     };
-    for &(_, id) in &marked {
+    let marked: Vec<u64> = sys
+        .particles
+        .iter()
+        .rev()
+        .filter(|p| p.marked_for_deletion)
+        .map(Particle::stable_id)
+        .collect();
+    for id in marked {
         let particle = sim
             .substrate
             .particle_systems
@@ -284,7 +272,6 @@ pub(super) fn tick_system_with(
             sim.retire_particle(particle, rules);
         }
     }
-    sim.substrate.particle_systems.return_walk(marked);
 
     // 0x0062F9F8..0x0062FBC9: follow the owner, or end spawning without one.
     let facts = world.owner(sim, rules, owner);
@@ -557,8 +544,7 @@ fn damage_cell(
     } else {
         MovementLayer::Ground
     };
-    let mut current =
-        cell_objects(&sim.substrate.occupancy, &sim.terrain_objects, cell, layer).next();
+    let mut current = sim.cell_objects(cell, layer).next();
     while let Some(member) = current {
         let terrain = sim.resolved_terrain.as_ref();
         let receiver = match member {
@@ -602,8 +588,7 @@ fn damage_cell(
         // 0x0062CE09: NextObject (+0x30), read after the call. An object the
         // call took out of the cell ends the walk.
         current = {
-            let mut members =
-                cell_objects(&sim.substrate.occupancy, &sim.terrain_objects, cell, layer);
+            let mut members = sim.cell_objects(cell, layer);
             members
                 .find(|candidate| *candidate == member)
                 .and_then(|_| members.next())

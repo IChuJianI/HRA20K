@@ -51,13 +51,11 @@
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::anim_class::AnimId;
-use crate::sim::cell_kernel::nearest_cell_object;
 use crate::sim::intern::InternedId;
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::occupancy::CellObjectMember;
 use crate::sim::radar::{RadarEventRequest, RadarEventType};
 use crate::sim::world::FrameEffects;
-use crate::sim::world::next_cell_object;
 use crate::sim::world::{SimSoundEvent, Simulation};
 use crate::util::native_x87::{NativeF64Bits, X87Chop53, X87Ordering};
 
@@ -362,16 +360,7 @@ fn mind_control_area(
     let mut bridge_changed = false;
     if let Some(warhead) = rules.warhead(&general.dominator_warhead) {
         let warhead_id = sim.interner.intern(&general.dominator_warhead);
-        // NPatch (NPExt bug-fix changelog item 80, issue #2938): the strike
-        // books its kills to the Dominator's owner. Native passes the
-        // Lightning Storm's house slot (0x00A9FACC), which is empty whenever
-        // no storm is active, so building kills reached no score and no
-        // destroyed-buildings count.
-        let storm_house = if rules.npatch_fixes() {
-            sim.psychic_dominator.owner
-        } else {
-            sim.lightning_storm.owner()
-        };
+        let storm_house = sim.lightning_storm.owner();
         let [x, y, z] = coords;
         bridge_changed = crate::sim::combat::world_receiver::apply_area_damage(
             sim,
@@ -400,28 +389,14 @@ fn mind_control_area(
         let Some((cell, _)) = super::cell_grid::selected_cell_list(sim, x, y) else {
             continue;
         };
-        let mut current = nearest_cell_object(
-            &sim.substrate.occupancy,
-            &sim.substrate.entities,
-            cell,
-            MovementLayer::Ground,
-            None,
-        );
+        let mut current = sim.nearest_cell_object(cell, MovementLayer::Ground, None);
         while let Some(id) = current {
             if sim.can_be_perma_mind_controlled(id, rules) {
                 sim.perma_capture(id, owner, rules, overlay_registry, frame_effects);
                 captured.push(id);
             }
             // Object+0x30 after the capture: a Terrain object ends the walk.
-            current = match next_cell_object(
-                sim.playfield_bounds(),
-                sim.playfield_size_height(),
-                &sim.substrate.occupancy,
-                &sim.substrate.entities,
-                &sim.terrain_objects,
-                sim.resolved_terrain.as_ref(),
-                CellObjectMember::Entity(id),
-            ) {
+            current = match sim.next_cell_object(CellObjectMember::Entity(id)) {
                 Some(CellObjectMember::Entity(next)) => Some(next),
                 _ => None,
             };
@@ -801,13 +776,10 @@ fn ares_fire(
         let Some(object) = sim.object_type(entity.type_ref(), rules) else {
             continue;
         };
-        let immune = entity.module_immune(
-            crate::sim::ext_modules::modifiers::Immunity::MindControl,
-            object.immune_to_psionics
-                || object
-                    .promotion_abilities()
-                    .is_some_and(|abilities| abilities.psionics_immune(entity.veterancy.raw())),
-        );
+        let immune = object.immune_to_psionics
+            || object
+                .promotion_abilities()
+                .is_some_and(|abilities| abilities.psionics_immune(entity.veterancy.raw()));
         let controlled = entity.seldom.mind_control.controller().is_some();
         if crate::sim::superweapon::invulnerability::is_invulnerable(
             entity.invulnerability.as_ref(),

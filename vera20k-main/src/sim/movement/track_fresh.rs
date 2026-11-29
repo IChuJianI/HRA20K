@@ -55,33 +55,19 @@ use super::track_fresh_dispatch::{
 use super::track_path::{clear_track_head, track_destination, track_destination_or_null};
 use super::track_process::TrackFamily;
 use crate::map::entities::EntityCategory;
-use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::locomotor_type::MovementZone;
 use crate::rules::mission_data::MissionType;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::cell_kernel::native_xyz_distance;
-use crate::sim::cell_kernel::nearest_cell_object;
-use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::combat::TargetKind;
 use crate::sim::components::{DriveCoord, NavTargetRef};
-use crate::sim::entity_store::EntityStore;
 use crate::sim::game_entity::GameEntity;
-use crate::sim::intern::StringInterner;
-use crate::sim::movement::cell_contact::uncloak_contacts_at_cell;
-use crate::sim::movement::foot_path::foot_path_zone_precheck;
 use crate::sim::movement::locomotor::MovementLayer;
-use crate::sim::movement::path_batch::answered_recursion;
-use crate::sim::movement::path_batch::batched_code2_urgency;
-use crate::sim::movement::track_path::track_owner_alive;
-use crate::sim::occupancy::OccupancyGrid;
-use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::Simulation;
-use crate::sim::world::cell_overlay;
 use crate::util::direction::TUBE_STEP_DIRECTION;
 use crate::util::lepton::{BRIDGE_DECK_HEIGHT_LEVELS, GROUND_LEVEL_HEIGHT_LEPTONS};
 
@@ -280,7 +266,8 @@ impl Simulation {
         // and the request that takes its answer resumes with the recursion's
         // arguments, as the recursion runs. A request for the Foot's own cell
         // never waits.
-        let resumed = answered_recursion(self.path_batch.as_ref(), id)
+        let resumed = self
+            .answered_recursion(id)
             .and_then(ProcessMovementArgs::of_recursion);
         if Self::defer_path_search(
             &mut self.path_batch,
@@ -294,13 +281,7 @@ impl Simulation {
         }
         let args = resumed.unwrap_or(call.args);
         let call = &mut call.with_args(args);
-        let request = track_path_request(
-            self.playfield_bounds(),
-            &self.substrate.entities,
-            call,
-            destination,
-            0,
-        )?;
+        let request = self.track_path_request(call, destination, 0)?;
         match self.run_track_path_request(
             &request,
             call.rules,
@@ -322,20 +303,23 @@ impl Simulation {
             }
         }
     }
-}
 
-fn track_path_request(
-    playfield_bounds: Option<PlayfieldBounds>,
-    entities: &EntityStore,
-    call: &mut FreshCall<'_>,
-    destination: DriveCoord,
-    urgency: u8,
-) -> Result<FootPathRequest, String> {
-    FootPathRequest::track(entities, call.id, destination, urgency, playfield_bounds)
+    fn track_path_request(
+        &self,
+        call: &mut FreshCall<'_>,
+        destination: DriveCoord,
+        urgency: u8,
+    ) -> Result<FootPathRequest, String> {
+        FootPathRequest::track(
+            &self.substrate.entities,
+            call.id,
+            destination,
+            urgency,
+            self.playfield_bounds(),
+        )
         .ok_or_else(|| "retired Drive/Ship Find_Path requester".into())
-}
+    }
 
-impl Simulation {
     /// The fresh arm, from 0x4B3298 with the live path head `direction`.
     fn track_fresh_arm(&mut self, call: &mut FreshCall<'_>, direction: u8) -> Result<bool, String> {
         let id = call.id;
@@ -399,40 +383,21 @@ impl Simulation {
             return Ok(false);
         }
         //4B345B..4B34D1: Mark0, Unit+1AC(cell, dir, height, 0, 1), Mark1.
-        // The pair scopes the entry question to the candidate Cell. When that
-        // Cell is not the one the mark holds, nothing reads the unmarked
-        // state, so the pair's two Recalcs only round-trip
-        // (`foot_mark_query_scope`).
-        let code = if coord_cell(location) == cell {
-            self.foot_mark_remove(
-                id,
-                rules,
-                Some(call.rules.overlay_registry()),
-                &mut call.frame_effects,
-            );
-            let code = self.track_can_enter(id, rules, cell, direction, height)?;
-            self.foot_mark_put(
-                id,
-                rules,
-                Some(call.rules.overlay_registry()),
-                &mut call.frame_effects,
-            );
-            code
-        } else {
-            self.foot_mark_query_scope(
-                id,
-                rules,
-                Some(call.rules.overlay_registry()),
-                &mut call.frame_effects,
-                |sim| sim.track_can_enter(id, rules, cell, direction, height),
-            )?
-        };
-        let object = track_object(&self.substrate.entities, &self.interner, id, rules)?;
-        let overlay = track_overlay(
-            self.resolved_terrain.as_ref(),
-            self.overlay_grid.as_ref(),
-            cell,
+        self.foot_mark_remove(
+            id,
+            rules,
+            Some(call.rules.overlay_registry()),
+            &mut call.frame_effects,
         );
+        let code = self.track_can_enter(call, cell, direction, height)?;
+        self.foot_mark_put(
+            id,
+            rules,
+            Some(call.rules.overlay_registry()),
+            &mut call.frame_effects,
+        );
+        let object = self.track_object(id, rules)?;
+        let overlay = self.track_overlay(cell);
         //4B34D7..4B351D: the train and crusher coercions.
         let code = coerce_entry_code(
             code,
@@ -445,11 +410,10 @@ impl Simulation {
         //an admitted candidate forces the straight track later.
         let crush_overlay = code == 0
             && overlay.is_some_and(|overlay| {
-                overlay_flags(Some(call.rules.overlay_registry()), overlay).is_some_and(
-                    |(crushable, wall)| {
+                self.overlay_flags(Some(call.rules.overlay_registry()), overlay)
+                    .is_some_and(|(crushable, wall)| {
                         crushable || (wall && object.movement_zone == MovementZone::CrusherAll)
-                    },
-                )
+                    })
             });
         let dispatch = dispatch_entry(FreshStage::First, code, call.args.allow_retry, true)
             .ok_or("fresh dispatch outside 0..7")?;
@@ -459,18 +423,7 @@ impl Simulation {
             }
             FreshDispatch::UncloakContacts { retry } => {
                 //4B394D..4B3984: ground contact callbacks, then recursion.
-                uncloak_contacts_at_cell(
-                    self.playfield_bounds(),
-                    self.playfield_size_height(),
-                    &mut self.substrate,
-                    &self.interner,
-                    &self.terrain_objects,
-                    &mut self.sound_events,
-                    self.resolved_terrain.as_ref(),
-                    self.session.binary_frame(),
-                    cell,
-                    rules,
-                )?;
+                self.uncloak_contacts_at_cell(cell, rules)?;
                 if retry.is_some() {
                     self.substrate.clear_path_head(id);
                     return self
@@ -529,12 +482,7 @@ impl Simulation {
                 }
                 //4B3742..4B38A1: close enough to the destination, level and
                 //off a Tunnel: stop or take the next waypoint.
-                if track_close_enough_stop(
-                    &self.substrate.entities,
-                    self.resolved_terrain.as_ref(),
-                    id,
-                    rules,
-                )? {
+                if self.track_close_enough_stop(id, rules)? {
                     if self.stop_or_take_next_waypoint(id, rules, &mut call.frame_effects) {
                         //4B38A7: an entered idle mode returns at once.
                         return Ok(false);
@@ -616,14 +564,8 @@ impl Simulation {
             return Ok(false);
         }
         // An answered re-path searches at the urgency it registered at.
-        let urgency = batched_code2_urgency(self.path_batch.as_ref(), id, urgency);
-        let request = track_path_request(
-            self.playfield_bounds(),
-            &self.substrate.entities,
-            call,
-            destination,
-            urgency,
-        )?;
+        let urgency = self.batched_code2_urgency(id, urgency);
+        let request = self.track_path_request(call, destination, urgency)?;
         let found = self.foot_find_path(
             &request,
             rules,
@@ -637,19 +579,7 @@ impl Simulation {
         //4B3A2D..4B3A3C: found, or the destination is still reachable (+2CC
         //on the live +34, which a core failure's Stop has nulled).
         if found != FindPathResult::Failed
-            || foot_path_zone_precheck(
-                self.playfield_bounds(),
-                self.playfield_size_height(),
-                &self.substrate.entities,
-                &self.interner,
-                &self.session,
-                &self.team_script_vm,
-                self.zone_grid.as_ref(),
-                self.resolved_terrain.as_ref(),
-                id,
-                live_track_destination(&self.substrate.entities, id),
-                rules,
-            )?
+            || self.foot_path_zone_precheck(id, self.live_track_destination(id), rules)?
         {
             //4B3A59..4B3A8C: +640 = (Frame, PathDelay).
             if let Some(actor) = self.substrate.entities.get_mut(id) {
@@ -686,7 +616,7 @@ impl Simulation {
         //and land speed row; otherwise the current height and Road (1).
         // An admitted fixed deck uses the Road row and retains its level for
         // the second entry query, even when the ground is close to the deck.
-        let (level, fixed_deck) = track_cell_levels(self.resolved_terrain.as_ref(), cell)?;
+        let (level, fixed_deck) = self.track_cell_levels(cell)?;
         let road = fixed_deck == Some(height) || (height - level).abs() >= 2;
         let height2 = if road { height } else { level };
         //4B3C8D..4B3E21: publish the target speed fraction.
@@ -706,7 +636,7 @@ impl Simulation {
         //reaches, 0x0074258C, #1672) is the null coordinate, so Find_Path
         //asks for cell (0,0) and its precheck refuses.
         if second == -1 {
-            let destination = live_track_destination(&self.substrate.entities, id);
+            let destination = self.live_track_destination(id);
             let location = ground_pose::position_world_coord(&actor.position);
             let distance = native_xyz_distance(
                 location.x.wrapping_sub(destination.x),
@@ -716,15 +646,8 @@ impl Simulation {
             if distance > 0x200 {
                 // Drive 0x4B3EF8..0x4B3F37 / Ship 0x6A3547..0x6A3586: IsTrain
                 // supplies Find_Path's one-word prefix on this call only.
-                let mut request = track_path_request(
-                    self.playfield_bounds(),
-                    &self.substrate.entities,
-                    call,
-                    destination,
-                    0,
-                )?;
-                request.retain_head =
-                    track_object(&self.substrate.entities, &self.interner, id, rules)?.is_train;
+                let mut request = self.track_path_request(call, destination, 0)?;
+                request.retain_head = self.track_object(id, rules)?.is_train;
                 let found = self.foot_find_path(
                     &request,
                     rules,
@@ -737,19 +660,7 @@ impl Simulation {
                         return Ok(true);
                     }
                     //4B3F58..4B3F6E: an unreachable live destination clears.
-                    if !foot_path_zone_precheck(
-                        self.playfield_bounds(),
-                        self.playfield_size_height(),
-                        &self.substrate.entities,
-                        &self.interner,
-                        &self.session,
-                        &self.team_script_vm,
-                        self.zone_grid.as_ref(),
-                        self.resolved_terrain.as_ref(),
-                        id,
-                        live_track_destination(&self.substrate.entities, id),
-                        rules,
-                    )? {
+                    if !self.foot_path_zone_precheck(id, self.live_track_destination(id), rules)? {
                         self.assign_null_destination(
                             id,
                             rules,
@@ -773,21 +684,17 @@ impl Simulation {
             normalize_second_direction(i32::from(direction), second, call.args.force_single);
         //4B3F93..4B4012: a crushable overlay (or a CrusherAll wall or Unit
         //under an overlay) in the next cell, or under this one, goes straight.
-        let object = track_object(&self.substrate.entities, &self.interner, id, rules)?;
+        let object = self.track_object(id, rules)?;
         let next_cell = {
             let (dx, dy) = crate::util::direction::DIRECTION_DELTAS[(second & 7) as usize];
             (cell.0 + dx as i16, cell.1 + dy as i16)
         };
         let straight = crush_overlay || {
-            match track_overlay(
-                self.resolved_terrain.as_ref(),
-                self.overlay_grid.as_ref(),
-                next_cell,
-            ) {
+            match self.track_overlay(next_cell) {
                 Some(overlay) => {
-                    let (crushable, wall) =
-                        overlay_flags(Some(call.rules.overlay_registry()), overlay)
-                            .unwrap_or((false, false));
+                    let (crushable, wall) = self
+                        .overlay_flags(Some(call.rules.overlay_registry()), overlay)
+                        .unwrap_or((false, false));
                     //4B3FE1..4B4000: the Unit arm is Drive-only; Ship
                     //6A35E7..6A362C tests the crushable and wall bytes alone.
                     crushable
@@ -867,7 +774,7 @@ impl Simulation {
             }
         }
         //4B4092..4B409D: the owner's life check.
-        if !track_owner_alive(&self.substrate.entities, id) {
+        if !self.track_owner_alive(id) {
             return Ok(false);
         }
         //4B40A3..4B4126: the second candidate, without the Mark bracket.
@@ -876,13 +783,8 @@ impl Simulation {
         let code = match forced_code {
             Some(code) => code,
             None => {
-                let code =
-                    self.track_can_enter(call.id, call.rules, second_cell, second as u8, height2)?;
-                let overlay = track_overlay(
-                    self.resolved_terrain.as_ref(),
-                    self.overlay_grid.as_ref(),
-                    second_cell,
-                );
+                let code = self.track_can_enter(call, second_cell, second as u8, height2)?;
+                let overlay = self.track_overlay(second_cell);
                 coerce_entry_code(
                     code,
                     object.is_train,
@@ -893,7 +795,7 @@ impl Simulation {
             }
         };
         //4B4179..4B4184: the second query's life check.
-        let alive = track_owner_alive(&self.substrate.entities, id);
+        let alive = self.track_owner_alive(id);
         let dispatch = dispatch_entry(FreshStage::Second, code, call.args.allow_retry, alive)
             .ok_or("fresh dispatch outside 0..7")?;
         match dispatch {
@@ -939,12 +841,7 @@ impl Simulation {
                         .track_process_movement(&mut call.with_args(ProcessMovementArgs::RETRY));
                 }
                 //4B4273..4B43BE: the CloseEnough stop.
-                if track_close_enough_stop(
-                    &self.substrate.entities,
-                    self.resolved_terrain.as_ref(),
-                    id,
-                    rules,
-                )? {
+                if self.track_close_enough_stop(id, rules)? {
                     if self.stop_or_take_next_waypoint(id, rules, &mut call.frame_effects) {
                         return Ok(false);
                     }
@@ -962,18 +859,7 @@ impl Simulation {
             }
             FreshDispatch::UncloakContacts { retry } => {
                 //4B444A..4B4485: ground contact callbacks, then recursion.
-                uncloak_contacts_at_cell(
-                    self.playfield_bounds(),
-                    self.playfield_size_height(),
-                    &mut self.substrate,
-                    &self.interner,
-                    &self.terrain_objects,
-                    &mut self.sound_events,
-                    self.resolved_terrain.as_ref(),
-                    self.session.binary_frame(),
-                    second_cell,
-                    rules,
-                )?;
+                self.uncloak_contacts_at_cell(second_cell, rules)?;
                 if retry.is_some() {
                     self.substrate.clear_path_head(id);
                     return self
@@ -1081,8 +967,7 @@ impl Simulation {
     /// The live Unit+1AC answer for one candidate, arguments (cell, dir, h, 0, 1).
     fn track_can_enter(
         &self,
-        id: u64,
-        rules: &RuleSet,
+        call: &mut FreshCall<'_>,
         cell: (i16, i16),
         direction: u8,
         height: i32,
@@ -1093,67 +978,64 @@ impl Simulation {
             .ok_or("Drive/Ship candidate query requires map cells")?;
         let native_cell = terrain.native_cell_identity(cell);
         self.foot_can_enter(
-            id,
+            call.id,
             native_cell,
             InfantryEntryArgs {
                 direction: i32::from(direction),
                 height,
                 previous_cell: None,
             },
-            rules,
+            call.rules,
         )
     }
-}
 
-fn track_object<'r>(
-    entities: &EntityStore,
-    interner: &StringInterner,
-    id: u64,
-    rules: &'r RuleSet,
-) -> Result<&'r crate::rules::object_type::ObjectType, String> {
-    let actor = entities.get(id).ok_or("retired Drive/Ship owner")?;
-    interner
-        .object_type(actor.type_ref(), rules)
-        .ok_or_else(|| "Drive/Ship owner without ObjectType".into())
-}
+    fn track_object<'r>(
+        &self,
+        id: u64,
+        rules: &'r RuleSet,
+    ) -> Result<&'r crate::rules::object_type::ObjectType, String> {
+        let actor = self
+            .substrate
+            .entities
+            .get(id)
+            .ok_or("retired Drive/Ship owner")?;
+        self.interner
+            .object_type(actor.type_ref(), rules)
+            .ok_or_else(|| "Drive/Ship owner without ObjectType".into())
+    }
 
-/// Cell+44, the overlay index of a Cell (the shared dummy has its own).
-fn track_overlay(
-    resolved_terrain: Option<&ResolvedTerrainGrid>,
-    overlays: Option<&OverlayGrid>,
-    cell: (i16, i16),
-) -> Option<u8> {
-    let terrain = resolved_terrain?;
-    cell_overlay(
-        resolved_terrain,
-        overlays,
-        terrain.native_cell_identity(cell),
-    )
-    .overlay_id
-}
+    /// Cell+44, the overlay index of a Cell (the shared dummy has its own).
+    fn track_overlay(&self, cell: (i16, i16)) -> Option<u8> {
+        let terrain = self.resolved_terrain.as_ref()?;
+        self.cell_overlay(terrain.native_cell_identity(cell))
+            .overlay_id
+    }
 
-/// OverlayType +22D (Crushable) and +2A8 (Wall).
-fn overlay_flags(registry: Option<&OverlayTypeRegistry>, overlay: u8) -> Option<(bool, bool)> {
-    registry
-        .and_then(|registry| registry.flags(overlay))
-        .map(|flags| (flags.crushable, flags.wall))
-}
+    /// OverlayType +22D (Crushable) and +2A8 (Wall).
+    fn overlay_flags(
+        &self,
+        registry: Option<&OverlayTypeRegistry>,
+        overlay: u8,
+    ) -> Option<(bool, bool)> {
+        registry
+            .and_then(|registry| registry.flags(overlay))
+            .map(|flags| (flags.crushable, flags.wall))
+    }
 
-/// Cell+11B of the candidate.
-fn track_cell_levels(
-    resolved_terrain: Option<&ResolvedTerrainGrid>,
-    cell: (i16, i16),
-) -> Result<(i32, Option<i32>), String> {
-    let terrain = resolved_terrain.ok_or("Drive/Ship accept arm requires map cells")?;
-    let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-    let cell = cells.lookup(cell);
-    Ok((
-        i32::from(cells.ground_fields(cell).0 as i8),
-        terrain.corrected_high_bridge_deck_at(cell).map(i32::from),
-    ))
-}
+    /// Cell+11B of the candidate.
+    fn track_cell_levels(&self, cell: (i16, i16)) -> Result<(i32, Option<i32>), String> {
+        let terrain = self
+            .resolved_terrain
+            .as_ref()
+            .ok_or("Drive/Ship accept arm requires map cells")?;
+        let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
+        let cell = cells.lookup(cell);
+        Ok((
+            i32::from(cells.ground_fields(cell).0 as i8),
+            terrain.corrected_high_bridge_deck_at(cell).map(i32::from),
+        ))
+    }
 
-impl Simulation {
     /// 0x4B3C8D..0x4B3E21: publish the admitted candidate's target speed.
     fn publish_fresh_speed(&mut self, id: u64, cell: (i16, i16), road: bool, rules: &RuleSet) {
         if cell.0 < 0 || cell.1 < 0 {
@@ -1186,20 +1068,18 @@ impl Simulation {
             road,
         );
     }
-}
 
-/// The live Destination (+34) that 0x4B3E89 reads and 0x4B39D6 / 0x4B3E8F
-/// address and hand to +2CC after Find_Path: Find_Path's core-failure
-/// receiver (+500 -> locomotor Stop) and a redirect's Teleporter arm null
-/// it, and a null reads as Cell (0,0).
-fn live_track_destination(entities: &EntityStore, id: u64) -> DriveCoord {
-    entities.get(id).map_or(
-        super::foot_coordinate::NULL_COORD,
-        track_destination_or_null,
-    )
-}
+    /// The live Destination (+34) that 0x4B3E89 reads and 0x4B39D6 / 0x4B3E8F
+    /// address and hand to +2CC after Find_Path: Find_Path's core-failure
+    /// receiver (+500 -> locomotor Stop) and a redirect's Teleporter arm null
+    /// it, and a null reads as Cell (0,0).
+    fn live_track_destination(&self, id: u64) -> DriveCoord {
+        self.substrate.entities.get(id).map_or(
+            super::foot_coordinate::NULL_COORD,
+            track_destination_or_null,
+        )
+    }
 
-impl Simulation {
     /// Foot+640 = (Frame, 0) before a retry recursion (0x4B4541..0x4B4548).
     fn expire_movement_timer(session: &ScenarioSession, substrate: &mut ObjectSubstrate, id: u64) {
         let frame = session.binary_frame();
@@ -1221,53 +1101,47 @@ impl Simulation {
         };
         super::drive_do_turn(actor, desired, frame);
     }
-}
 
-/// The CloseEnough stop tests of the fresh arm's code-6 responses
-/// (0x4B3742..0x4B3829, 0x4B4273..0x4B4346): Sqrt_Approx of |Foot -
-/// destination| below CloseEnough, then the stop band. The first site sums
-/// dz*dz + dy*dy + dx*dx, the second (dx*dx + dz*dz) + dy*dy; integer
-/// squares at map scale add exactly in a double, so one order serves both.
-fn track_close_enough_stop(
-    entities: &EntityStore,
-    terrain: Option<&ResolvedTerrainGrid>,
-    id: u64,
-    rules: &RuleSet,
-) -> Result<bool, String> {
-    let actor = entities.get(id).ok_or("retired Drive/Ship code-6 owner")?;
-    let destination = track_destination_or_null(actor);
-    let location = ground_pose::position_world_coord(&actor.position);
-    let distance = native_xyz_distance(
-        location.x.wrapping_sub(destination.x),
-        location.y.wrapping_sub(destination.y),
-        location.z.wrapping_sub(destination.z),
-    );
-    Ok(distance < rules.general.close_enough && track_stop_band(terrain, location, destination))
-}
-
-/// The stop band both code-6 arms test after CloseEnough (fresh
-/// 0x4B37CA..0x4B3829, continuation ally arm 0x4B2C9C..0x4B2CD7): the
-/// destination within two levels of the Foot, and the Foot's Cell
-/// (Unit+9C through 0x565730) not a Tunnel.
-pub(super) fn track_stop_band(
-    resolved_terrain: Option<&ResolvedTerrainGrid>,
-    location: DriveCoord,
-    destination: DriveCoord,
-) -> bool {
-    if destination.z.wrapping_sub(location.z).wrapping_abs() >= 2 * GROUND_LEVEL_HEIGHT_LEPTONS {
-        return false;
+    /// The CloseEnough stop tests of the fresh arm's code-6 responses
+    /// (0x4B3742..0x4B3829, 0x4B4273..0x4B4346): Sqrt_Approx of |Foot -
+    /// destination| below CloseEnough, then the stop band. The first site sums
+    /// dz*dz + dy*dy + dx*dx, the second (dx*dx + dz*dz) + dy*dy; integer
+    /// squares at map scale add exactly in a double, so one order serves both.
+    fn track_close_enough_stop(&self, id: u64, rules: &RuleSet) -> Result<bool, String> {
+        let actor = self
+            .substrate
+            .entities
+            .get(id)
+            .ok_or("retired Drive/Ship code-6 owner")?;
+        let destination = track_destination_or_null(actor);
+        let location = ground_pose::position_world_coord(&actor.position);
+        let distance = native_xyz_distance(
+            location.x.wrapping_sub(destination.x),
+            location.y.wrapping_sub(destination.y),
+            location.z.wrapping_sub(destination.z),
+        );
+        Ok(distance < rules.general.close_enough && self.track_stop_band(location, destination))
     }
-    let Some(terrain) = resolved_terrain else {
-        return false;
-    };
-    let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-    //Walk75B7D3..75B7DF consumes this same Cell+EC, including retained
-    //Dummy state. The response corpus pins missing-current Clear/Tunnel.
-    let current = cells.lookup_world(location.x, location.y);
-    cells.land_type(current) != i32::from(LAND_TUNNEL)
-}
 
-impl Simulation {
+    /// The stop band both code-6 arms test after CloseEnough (fresh
+    /// 0x4B37CA..0x4B3829, continuation ally arm 0x4B2C9C..0x4B2CD7): the
+    /// destination within two levels of the Foot, and the Foot's Cell
+    /// (Unit+9C through 0x565730) not a Tunnel.
+    pub(super) fn track_stop_band(&self, location: DriveCoord, destination: DriveCoord) -> bool {
+        if destination.z.wrapping_sub(location.z).wrapping_abs() >= 2 * GROUND_LEVEL_HEIGHT_LEPTONS
+        {
+            return false;
+        }
+        let Some(terrain) = self.resolved_terrain.as_ref() else {
+            return false;
+        };
+        let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
+        //Walk75B7D3..75B7DF consumes this same Cell+EC, including retained
+        //Dummy state. The response corpus pins missing-current Clear/Tunnel.
+        let current = cells.lookup_world(location.x, location.y);
+        cells.land_type(current) != i32::from(LAND_TUNNEL)
+    }
+
     /// Scatter_Objects(Null, 1, 1, deck) on a refused `cell` (fresh
     /// 0x4B38B3..0x4B393A and 0x4B43D0..0x4B4437, the continuation's ally
     /// arm 0x4B2D68..0x4B2DC0): the deck list when the Cell is structural and
@@ -1431,13 +1305,7 @@ impl Simulation {
             return;
         }
         let key = (cell.0 as u16, cell.1 as u16);
-        match find_blocking_object(
-            &self.substrate.occupancy,
-            &self.substrate.entities,
-            &self.terrain_objects,
-            key,
-            MovementLayer::Ground,
-        ) {
+        match self.find_blocking_object(key, MovementLayer::Ground) {
             Some(BlockingObject::Entity(blocker)) => {
                 let (Some(actor), Some(target)) = (
                     self.substrate.entities.get(id),
@@ -1462,13 +1330,10 @@ impl Simulation {
             }
             None => {
                 //4B3B94..4B3BE3: a wall overlay makes the Cell the target.
-                let wall = track_overlay(
-                    self.resolved_terrain.as_ref(),
-                    self.overlay_grid.as_ref(),
-                    cell,
-                )
-                .and_then(|overlay| overlay_flags(registry, overlay))
-                .is_some_and(|(_, wall)| wall);
+                let wall = self
+                    .track_overlay(cell)
+                    .and_then(|overlay| self.overlay_flags(registry, overlay))
+                    .is_some_and(|(_, wall)| wall);
                 if wall {
                     self.track_override(id, TargetKind::Cell(key.0, key.1), rules, frame_effects);
                 }
@@ -1492,42 +1357,41 @@ impl Simulation {
         }
         self.mission_override_movement_blocker(id, target, rules, frame_effects);
     }
-}
 
-/// `CellClass::Find_Blocking_Object 0x47C5A0` with the zero point: the
-/// first Aircraft of the ground list, else `Find_Nearest_Object`
-/// (0x47C3D0), else the first terrain object. Track admission4B3BE9 and
-/// CoordinateAttack6EB56F use ground; Script1 at6EC9F7 selects the
-/// bridge list from Cell140 bit100, as Script59 at6ECAC7 also does.
-/// This is their shared native owner.
-pub(crate) fn find_blocking_object(
-    occupancy: &OccupancyGrid,
-    entities: &EntityStore,
-    terrain_objects: &TerrainObjectStore,
-    cell: (u16, u16),
-    layer: MovementLayer,
-) -> Option<BlockingObject> {
-    let list = occupancy.get(cell.0, cell.1);
-    if let Some(aircraft) = list
-        .into_iter()
-        .flat_map(|list| list.iter_layer(MovementLayer::Ground))
-        .find(|entry| {
-            entities
-                .get(entry.entity_id)
-                .is_some_and(|entity| entity.category() == EntityCategory::Aircraft)
-        })
-    {
-        return Some(BlockingObject::Entity(aircraft.entity_id));
+    /// `CellClass::Find_Blocking_Object 0x47C5A0` with the zero point: the
+    /// first Aircraft of the ground list, else `Find_Nearest_Object`
+    /// (0x47C3D0), else the first terrain object. Track admission4B3BE9 and
+    /// CoordinateAttack6EB56F use ground; Script1 at6EC9F7 selects the
+    /// bridge list from Cell140 bit100, as Script59 at6ECAC7 also does.
+    /// This is their shared native owner.
+    pub(crate) fn find_blocking_object(
+        &self,
+        cell: (u16, u16),
+        layer: MovementLayer,
+    ) -> Option<BlockingObject> {
+        let list = self.substrate.occupancy.get(cell.0, cell.1);
+        if let Some(aircraft) = list
+            .into_iter()
+            .flat_map(|list| list.iter_layer(MovementLayer::Ground))
+            .find(|entry| {
+                self.substrate
+                    .entities
+                    .get(entry.entity_id)
+                    .is_some_and(|entity| entity.category() == EntityCategory::Aircraft)
+            })
+        {
+            return Some(BlockingObject::Entity(aircraft.entity_id));
+        }
+        let nearest = self.nearest_cell_object(cell, layer, None);
+        if let Some(object) = nearest {
+            return Some(BlockingObject::Entity(object));
+        }
+        self.terrain_objects
+            .cell_index()
+            .get(&cell)
+            .copied()
+            .map(BlockingObject::Terrain)
     }
-    let nearest = nearest_cell_object(occupancy, entities, cell, layer, None);
-    if let Some(object) = nearest {
-        return Some(BlockingObject::Entity(object));
-    }
-    terrain_objects
-        .cell_index()
-        .get(&cell)
-        .copied()
-        .map(BlockingObject::Terrain)
 }
 
 impl crate::sim::world::ObjectSubstrate {
@@ -1738,27 +1602,9 @@ mod tests {
                 .find_path_target_answer(mover, destination, &rules)
                 .unwrap();
             assert_eq!(answer, Some(6), "{kind} encounters the stationary ally");
-            let redirect = crate::sim::movement::foot_path::find_path_redirect(
-                sim.playfield_bounds(),
-                sim.playfield_size_height(),
-                &sim.substrate.occupancy,
-                &sim.substrate.raw_cell_occupation,
-                &sim.substrate.entities,
-                &sim.interner,
-                &sim.terrain_objects,
-                &sim.team_script_vm,
-                &sim.houses,
-                sim.zone_grid.as_ref(),
-                sim.path_grid.as_deref(),
-                sim.resolved_terrain.as_ref(),
-                sim.overlay_grid.as_ref(),
-                sim.session.binary_frame(),
-                mover,
-                destination,
-                answer.unwrap(),
-                &rules,
-            )
-            .unwrap();
+            let redirect = sim
+                .find_path_redirect(mover, destination, answer.unwrap(), &rules)
+                .unwrap();
             assert_eq!(redirect.is_none(), keeps_goal, "{kind}: {redirect:?}");
         }
     }

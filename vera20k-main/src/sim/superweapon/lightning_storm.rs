@@ -111,7 +111,6 @@ use crate::sim::world::{SimSoundEvent, Simulation};
 use crate::util::lepton::{BRIDGE_DECK_HEIGHT_LEPTONS, GROUND_LEVEL_HEIGHT_LEPTONS};
 
 mod ares;
-use crate::sim::cell_kernel::nearest_cell_object;
 pub(crate) use ares::bolt_explosion as ares_bolt_explosion;
 pub(super) use ares::{abort_fire as ares_abort_fire, launch as ares_launch};
 
@@ -837,7 +836,8 @@ pub(super) fn ground_strike(
         else {
             continue;
         };
-        let _ = super::spawn_super_anim(sim, rules, debris, strike);
+        let name = sim.interner.resolve(debris).to_string();
+        let _ = super::spawn_super_anim(sim, rules, &name, strike);
     }
     bridge_changed
 }
@@ -864,13 +864,7 @@ impl StrikeCell {
                 sim.substrate
                     .occupancy
                     .first_building_on_layer(at.0, at.1, MovementLayer::Ground),
-                nearest_cell_object(
-                    &sim.substrate.occupancy,
-                    &sim.substrate.entities,
-                    at,
-                    MovementLayer::Ground,
-                    None,
-                ),
+                sim.nearest_cell_object(at, MovementLayer::Ground, None),
             )
         } else {
             (None, None)

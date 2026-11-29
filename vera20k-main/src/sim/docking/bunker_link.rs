@@ -8,7 +8,6 @@
 use crate::map::entities::EntityCategory;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::docking::bunker_install::BunkerRuntime;
-use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::mission::authority::LiveReadyInputProvider;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement::ground_pose::object_get_coords;
@@ -553,18 +552,7 @@ fn bunker_exit_cell(
         i32::from((building.position.ry() as i16).wrapping_add(1)),
     );
     Some(
-        nearby_passable_cell(
-            sim.playfield_bounds(),
-            sim.playfield_size_height(),
-            &sim.substrate.occupancy,
-            &sim.substrate.raw_cell_occupation,
-            &sim.substrate.entities,
-            &sim.terrain_objects,
-            sim.zone_grid.as_ref(),
-            sim.path_grid.as_deref(),
-            sim.resolved_terrain.as_ref(),
-            sim.overlay_grid.as_ref(),
-            sim.session.binary_frame(),
+        sim.nearby_passable_cell(
             seed,
             NearbyArgs::plain(
                 PassabilityArgs {
@@ -1404,7 +1392,6 @@ mod tests {
                 tank,
                 held,
                 rules.ares_form(),
-                rules.npatch_fixes(),
             );
             assert_eq!(receiver.attack_target.target(), Some(TargetKind::Entity(2)));
         }

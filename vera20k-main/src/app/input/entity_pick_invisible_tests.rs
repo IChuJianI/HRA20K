@@ -21,7 +21,6 @@ fn view<'a>(sim: &'a Simulation, rules: &'a RuleSet) -> PresentedWorld<'a> {
     PresentedWorld {
         sim,
         rules: Some(rules),
-        unit_motion: None,
         translucent_viewer: None,
     }
 }

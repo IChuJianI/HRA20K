@@ -12,11 +12,9 @@
 //! - Part of sim/ — depends on sim/components, sim/combat, rules/.
 //! - sim/ NEVER depends on render/, ui/, audio/, net/.
 
-use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::entity_store::EntityStore;
 use crate::sim::game_entity::GameEntity;
-use crate::sim::terrain_object::TerrainObjectStore;
 use crate::util::direction_tables::facing16_from_delta;
 use crate::util::fixed_math::SimFixed;
 
@@ -67,12 +65,9 @@ pub fn body_facing_to_turret(body: u8) -> u16 {
 pub fn facing_toward_target(
     entity: &GameEntity,
     target: &crate::sim::combat::TargetKind,
-    entities: &EntityStore,
-    terrain_objects: &TerrainObjectStore,
-    terrain: Option<&ResolvedTerrainGrid>,
+    world: &crate::sim::world::Simulation,
 ) -> Option<u16> {
-    let (trx, try_, tsx, tsy) =
-        crate::sim::combat::resolve_target_coords(target, entities, terrain_objects, terrain)?;
+    let (trx, try_, tsx, tsy) = crate::sim::combat::resolve_target_coords(target, world)?;
     Some(facing_toward_lepton(
         entity.position.rx(),
         entity.position.ry(),
@@ -180,14 +175,12 @@ pub(crate) struct FacingUpdate {
 /// `game_entity::voxel_recoil`; it does not change aim or consume RNG.
 pub(crate) fn facing_update(
     entity: &GameEntity,
-    entity_store: &EntityStore,
-    terrain_objects: &TerrainObjectStore,
-    terrain: Option<&ResolvedTerrainGrid>,
+    world: &crate::sim::world::Simulation,
     rules: &RuleSet,
     interner: &crate::sim::intern::StringInterner,
     binary_frame: u32,
 ) -> FacingUpdate {
-    let entities = entity_store;
+    let entities = &world.substrate.entities;
     let mut out = FacingUpdate {
         turret_destination: None,
         turret_spins: false,
@@ -198,16 +191,13 @@ pub(crate) fn facing_update(
     let has_turret = entity.barrel_facing.is_some();
 
     // --- A. AIM ---------------------------------------------------------
-    // The latch is tested before DirectionToTarget, a pure read, so a held
-    // arc asks none (VERA-only order, results unchanged).
-    let target_facing: Option<u16> = if entity.turret_rotation_latch.is_set() {
-        None
-    } else {
-        entity.attack_target.target().and_then(|attack| {
-            facing_toward_target(entity, &attack, entity_store, terrain_objects, terrain)
-        })
-    };
-    if let Some(tgt) = target_facing {
+    let target_facing: Option<u16> = entity
+        .attack_target
+        .target()
+        .and_then(|attack| facing_toward_target(entity, &attack, world));
+    if let Some(tgt) = target_facing
+        && !entity.turret_rotation_latch.is_set()
+    {
         if has_turret {
             if !current_weapon_is_omni_fire(entity, entities, rules, interner) {
                 out.turret_destination = Some(tgt);
@@ -228,15 +218,7 @@ pub(crate) fn facing_update(
     // Native tests Type+0xD21 after arm A and directly jumps to the spin Set,
     // bypassing the ordinary latch and idle-return path. The second Set must
     // remain in the writer so it samples Current after arm A's optional Set.
-    //
-    // Kratos `Wreck` (`kratos_freeze`) hooks that test at `0x00736A95` and
-    // jumps to `0x00736AD5` while the techno is frozen
-    // (`UnitClass_Rotation_Update_Freezing_TurretSpins` in
-    // `src/Hooks/TechnoExtHook.cpp`). `0x00736AD5` is arm C's latch clear, so
-    // the spin arm is skipped and the ordinary idle path still runs — the
-    // turret stops spinning rather than freezing in place.
-    let frozen = rules.kratos() && obj.is_some_and(|object| object.kratos_freeze().frozen());
-    if has_turret && obj.is_some_and(|object| object.turret_spins) && !frozen {
+    if has_turret && obj.is_some_and(|object| object.turret_spins) {
         out.turret_spins = true;
         return out;
     }
@@ -278,12 +260,10 @@ pub(crate) fn facing_update(
             let lifted_with_destination =
                 entity.lift.swap_active() && entity.navigation.nav_com().is_some();
             if dwell_elapsed && !bunkered && !deployed_simple_deployer && !lifted_with_destination {
-                out.turret_destination = Some(
-                    match nav_destination_facing(entity, entity_store, terrain_objects, terrain) {
-                        Some(nav) => nav,
-                        None => entity.body_facing_current(binary_frame),
-                    },
-                );
+                out.turret_destination = Some(match nav_destination_facing(entity, world) {
+                    Some(nav) => nav,
+                    None => entity.body_facing_current(binary_frame),
+                });
                 // `Set` at `0x00736BDD`, which native reaches only AFTER the
                 // `+0x6AF` store — so the arc this starts leaves the latch
                 // clear on its first frame.
@@ -315,12 +295,10 @@ const NATIVE_IDLE_TURRET_DWELL_BIAS: i64 = 5;
 /// (`0x00736BC3`), the helper arm A aims with.
 fn nav_destination_facing(
     entity: &GameEntity,
-    entities: &EntityStore,
-    terrain_objects: &TerrainObjectStore,
-    terrain: Option<&ResolvedTerrainGrid>,
+    world: &crate::sim::world::Simulation,
 ) -> Option<u16> {
     let nav_com = entity.navigation.nav_com()?;
-    facing_toward_target(entity, &nav_com.into(), entities, terrain_objects, terrain)
+    facing_toward_target(entity, &nav_com.into(), world)
 }
 
 /// Whether this object's currently selected weapon sets `OmniFire=`. Native
@@ -369,21 +347,13 @@ mod tests {
                 .attack_target
                 .set_for_test(Some(TargetKind::Cell(10, 5)));
             let mut sim = crate::sim::world::Simulation::new();
-            *sim.interner = crate::sim::intern::test_interner();
+            sim.interner = crate::sim::intern::test_interner();
             for (mode, turns) in [(0, true), (2, false), (0, true)] {
                 entity.set_gunner_weapon(mode, object, ares_way);
                 assert_eq!(
-                    facing_update(
-                        &entity,
-                        &sim.substrate.entities,
-                        &sim.terrain_objects,
-                        sim.resolved_terrain.as_ref(),
-                        &rules,
-                        &sim.interner,
-                        100
-                    )
-                    .turret_destination
-                    .is_some(),
+                    facing_update(&entity, &sim, &rules, &sim.interner, 100)
+                        .turret_destination
+                        .is_some(),
                     turns,
                     "selected mode {mode} must govern facing without a previous shot",
                 );

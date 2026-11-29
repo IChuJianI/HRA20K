@@ -187,7 +187,7 @@ fn building_navigation_capture_command_preserves_the_native_dock_coordinate() {
     position(&mut engineer, coord(&input["requester"]));
     sim.substrate.entities.insert(building);
     sim.substrate.entities.insert(engineer);
-    *sim.interner = test_interner();
+    sim.interner = test_interner();
     let accepted = sim.apply_command(
         "Americans",
         &crate::sim::command::Command::CaptureBuilding {
@@ -266,14 +266,12 @@ fn building_navcom_reads_live_type_requester_and_radio_slots_after_restore() {
                 ));
             }
         }
-        *sim.interner = test_interner();
+        sim.interner = test_interner();
         sim.set_next_stable_object_id_for_test(200);
         let before = super::super::nav_target_coordinate(
             NavTargetRef::object(2),
             requester.map(|_| 1),
-            &sim.substrate.entities,
-            &sim.substrate.voxel_anims,
-            &sim.terrain_objects,
+            &sim,
             None,
             Some((&rules, &sim.interner)),
         )
@@ -287,9 +285,7 @@ fn building_navcom_reads_live_type_requester_and_radio_slots_after_restore() {
             let result = super::super::nav_target_coordinate(
                 NavTargetRef::Object { id: 2 },
                 requester.map(|_| 1),
-                &restored.substrate.entities,
-                &restored.substrate.voxel_anims,
-                &restored.terrain_objects,
+                &restored,
                 None,
                 Some((&rules, &restored.interner)),
             )

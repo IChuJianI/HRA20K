@@ -11,7 +11,6 @@ use crate::rules::ruleset::RuleSet;
 use crate::sim::components::NavTargetRef;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::mission::MissionType;
-use crate::sim::movement::foot_path::foot_path_zone_precheck;
 use crate::sim::world::{FrameEffects, Simulation};
 
 /// The outer Process distinguishes an immediate return from its common tail.
@@ -252,9 +251,7 @@ impl Simulation {
                 && let Ok(coord) = super::navcom::nav_target_coordinate(
                     target,
                     Some(id),
-                    &self.substrate.entities,
-                    &self.substrate.voxel_anims,
-                    &self.terrain_objects,
+                    self,
                     self.resolved_terrain.as_ref(),
                     Some((rules, &self.interner)),
                 )
@@ -281,19 +278,7 @@ impl Simulation {
             let destination = super::track_path::track_destination_or_null(entity);
             // Unrepresented precheck inputs (no zone topology or bounds in a
             // component fixture) admit Process_Movement unchanged.
-            if let Ok(false) = foot_path_zone_precheck(
-                self.playfield_bounds(),
-                self.playfield_size_height(),
-                &self.substrate.entities,
-                &self.interner,
-                &self.session,
-                &self.team_script_vm,
-                self.zone_grid.as_ref(),
-                self.resolved_terrain.as_ref(),
-                id,
-                destination,
-                rules,
-            ) {
+            if let Ok(false) = self.foot_path_zone_precheck(id, destination, rules) {
                 self.track_zone_drop(id, rules, effects);
                 return false;
             }

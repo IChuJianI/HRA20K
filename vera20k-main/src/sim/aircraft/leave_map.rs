@@ -16,8 +16,6 @@
 use crate::map::entities::EntityCategory;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::mission::{MissionId, MissionType};
-use crate::sim::team_script_vm::member_team_is_moving_outside_playfield;
-use crate::sim::world::map_size_diamond;
 use crate::sim::world::{FrameEffects, Simulation, UninitContext};
 
 impl Simulation {
@@ -95,7 +93,7 @@ impl Simulation {
             return false;
         };
         // No MapClass authority (headless fixtures): no map to leave.
-        if map_size_diamond(self.playfield_bounds(), self.playfield_size_height()).is_none() {
+        if self.map_size_diamond().is_none() {
             return false;
         }
         let terrain = self.resolved_terrain.as_ref();
@@ -140,14 +138,8 @@ impl Simulation {
         {
             return false;
         }
-        match self.team_script_vm.team_of(id) {
-            Some(_) => member_team_is_moving_outside_playfield(
-                self.playfield_bounds(),
-                &self.session,
-                &self.team_script_vm,
-                self.resolved_terrain.as_ref(),
-                id,
-            ),
+        match self.team_script_vm.team_for_member(id) {
+            Some(_) => self.member_team_is_moving_outside_playfield(id),
             None => entity.is_mission_only(),
         }
     }

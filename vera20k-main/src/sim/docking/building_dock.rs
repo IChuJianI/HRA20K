@@ -74,14 +74,11 @@
 //! - sim/ NEVER depends on render/, ui/, audio/, net/.
 
 use crate::rules::ruleset::RuleSet;
-use crate::sim::cell_rect::cell_passability_map;
 use crate::sim::combat::TargetKind;
 use crate::sim::mission::authority::LiveReadyInputProvider;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::radio::{self, RadioMessage, RadioPayload, RadioResponse};
 use crate::sim::world::FrameEffects;
-use crate::sim::world::cell_objects;
-use crate::sim::world::entity_object_type;
 use crate::sim::world::{SimSoundEvent, Simulation};
 
 ///Type+ED4: original45C300 startup's22 terminated rows at89D368+id*78.
@@ -125,7 +122,7 @@ pub(crate) fn building_has_clear_foundation_exit(
     let Some(building) = sim.substrate.entities.get(building_id) else {
         return false;
     };
-    let Some(object) = entity_object_type(&sim.interner, building, rules) else {
+    let Some(object) = sim.entity_object_type(building, rules) else {
         return false;
     };
     let Some(terrain) = sim.resolved_terrain.as_ref() else {
@@ -137,12 +134,7 @@ pub(crate) fn building_has_clear_foundation_exit(
     let cells = NativeCellQuery::canonical(terrain);
     let map = CellPassabilityMap {
         native_cells: Some(&cells),
-        ..cell_passability_map(
-            &sim.substrate.raw_cell_occupation,
-            sim.zone_grid.as_ref(),
-            sim.resolved_terrain.as_ref(),
-            sim.overlay_grid.as_ref(),
-        )
+        ..sim.cell_passability_map()
     };
     foundation_exit_list(&object.foundation).any(|(dx, dy)| {
         let at = (
@@ -154,14 +146,10 @@ pub(crate) fn building_has_clear_foundation_exit(
         }
         let cell = cells.lookup(at);
         let at_cell = cells.coord(cell);
-        if cell_objects(
-            &sim.substrate.occupancy,
-            &sim.terrain_objects,
-            (at_cell.0 as u16, at_cell.1 as u16),
-            MovementLayer::Ground,
-        )
-        .next()
-        .is_some()
+        if sim
+            .cell_objects((at_cell.0 as u16, at_cell.1 as u16), MovementLayer::Ground)
+            .next()
+            .is_some()
         {
             return false;
         }
@@ -923,7 +911,7 @@ pub(crate) fn building_dock_cell(
 ) -> Option<(u16, u16)> {
     use crate::sim::movement::infantry_entry::{EntryQueryMode, InfantryEntryArgs};
     let producer = sim.substrate.entities.get(producer_id)?;
-    let object = entity_object_type(&sim.interner, producer, rules)?;
+    let object = sim.entity_object_type(producer, rules)?;
     let location =
         crate::sim::movement::ground_pose::object_location(producer, sim.resolved_terrain.as_ref());
     let nw = (
@@ -1084,7 +1072,7 @@ impl PendingEntry {
 
     /// A class destination setter's store of the Techno it waits for (see the
     /// type).
-    pub(crate) fn install(&mut self, target: u64, _: crate::sim::game_entity::NameNote) {
+    pub(crate) fn install(&mut self, target: u64) {
         self.0 = Some(target);
     }
 
@@ -2638,13 +2626,12 @@ mod tests {
     /// Component fixture for unit-only Enter/RNG observations. Depot visits
     /// are explicit so its independent Guard cadence is outside those checks.
     fn tick_units(sim: &mut Simulation, rules: &RuleSet) {
-        let session = &mut *sim.session;
-        session.set_binary_frame_for_test(session.binary_frame().wrapping_add(1));
+        sim.session
+            .set_binary_frame_for_test(sim.session.binary_frame().wrapping_add(1));
         visit_units(sim, rules);
         process_units(sim, rules);
         pending_entries(sim, rules);
-        let session = &mut *sim.session;
-        session.set_tick_for_test(session.tick() + 1);
+        sim.session.set_tick_for_test(sim.session.tick() + 1);
     }
 
     fn visit_depot(sim: &mut Simulation, rules: &RuleSet) {
@@ -2881,8 +2868,8 @@ mod tests {
         sim.substrate
             .mission_assign_exact(2, MissionId::from_known(MissionType::Guard), now)
             .expect("assign Guard");
-        let session = &mut *sim.session;
-        session.set_binary_frame_for_test(session.binary_frame() + 1);
+        sim.session
+            .set_binary_frame_for_test(sim.session.binary_frame() + 1);
         let ctx = crate::sim::world::ObjectAiCtx::default;
 
         let mut shadow = sim.clone_scenario_rng();
@@ -3233,7 +3220,7 @@ mod tests {
         rules.mission_control = crate::sim::mission::MissionControl::from_ini(&IniFile::from_str(
             "[Enter]\nRate=.1\n[Guard]\nRate=.03\n",
         ));
-        *sim.scenario_rng = crate::sim::rng::SimRng::new(1);
+        sim.scenario_rng = crate::sim::rng::SimRng::new(1);
         sim.substrate
             .mission_assign_exact(1, MissionId::from_known(MissionType::Enter), 0)
             .unwrap();
@@ -3283,8 +3270,8 @@ mod tests {
         let mut writes = 0u32;
         let mut prev_timer = dispatch_timer(&sim, MINER);
         for _ in 0..2000 {
-            let session = &mut *sim.session;
-            session.set_binary_frame_for_test(session.binary_frame().wrapping_add(1));
+            sim.session
+                .set_binary_frame_for_test(sim.session.binary_frame().wrapping_add(1));
             let now = sim.session.binary_frame();
             let due_at_entry = sim
                 .substrate
@@ -3332,8 +3319,7 @@ mod tests {
             prev_timer = timer;
             visit_depot(&mut sim, &rules);
             process_units(&mut sim, &rules);
-            let session = &mut *sim.session;
-            session.set_tick_for_test(session.tick() + 1);
+            sim.session.set_tick_for_test(sim.session.tick() + 1);
             if servicing(&sim, MINER) {
                 reached_pad = true;
                 assert!(linked(&sim, MINER));

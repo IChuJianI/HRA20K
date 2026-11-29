@@ -32,12 +32,10 @@ use crate::sim::house_state::HouseState;
 use crate::sim::infantry::InfantryRuntime;
 use crate::sim::mission::state::MissionTestFixture;
 use crate::sim::mission::{MissionDispatchTimer, MissionId, MissionTimer};
-use crate::sim::movement::ground_pose::object_distance_to;
 use crate::sim::movement::locomotor::{LocomotorState, MovementLayer};
 use crate::sim::occupancy::CellListInsertion;
 use crate::sim::rng::SimRng;
 use crate::sim::world::display_layers::DisplayLayer;
-use crate::sim::world::sim_map_services::map_size_diamond;
 use crate::util::fixed_math::SimFixed;
 use crate::util::native_x87::MaskedX87Chop53;
 
@@ -529,11 +527,10 @@ impl SuppliedFootFixture {
         );
         // Use the persistence owner to adopt the complete supplied original
         // cursor, including pre-fixture Main/MapGen history; no seed fitting.
-        *sim.scenario_rng =
+        sim.scenario_rng =
             serde_json::from_value::<SimRng>(row["rng_before"]["scenario"].clone()).unwrap();
-        *sim.main_rng =
-            serde_json::from_value::<SimRng>(row["rng_before"]["main"].clone()).unwrap();
-        *sim.mapgen_rng =
+        sim.main_rng = serde_json::from_value::<SimRng>(row["rng_before"]["main"].clone()).unwrap();
+        sim.mapgen_rng =
             serde_json::from_value::<SimRng>(row["rng_before"]["mapgen"].clone()).unwrap();
         let friendly = sim.interner.intern("SuppliedFriendlyHouse");
         let enemy = sim.interner.intern("SuppliedEnemyHouse");
@@ -997,7 +994,6 @@ fn assert_recorded_scores(fixture: &SuppliedFootFixture, rules: &RuleSet, row: &
                 coefficients,
                 ThreatReference::Coords(xyz(&score["anchor_xyz"])),
                 None,
-                0,
             )
             .unwrap();
             // Actual `_ftol` receipt at6F8710, before VHPScan and Evaluate's
@@ -1318,8 +1314,8 @@ fn install_recorded_anytown_query_state(
 ) {
     let name = row["input"]["name"].as_str().unwrap();
     let source = scene.sim();
-    *fixture.sim.playfield_bounds = *source.playfield_bounds;
-    *fixture.sim.playfield_size_height = *source.playfield_size_height;
+    fixture.sim.playfield_bounds = source.playfield_bounds;
+    fixture.sim.playfield_size_height = source.playfield_size_height;
     fixture
         .sim
         .session
@@ -1328,7 +1324,7 @@ fn install_recorded_anytown_query_state(
         .sim
         .session
         .set_map_height_for_test(source.session.map_height());
-    *fixture.sim.overlay_grid = (*source.overlay_grid).clone();
+    fixture.sim.overlay_grid = source.overlay_grid.clone();
     let mut terrain = source.resolved_terrain.as_ref().unwrap().clone();
     terrain.test_set_native_allocated_cells(&fixture.cells.values().copied().collect::<Vec<_>>());
     let mut observed = BTreeMap::new();
@@ -1373,11 +1369,8 @@ fn install_recorded_anytown_query_state(
         &path,
         terrain,
         &[],
-        map_size_diamond(
-            fixture.sim.playfield_bounds(),
-            fixture.sim.playfield_size_height(),
-        ),
-        *fixture.sim.playfield_bounds,
+        fixture.sim.map_size_diamond(),
+        fixture.sim.playfield_bounds,
     );
     // Initial7 is replaced by the native fixture's supplied crop values.
     // The actual original56D230 receipts here observe2 at both source and
@@ -1388,7 +1381,7 @@ fn install_recorded_anytown_query_state(
         }
     }
     zones.test_supply_uniform_raw_zone_rows(2);
-    *fixture.sim.zone_grid = Some(zones.into());
+    fixture.sim.zone_grid = Some(zones.into());
     fixture.sim.install_fixture_path_grid(Some(&path));
     if row["house_return"].is_object() {
         let state = &row["house_return"];
@@ -1695,14 +1688,7 @@ fn run_recorded_handler(
             let pointer = Value::String(format!("0x{:x}", event["args"][0].as_u64().unwrap()));
             let target = fixture.target(&pointer).unwrap();
             assert_eq!(
-                object_distance_to(
-                    &fixture.sim.substrate.entities,
-                    &fixture.sim.substrate.voxel_anims,
-                    &fixture.sim.terrain_objects,
-                    fixture.sim.resolved_terrain.as_ref(),
-                    fixture.actor,
-                    target
-                ),
+                fixture.sim.object_distance_to(fixture.actor, target),
                 Some(signed(&event["result_eax"])),
                 "{name}: original physical distance"
             );
@@ -1712,16 +1698,7 @@ fn run_recorded_handler(
         super::dispatch_foot_mission(&mut fixture.sim, fixture.actor, rules, ctx).unwrap();
     } else {
         let actual = if row["input"]["mission"] == 21 {
-            // The Rescue body is the shared owner
-            // (`sim::mission::rescue`), which the Foot dispatcher and the
-            // aircraft dispatcher both run.
-            super::MissionHandlerEvaluation::cadence(crate::sim::mission::rescue::mission_rescue(
-                &mut fixture.sim,
-                rules,
-                ctx.overlay_registry,
-                fixture.actor,
-                &mut ctx.effects,
-            ))
+            super::evaluate_foot_rescue(&mut fixture.sim, fixture.actor, rules, ctx)
         } else {
             assert_eq!(
                 row["input"]["mission"], 11,
@@ -1964,11 +1941,7 @@ fn original_full_retail_supplied_rescue_gates_compare_distance_and_range_prerequ
             .find(|event| event["kind"] == "math" && event["pc"] == "0x4de0db")
             .unwrap();
         assert_eq!(
-            object_distance_to(
-                &fixture.sim.substrate.entities,
-                &fixture.sim.substrate.voxel_anims,
-                &fixture.sim.terrain_objects,
-                fixture.sim.resolved_terrain.as_ref(),
+            fixture.sim.object_distance_to(
                 fixture.id(&row["before"]["archive"]).unwrap(),
                 fixture
                     .target(&row["input"]["supplied_scanner_result"])
@@ -1986,11 +1959,7 @@ fn original_full_retail_supplied_rescue_gates_compare_distance_and_range_prerequ
         assert_eq!(range["caller"], "0x4de0f3");
         assert_eq!(range["args"][0], 1);
         assert_eq!(
-            crate::sim::combat::threat_range::object_threat_range(
-                &fixture.sim,
-                fixture.actor,
-                &rules
-            ),
+            super::foot_threat_range(&fixture.sim, fixture.actor, &rules),
             signed(&range["result_eax"]),
             "{name}: original live7012C0/707E60 range"
         );

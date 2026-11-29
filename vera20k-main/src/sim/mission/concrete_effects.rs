@@ -11,12 +11,10 @@ use crate::sim::combat::TargetKind;
 use crate::sim::components::NavTargetRef;
 use crate::sim::entity_store::EntityStore;
 use crate::sim::intern::StringInterner;
-use crate::sim::movement::infantry_destination_inputs_available;
 use crate::sim::terrain_object::TerrainObjectState;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::Simulation;
-use crate::sim::world::entity_object_type;
 
 #[cfg(all(test, tests_sim_h_o))]
 #[path = "infantry_target_tests.rs"]
@@ -202,7 +200,7 @@ impl<'r> RepresentedConcreteMissionEffects<'r> {
             actor.category(),
             crate::map::entities::EntityCategory::Unit
                 | crate::map::entities::EntityCategory::Infantry
-        ) && entity_object_type(&sim.interner, actor, rules).is_none()
+        ) && sim.entity_object_type(actor, rules).is_none()
         {
             return false;
         }
@@ -215,9 +213,7 @@ impl<'r> RepresentedConcreteMissionEffects<'r> {
             && crate::sim::movement::nav_target_coordinate(
                 destination,
                 Some(receiver),
-                &sim.substrate.entities,
-                &sim.substrate.voxel_anims,
-                &sim.terrain_objects,
+                sim,
                 sim.resolved_terrain.as_ref(),
                 Some((rules, &sim.interner)),
             )
@@ -228,15 +224,7 @@ impl<'r> RepresentedConcreteMissionEffects<'r> {
             return false;
         }
         !sim.infantry_setter_receiver(receiver, rules)
-            || infantry_destination_inputs_available(
-                &sim.substrate.entities,
-                &sim.substrate.voxel_anims,
-                &sim.interner,
-                &sim.terrain_objects,
-                &sim.session,
-                &sim.houses,
-                sim.resolved_terrain.as_ref(),
-                sim.overlay_grid.as_ref(),
+            || sim.infantry_destination_inputs_available(
                 receiver,
                 destination,
                 rules,
@@ -318,8 +306,6 @@ impl ConcreteMissionEffects for RepresentedConcreteMissionEffects<'_> {
         // `0x00443B90`), which hands a target it refuses to this base setter
         // as NULL (`0x00443BA9`, `0x00443BFE`): the same-target test then
         // compares NULL, so a refused current target is cleared.
-        // The TarCom before this setter, for the Wasm module `TargetChanged`.
-        let before = sim.module_target_before(prepared.receiver);
         let requested = requested
             .filter(|_| sim.building_admits_target(prepared.receiver, requested, self.rules));
         let entity = sim
@@ -347,7 +333,8 @@ impl ConcreteMissionEffects for RepresentedConcreteMissionEffects<'_> {
                 .mission_leaf
                 .as_infantry()
                 .is_some_and(|leaf| matches!(leaf.doing(), 27..=30))
-            && entity_object_type(&sim.interner, entity, self.rules)
+            && sim
+                .entity_object_type(entity, self.rules)
                 .is_some_and(|object| !object.deploy_fire)
         {
             return;
@@ -373,24 +360,11 @@ impl ConcreteMissionEffects for RepresentedConcreteMissionEffects<'_> {
             //51B2A2: a same-target assignment still invalidates Foot+5E0.
             entity.clear_live_path_head();
         }
-        if represented_assign_target_admitted(
-            entity,
-            requested,
-            stored,
-            self.rules.ares_form(),
-            self.rules.npatch_fixes(),
-        ) {
+        if represented_assign_target_admitted(entity, requested, stored, self.rules.ares_form()) {
             sim.assign_target_fire_teardown(
                 prepared.receiver,
                 self.rules,
                 Some(self.rules.overlay_registry()),
-            );
-            // Wasm module `TargetChanged` after the store (`0x006FCF3E`).
-            sim.raise_module_target_changed(
-                self.rules,
-                &mut self.frame_effects,
-                prepared.receiver,
-                before,
             );
         }
         //51B2B1..51B33F: an Infiltrate= infantryman with no NavCom heads for
@@ -421,21 +395,6 @@ impl ConcreteMissionEffects for RepresentedConcreteMissionEffects<'_> {
         prepared: &Self::Prepared,
         requested: Option<NavTargetRef>,
     ) -> bool {
-        // Wasm module `DestinationSet` on a non-null destination
-        // (`ext_modules::control`): a replacement this setter's admission
-        // refuses keeps the native destination.
-        let requested = match requested {
-            Some(native) => match sim.module_destination(self.rules, prepared.receiver, native) {
-                Some(Some(replacement))
-                    if self.destination_available(sim, prepared.receiver, Some(replacement)) =>
-                {
-                    Some(replacement)
-                }
-                Some(None) => None,
-                _ => Some(native),
-            },
-            None => None,
-        };
         if sim
             .substrate
             .entities
@@ -516,9 +475,10 @@ impl ConcreteMissionEffects for RepresentedConcreteMissionEffects<'_> {
             .get_mut(prepared.receiver)
             .expect("preflight guaranteed receiver");
         // RESIDUAL: a receiver no class setter above represents keeps the
-        // NavCom write set alone: a Unit whose type has no rules data (so no
-        // constructed locomotor), a Fly or Rocket Unit, or an Infantry on
-        // Drive, Ship, Hover, Fly or Rocket. Trigger: an order to such an
+        // NavCom write set alone: a Unit without a constructed
+        // locomotor (the zero-speed gate in
+        // `should_construct_locomotor`), a Fly or Rocket Unit, or an Infantry
+        // on Drive, Ship, Hover, Fly or Rocket. Trigger: an order to such an
         // object; in retail rules only the four types without rules data
         // (DeathDummy, YDUM, VISC_LRG, VISC_SML) lack a locomotor, and no
         // other VehicleType or InfantryType falls here
@@ -689,13 +649,12 @@ pub(crate) fn represented_assign_target(
     entity: &mut crate::sim::game_entity::GameEntity,
     requested: Option<TargetKind>,
     ares: bool,
-    npatch: bool,
 ) {
     debug_assert!(
         !matches!(requested, Some(TargetKind::Entity(_))),
         "an object target needs assign_target_stored"
     );
-    represented_assign_target_admitted(entity, requested, requested, ares, npatch);
+    represented_assign_target_admitted(entity, requested, requested, ares);
 }
 
 /// The represented `Assign_Target` write set, entity-local; `stored` is
@@ -717,14 +676,12 @@ pub(crate) fn represented_assign_target(
 /// with the world to run [`crate::sim::world::Simulation::assign_target_fire_teardown`].
 ///
 /// `ares` is the game's `RuleSet::ares_form`: Ares keeps the burst index on a
-/// NULL target. `npatch` is `RuleSet::npatch`: NPatch keeps a MID-burst index
-/// (issue #2945) and still resets a completed one.
+/// NULL target.
 pub(crate) fn represented_assign_target_admitted(
     entity: &mut crate::sim::game_entity::GameEntity,
     requested: Option<TargetKind>,
     stored: Option<TargetKind>,
     ares: bool,
-    npatch: bool,
 ) -> bool {
     // The original's target assignment clears the passive-acquire flag as
     // its first statement, ahead of any same-target short-circuit, so a
@@ -755,27 +712,21 @@ pub(crate) fn represented_assign_target_admitted(
         stored
     };
 
-    let note = entity.note_names();
     if requested.is_none() {
         // `0x006FCF38..0x006FCF4E`: a NULL target goes on to the
         // SpawnManager (`SetTarget 0x006B7B90`), which drops a queued
         // retarget while it keeps a current target.
         if let Some(manager) = entity.spawn_manager.as_mut() {
-            manager.queue_target(None, note);
+            manager.set_target(None);
         }
         // `0x006FCF53..0x006FCF5B` resets CurrentBurstIndex; Ares 3.0
         // TechnoClass_SetTarget_Burst (1005D320, hook 0x6FCF53) keeps it.
-        // NPATCH (NPExt bug-fix changelog item 54, issue #2945): a mid-burst
-        // reset let the next attack start a fresh burst inside the old
-        // per-shot rearm, cycling Burst weapons past their full reload. The
-        // interrupted burst resumes instead, so the full ROF still separates
-        // bursts; a completed index still resets.
-        if !ares && !(npatch && entity.seldom.weapon_burst.index() != 0) {
+        if !ares {
             entity.seldom.weapon_burst.reset();
         }
     }
     // The store (`0x006FCF3E`).
-    entity.attack_target.set(requested, note);
+    entity.attack_target.set(requested);
     // `0x006FCF61..0x006FCF86`: InRange refuses a NULL target (`0x006F7237`).
     if requested.is_none() {
         entity.release_fire_particle_system();
@@ -792,10 +743,7 @@ pub(crate) fn represented_assign_destination(
 ) {
     match requested {
         Some(target) => crate::sim::movement::navcom::publish_nav_com(entity, target),
-        None => {
-            let note = entity.note_names();
-            entity.navigation.publish_nav_com(None, note);
-        }
+        None => entity.navigation.publish_nav_com(None),
     }
 }
 

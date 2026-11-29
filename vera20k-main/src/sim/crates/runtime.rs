@@ -389,12 +389,7 @@ mod tests {
                         level: None,
                         is_bridge: false,
                     },
-                    &crate::sim::cell_rect::cell_passability_map(
-                        &loaded.substrate.raw_cell_occupation,
-                        loaded.zone_grid.as_ref(),
-                        loaded.resolved_terrain.as_ref(),
-                        loaded.overlay_grid.as_ref(),
-                    ),
+                    &loaded.cell_passability_map(),
                 )
                 .admits()
             };

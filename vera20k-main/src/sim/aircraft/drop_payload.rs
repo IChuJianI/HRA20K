@@ -70,7 +70,6 @@ use crate::map::bridge_facts::{BRIDGE_FLAG_STRUCTURAL, BRIDGE_FLAG_TRANSITION};
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::NativeCellQuery;
 use crate::rules::ruleset::RuleSet;
-use crate::sim::cell_rect::cell_passability_map;
 use crate::sim::cell_rect::{
     CellPassabilityArgs, canonical_cell_ref, cell_is_in_playfield_leptons, check_cell_passability,
 };
@@ -84,7 +83,6 @@ use crate::sim::movement::{ground_pose, walk_head};
 use crate::sim::passenger::PassengerRole;
 use crate::sim::passenger::{DepartureFailure, DepartureRoute, depart_cargo_head};
 use crate::sim::world::ObjectSubstrate;
-use crate::sim::world::owner_is_human;
 use crate::sim::world::{
     FrameEffects, PlacementEvidence, RevealOutcome, RevealPosition, RevealRequest, SimSoundEvent,
     Simulation, UninitContext,
@@ -331,7 +329,7 @@ pub(crate) fn spawn_parachuted(
     if rider.category() != EntityCategory::Infantry {
         return Ok(());
     }
-    let human = owner_is_human(&sim.session, &sim.houses, rider.owner());
+    let human = sim.owner_is_human(rider.owner());
     let mission = MissionId::from_known(if human {
         MissionType::Guard
     } else {
@@ -447,12 +445,7 @@ fn paradrop(
                 level: None,
                 is_bridge: true,
             },
-            &cell_passability_map(
-                &sim.substrate.raw_cell_occupation,
-                sim.zone_grid.as_ref(),
-                sim.resolved_terrain.as_ref(),
-                sim.overlay_grid.as_ref(),
-            ),
+            &sim.cell_passability_map(),
         )
         .admits()
     });
@@ -539,7 +532,7 @@ fn land_tail(
         passenger,
         ((landing.x / 256) as i16, (landing.y / 256) as i16),
     );
-    if let Some(team) = sim.team_script_vm.team_of(plane) {
+    if let Some((team, _)) = sim.team_script_vm.team_for_member(plane) {
         #[cfg(any(test, feature = "test-support"))]
         observe(Observed::RemoveMember(passenger));
         sim.team_remove_member(team, passenger, false, rules, effects);

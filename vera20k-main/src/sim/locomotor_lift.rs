@@ -70,8 +70,6 @@ use crate::sim::mission::authority::LiveReadyInputProvider;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::occupancy::CellObjectMember;
-use crate::sim::world::cell_objects;
-use crate::sim::world::next_cell_object;
 use crate::sim::world::{FrameEffects, Simulation, UninitContext};
 
 /// Magnetron shot admission compares signed Bullet strength to the current
@@ -181,14 +179,12 @@ impl LocomotorLift {
     /// Install a fixture's held object.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_target_for_test(&mut self, target: Option<u64>) {
-        crate::sim::game_entity::NameNote::fixture();
         self.target = target;
     }
 
     /// Install a fixture's holder.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_source_for_test(&mut self, source: Option<u64>) {
-        crate::sim::game_entity::NameNote::fixture();
         self.source = source;
     }
 }
@@ -257,7 +253,6 @@ impl DropCredit {
     /// Install a fixture's dropping Magnetron.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_manipulated_by_for_test(&mut self, manipulated_by: Option<u64>) {
-        crate::sim::game_entity::NameNote::fixture();
         self.manipulated_by = manipulated_by;
     }
 
@@ -512,17 +507,12 @@ impl Simulation {
         {
             self.release_locomotor(target, true, rules, registry, effects);
         }
-        // NPATCH (NPExt item 19, #2956): a lifted object is not
-        // self-propelled, so it flies on its ordinary `Speed=` rather than the
-        // Jumpjet block's much higher `JumpjetSpeed=`. Native copies the
-        // victim's type block at `0x54AD5C`; VERA now substitutes the type's
-        // ground/air `Speed` when NPatch plays. Phobos's warhead override still
-        // applies afterwards, so an explicit `JumpjetSpeed=` override wins.
+        // Phobos applies the warhead's Jumpjet overrides while the new
+        // Jumpjet locomotor links (`Link_To_Object @ 0x54AD30`, hook
+        // `0x54AD41`); another installed kind never
+        // reads them.
         let jumpjet_params = (kind == LocomotorKind::Jumpjet).then(|| {
             let mut params = object.jumpjet_params.clone();
-            if rules.npatch_fixes() {
-                params.speed = crate::util::fixed_math::SimFixed::saturating_from_num(object.speed);
-            }
             jumpjet_override.apply_to(&mut params);
             params
         });
@@ -535,12 +525,8 @@ impl Simulation {
         if !installed {
             return;
         }
-        // The holder and the held object are names the pointer-expiry
-        // index reads.
-        let _ = entity.note_names();
         entity.lift.source = Some(firer);
         if let Some(firer) = self.substrate.entities.get_mut(firer) {
-            let _ = firer.note_names();
             firer.lift.target = Some(target);
         }
         if let Err(error) = self.assign_destination_represented(
@@ -643,8 +629,6 @@ impl Simulation {
                 if let Some(entity) = self.substrate.entities.get_mut(held) {
                     entity.crash.raise();
                     entity.seldom.drop_credit.being_manipulated = true;
-                    // A name the pointer-expiry index reads.
-                    let _ = entity.note_names();
                     entity.seldom.drop_credit.manipulated_by = Some(firer);
                     entity.seldom.drop_credit.warped_by_house = Some(firer_house);
                 }
@@ -823,23 +807,9 @@ impl Simulation {
         else {
             return DroppedImpact::default();
         };
-        let mut first = cell_objects(
-            &self.substrate.occupancy,
-            &self.terrain_objects,
-            (rx, ry),
-            MovementLayer::Ground,
-        )
-        .next();
+        let mut first = self.cell_objects((rx, ry), MovementLayer::Ground).next();
         if first == Some(CellObjectMember::Entity(id)) {
-            first = next_cell_object(
-                self.playfield_bounds(),
-                self.playfield_size_height(),
-                &self.substrate.occupancy,
-                &self.substrate.entities,
-                &self.terrain_objects,
-                self.resolved_terrain.as_ref(),
-                CellObjectMember::Entity(id),
-            );
+            first = self.next_cell_object(CellObjectMember::Entity(id));
         }
         let Some(first) = first else {
             return DroppedImpact::default();
@@ -886,15 +856,7 @@ impl Simulation {
             if victim == id {
                 break;
             }
-            cursor = next_cell_object(
-                self.playfield_bounds(),
-                self.playfield_size_height(),
-                &self.substrate.occupancy,
-                &self.substrate.entities,
-                &self.terrain_objects,
-                self.resolved_terrain.as_ref(),
-                member,
-            );
+            cursor = self.next_cell_object(member);
             let Some(owner) = self.substrate.entities.get(id) else {
                 return;
             };
@@ -912,8 +874,6 @@ impl Simulation {
                     &mut self.sound_events,
                 );
             }
-            // Wasm module `Crushed` on the victim, before its kill.
-            self.raise_module_crushed(rules, effects, victim, id);
             let mut context = UninitContext::new(rules).with_effects(effects);
             if !self.record_manipulated_kill(victim, id, context.reborrow()) {
                 self.record_the_kill(

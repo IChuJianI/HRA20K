@@ -242,6 +242,12 @@ impl CampaignLaunchOptions {
             scenario_directory: None,
         })
     }
+
+    fn loose_scenario_file(&self, scenario: &str) -> Option<String> {
+        let path = self.scenario_directory.as_ref()?.join(scenario);
+        let name = path.to_str()?;
+        crate::util::file_system::is_file(&path).then(|| name.to_owned())
+    }
 }
 
 /// StartScenario683B26..683B62 copies Scenario+125C and uppercases it via
@@ -270,20 +276,9 @@ fn prepare_campaign_scenario(
         return None;
     }
     let logical_name = scenario.to_ascii_uppercase();
-    let mut source = None;
-    if let Some(dir) = launch_options.and_then(|options| options.scenario_directory.as_deref()) {
-        match crate::assets::client_install::resolve_client_file(dir, scenario) {
-            Ok(Some(path)) => source = Some(path.to_str()?.to_owned()),
-            Ok(None) if !scenario.contains(['/', '\\']) => (),
-            _ => {
-                log::warn!(
-                    "Campaign scenario {scenario:?} is missing or outside its launch directory"
-                );
-                return None;
-            }
-        }
-    }
-    let source = source.or_else(|| (logical_name != scenario).then(|| scenario.to_owned()));
+    let source = launch_options
+        .and_then(|options| options.loose_scenario_file(scenario))
+        .or_else(|| (logical_name != scenario).then(|| scenario.to_owned()));
     Some((logical_name, source))
 }
 
@@ -337,7 +332,6 @@ impl PreparedCampaignStartup {
         source: &crate::map::source::LoadedMapSource,
         ra2_dir: Option<&std::path::Path>,
         launch_dir: Option<&std::path::Path>,
-        assets: Option<&crate::assets::asset_manager::AssetManager>,
     ) -> Option<Self> {
         let session = simulation.session();
         if session.game_mode_nonzero() {
@@ -351,12 +345,11 @@ impl PreparedCampaignStartup {
             return None;
         }
         let campaign_index = usize::try_from(session.campaign_index()?).ok()?;
-        let campaign = campaigns.get(campaign_index)?;
-        let (scenario_file, scenario_directory) =
-            source.restored_campaign_lookup(ra2_dir, launch_dir, assets, session.map_name())?;
+        let campaign = campaigns.get(campaign_index)?.clone();
+        let (scenario_file, scenario_directory) = source.restored_loose_lookup(ra2_dir, launch_dir);
         Some(Self {
             campaign_index,
-            campaign: campaign.clone(),
+            campaign,
             scenario: session.map_name().to_owned(),
             scenario_file: scenario_file.map(str::to_owned),
             mission_counter: session.campaign_mission_counter()?,
@@ -534,15 +527,10 @@ pub(crate) fn prepare_campaign_startup_at_index(
     launch_options: Option<CampaignLaunchOptions>,
     clock: &mut impl MatchSeedClock,
 ) -> Option<PreparedCampaignStartup> {
-    let campaign = campaigns.get(campaign_index)?;
-    // An explicit external scenario uses the record only for its CD and
-    // continuation. Enabled controls selection of the record's own mission.
-    if scenario.is_none_or(str::is_empty) && !campaign.enabled() {
-        return None;
-    }
+    let campaign = campaigns.get(campaign_index)?.clone();
     let (scenario, scenario_file) = prepare_campaign_scenario(
         scenario.unwrap_or_default(),
-        campaign,
+        &campaign,
         launch_options.as_ref(),
     )?;
     Some(PreparedCampaignStartup {
@@ -551,7 +539,7 @@ pub(crate) fn prepare_campaign_startup_at_index(
         // retaining the selected campaign's final movie and continuation identity.
         scenario_file,
         scenario,
-        campaign: campaign.clone(),
+        campaign,
         mission_counter: 1,
         difficulty,
         launch_options,
@@ -1275,7 +1263,7 @@ mod tests {
             source_sha256: String::new(),
         };
         let saved = PreparedCampaignStartup::from_saved_scenario(
-            &campaigns, &restored, &source, None, None, None,
+            &campaigns, &restored, &source, None, None,
         )
         .expect("a later map keeps its saved catalog index");
         assert_eq!(saved.campaign_index(), 1);
@@ -1379,7 +1367,6 @@ mod tests {
                 &loose(path),
                 Some(game.path()),
                 Some(client.path()),
-                None,
             )
             .unwrap()
         };
@@ -1432,8 +1419,7 @@ mod tests {
                 &restored,
                 &loose(&map(&game)),
                 Some(game.path()),
-                None,
-                None,
+                None
             )
             .is_none()
         );
@@ -1460,7 +1446,6 @@ mod tests {
                 &sim,
                 &source,
                 Some(install.path()),
-                None,
                 None,
             )
             .unwrap()

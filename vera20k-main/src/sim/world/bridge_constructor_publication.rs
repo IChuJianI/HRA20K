@@ -12,7 +12,6 @@ use crate::map::overlay_mark::{
     OverlayMarkRequest, mark_overlay,
 };
 use crate::rules::locomotor_type::SpeedType;
-use crate::sim::world::cell_content::cell_overlay;
 use crate::sim::world::load_object_lifecycle::LoadOverlayHandle;
 
 #[cfg(all(test, tests_sim_world_a_b))]
@@ -170,13 +169,11 @@ impl OverlayMarkHost for BridgeMarkHost<'_, '_> {
     }
 
     fn identity(&self, cell: Cell) -> i32 {
-        cell_overlay(
-            self.publication.sim.resolved_terrain.as_ref(),
-            self.publication.sim.overlay_grid.as_ref(),
-            cell,
-        )
-        .overlay_id
-        .map_or(NO_OVERLAY, i32::from)
+        self.publication
+            .sim
+            .cell_overlay(cell)
+            .overlay_id
+            .map_or(NO_OVERLAY, i32::from)
     }
 
     fn data(&self, cell: Cell) -> u8 {

@@ -30,7 +30,6 @@ use crate::sim::house_state::HouseState;
 use crate::sim::house_tracking::HouseTracking;
 use crate::sim::intern::InternedId;
 use crate::sim::mission::{MissionId, MissionType};
-use crate::sim::world::entity_object_type;
 use crate::sim::world::{SimSoundEvent, Simulation};
 
 #[cfg(all(test, tests_sim_production))]
@@ -50,10 +49,8 @@ pub enum CanBuild {
 
 /// `HouseClass::CanBuild @ 0x004F7870` for house `owner` and type `obj`.
 ///
-/// A type VERA's room bans ([`crate::sim::game_options::RoomBans`]) or a
-/// Wasm module's `ProductionAllowed` answer disallows, or a module's
-/// `AllowType` forbids, is refused first, whatever the flags. With
-/// `skip_tech` (the first flag),
+/// A type VERA's room bans ([`crate::sim::game_options::RoomBans`]) is
+/// refused first, whatever the flags. With `skip_tech` (the first flag),
 /// only the build limit is asked ([`build_limit`]). Otherwise, in order (`0x004F7889..0x004F7BE5`):
 /// - `TechnoType+0xC98` refuses; only the constructor writes it, with 0
 ///   (`0x007113CC`);
@@ -107,17 +104,6 @@ pub fn can_build(
     if sim.session.game_options().bans.bans_type(obj) {
         return CanBuild::No;
     }
-    // VERA extension, Wasm module `ProductionAllowed` (RFC 0001 appendix
-    // 4.5, `sim::ext_modules::decide`): a type a module disallowed to this
-    // house at the latest once-per-frame step is refused here, at
-    // CanBuild's entry, whatever the flags, as a room ban is. Without a
-    // refusal kept this is one branch.
-    // A Wasm module's `AllowType` forbid (RFC 0001 appendix 5.3, VERA-only)
-    // refuses the type to this house the same way, on every route.
-    if sim.module_refuses_production(rules, owner, obj) || sim.ext_module_forbids(rules, owner, obj)
-    {
-        return CanBuild::No;
-    }
     if skip_tech {
         return build_limit(sim, rules, owner, obj, count_in_production);
     }
@@ -152,30 +138,6 @@ pub fn can_build(
         }
     }
     build_limit(sim, rules, owner, obj, count_in_production)
-}
-
-/// VERA, for a Wasm module's house order (RFC 0001 6g): whether `owner`'s
-/// player could choose `obj`, as [`can_build`]'s human arm asks it. A house
-/// no human controls is answered Yes there without its prerequisites, so a
-/// module's order adds the human arm's requirements and prerequisites
-/// (`0x004F7BF1..0x004F7F52`) to CanBuild's own answer.
-pub(crate) fn buildable_by_player(
-    sim: &Simulation,
-    rules: &RuleSet,
-    owner: InternedId,
-    obj: &ObjectType,
-) -> bool {
-    if can_build(sim, rules, owner, obj, false, true) == CanBuild::No {
-        return false;
-    }
-    let Some(house) = sim.houses.get(&owner) else {
-        return false;
-    };
-    match requirements_met(sim, rules, owner, house, obj) {
-        RequirementStatus::Overridden => true,
-        RequirementStatus::Complete => owns_prerequisites(sim, rules, house, obj),
-        _ => false,
-    }
 }
 
 /// `HouseClass::CanBuild`'s qualification ahead of the prerequisites
@@ -888,7 +850,7 @@ pub fn object_find_factory(
     require_online: bool,
 ) -> Option<u64> {
     let object = sim.entities().get(object_id)?;
-    let object_type = entity_object_type(&sim.interner, object, rules)?;
+    let object_type = sim.entity_object_type(object, rules)?;
     find_factory(
         sim,
         rules,
@@ -923,7 +885,7 @@ pub fn ares_object_factory(sim: &Simulation, rules: &RuleSet, object_id: u64) ->
     let Some(object) = sim.entities().get(object_id) else {
         return AresObjectFactory::Missing;
     };
-    let Some(object_type) = entity_object_type(&sim.interner, object, rules) else {
+    let Some(object_type) = sim.entity_object_type(object, rules) else {
         return AresObjectFactory::Missing;
     };
     match query_factory(
@@ -1013,7 +975,7 @@ fn factory_candidates<'a>(
         .iter()
         .filter_map(move |&id| {
             let building = sim.substrate.entities.get(id)?;
-            let building_type = entity_object_type(&sim.interner, building, rules)?;
+            let building_type = sim.entity_object_type(building, rules)?;
             let factory_type = building_type.factory_type()?;
             (!building.lifecycle.in_limbo()
                 && building.mission.effective() != selling
@@ -1209,7 +1171,7 @@ pub(crate) fn initialize_factory_primary(sim: &mut Simulation, rules: &RuleSet, 
     if building.category() != EntityCategory::Structure || building.lifecycle.in_limbo() {
         return;
     }
-    let Some(ty) = entity_object_type(&sim.interner, building, rules) else {
+    let Some(ty) = sim.entity_object_type(building, rules) else {
         return;
     };
     if !ty.has_factory() {
@@ -1230,7 +1192,7 @@ pub(crate) fn initialize_factory_primary(sim: &mut Simulation, rules: &RuleSet, 
                     .is_some_and(|candidate| {
                         !candidate.lifecycle.in_limbo()
                             && sim.production.is_primary_factory(candidate_id)
-                            && entity_object_type(&sim.interner, candidate, rules).is_some_and(
+                            && sim.entity_object_type(candidate, rules).is_some_and(
                                 |candidate_type| same_primary_group(candidate_type, ty),
                             )
                     })
@@ -1252,7 +1214,8 @@ pub fn can_select_factory_primary(sim: &Simulation, rules: &RuleSet, id: u64) ->
     sim.substrate.entities.get(id).is_some_and(|building| {
         building.category() == EntityCategory::Structure
             && !sim.production.is_primary_factory(id)
-            && entity_object_type(&sim.interner, building, rules)
+            && sim
+                .entity_object_type(building, rules)
                 .is_some_and(|ty| !ty.invisible_in_game && ty.has_factory())
     })
 }
@@ -1271,7 +1234,7 @@ pub(crate) fn toggle_factory_primary(sim: &mut Simulation, rules: &RuleSet, id: 
         if building.category() != EntityCategory::Structure {
             return None;
         }
-        let ty = entity_object_type(&sim.interner, building, rules)?;
+        let ty = sim.entity_object_type(building, rules)?;
         ty.has_factory().then_some((building.owner(), ty))
     }) else {
         return false;
@@ -1290,7 +1253,8 @@ pub(crate) fn toggle_factory_primary(sim: &mut Simulation, rules: &RuleSet, id: 
             .filter(|&peer| {
                 sim.substrate.entities.get(peer).is_some_and(|candidate| {
                     !candidate.lifecycle.in_limbo()
-                        && entity_object_type(&sim.interner, candidate, rules)
+                        && sim
+                            .entity_object_type(candidate, rules)
                             .is_some_and(|peer_type| same_primary_group(peer_type, ty))
                 })
             })

@@ -19,7 +19,6 @@ use super::production_spawn::{
 };
 use super::production_tech::production_category_for_object;
 use super::production_types::*;
-use crate::sim::world::entity_object_type;
 
 /// `owner`'s Available_Money, by house name; 0 for a house that does not
 /// exist.
@@ -91,7 +90,7 @@ pub fn build_options_for_owner(sim: &Simulation, rules: &RuleSet, owner: &str) -
                     "[BUILD-DIAG]   structure '{}' building_up={} factory_type={:?}",
                     ts,
                     e.building_up(),
-                    entity_object_type(&sim.interner, e, rules)
+                    sim.entity_object_type(e, rules)
                         .and_then(|object| object.factory_type())
                 );
             }
@@ -149,7 +148,7 @@ pub fn publish_production_changes(
         if let Some(stable_id) = factory_lifecycle::active_entity_id(sim, owner, visit.category)
             && let Some(entity) = sim.substrate.entities.get(stable_id)
             && entity.category() == EntityCategory::Structure
-            && let Some(object_type) = entity_object_type(&sim.interner, entity, rules)
+            && let Some(object_type) = sim.entity_object_type(entity, rules)
         {
             sim.lifecycle_outputs.emit(
                 crate::sim::world::LifecycleOutput::ProductionBuildingReady {
@@ -197,9 +196,10 @@ pub fn publish_production_changes_for_tests(
 /// publish_production_changes plus the world's existing scheduled tail.
 #[cfg(any(test, feature = "test-support"))]
 pub fn dispatch_production_changes_for_tests(sim: &mut Simulation, rules: &RuleSet) -> bool {
-    let session = &mut *sim.session;
-    session.set_tick_for_test(session.tick().saturating_add(1));
-    session.set_binary_frame_for_test(session.binary_frame().wrapping_add(1));
+    sim.session
+        .set_tick_for_test(sim.session.tick().saturating_add(1));
+    sim.session
+        .set_binary_frame_for_test(sim.session.binary_frame().wrapping_add(1));
     let owners: Vec<_> = sim.houses.iter().map(|(&owner, _)| owner).collect();
     for owner in owners {
         publish_production_changes_for_tests(sim, rules, owner);
@@ -262,7 +262,7 @@ pub(in crate::sim) fn exit_produced_object(
             .entities
             .get(producer_id)
             .and_then(|producer| {
-                entity_object_type(&sim.interner, producer, rules)
+                sim.entity_object_type(producer, rules)
                     .map(|object| (producer.owner(), object))
             })
     else {
@@ -270,8 +270,7 @@ pub(in crate::sim) fn exit_produced_object(
     };
     // NPSE 2.0 Exit_Object C33940..C33998 reads the producer's Naval,
     // unlike capped starts and abandonment, which read the product's type.
-    let Some(kind) = UnitChoiceKind::of(product_type.category, producer_type.naval, rules.npatch())
-    else {
+    let Some(kind) = UnitChoiceKind::of(product_type.category, producer_type.naval) else {
         return BuildingExit::Failed;
     };
     //444096..4440D7 skips FreeRadio65ADC0 for Hospital, Armory and WeaponsFactory.
@@ -330,11 +329,10 @@ pub(in crate::sim) fn exit_produced_object(
             // NPSE 2.0 C2EF95 (aircraft), C3395E/C3397F (vehicle),
             // C2F184 (infantry): release at this prefix, before later
             // placement/FreeRadio retries can leave the object held.
-            if rules.npatch() {
-                house
-                    .ai_production_mut()
-                    .release_parallel(product_type.category, producer_type.naval);
-            }
+            #[cfg(feature = "npatch")]
+            house
+                .ai_production_mut()
+                .release_parallel(product_type.category, producer_type.naval);
         }
     }
     if kind == UnitChoiceKind::Aircraft {
@@ -794,7 +792,7 @@ fn kick_out_ares_clones(
         return;
     };
     let owner = producer.owner();
-    let Some(producer_type) = entity_object_type(&sim.interner, producer, rules) else {
+    let Some(producer_type) = sim.entity_object_type(producer, rules) else {
         return;
     };
     let factory = producer_type.factory_type();
@@ -806,7 +804,7 @@ fn kick_out_ares_clones(
         .substrate
         .entities
         .get(product_id)
-        .and_then(|product| entity_object_type(&sim.interner, product, rules))
+        .and_then(|product| sim.entity_object_type(product, rules))
     else {
         return;
     };
@@ -822,10 +820,6 @@ fn kick_out_ares_clones(
     else {
         return;
     };
-    // A copy of the House's Building vector, as `vat_ids` below: each
-    // clone's constructor and exit run through the whole simulation, whose
-    // callbacks (a Unlimbo's triggers among them) can add or remove buildings
-    // while it is walked.
     let sources: Vec<u64> = sim
         .houses
         .get(&owner)
@@ -837,7 +831,7 @@ fn kick_out_ares_clones(
             sim.substrate
                 .entities
                 .get(id)
-                .and_then(|building| entity_object_type(&sim.interner, building, rules))
+                .and_then(|building| sim.entity_object_type(building, rules))
                 .is_some_and(|source| {
                     if !ext.cloned_at().is_empty() {
                         source.category == ObjectCategory::Building
@@ -908,10 +902,13 @@ fn exit_cloning_vat_copies(
         return;
     };
     let owner = producer.owner();
-    let clones = entity_object_type(&sim.interner, producer, rules).is_some_and(|producer_type| {
-        producer_type.factory_type() == Some(crate::rules::object_type::FactoryType::InfantryType)
-            && !producer_type.cloning
-    });
+    let clones = sim
+        .entity_object_type(producer, rules)
+        .is_some_and(|producer_type| {
+            producer_type.factory_type()
+                == Some(crate::rules::object_type::FactoryType::InfantryType)
+                && !producer_type.cloning
+        });
     if !clones {
         return;
     }
@@ -926,7 +923,7 @@ fn exit_cloning_vat_copies(
     for vat_id in vat_ids {
         let Some((vat_owner, is_cloning_vat)) =
             sim.substrate.entities.get(vat_id).and_then(|vat| {
-                let object = entity_object_type(&sim.interner, vat, rules)?;
+                let object = sim.entity_object_type(vat, rules)?;
                 Some((vat.owner(), object.cloning))
             })
         else {
@@ -1080,7 +1077,7 @@ impl ExitProducer {
     fn of(sim: &Simulation, rules: &RuleSet, producer_id: u64) -> Option<Self> {
         let producer = sim.substrate.entities.get(producer_id)?;
         let house = producer.owner();
-        let object = entity_object_type(&sim.interner, producer, rules);
+        let object = sim.entity_object_type(producer, rules);
         Some(Self {
             house,
             computer: sim

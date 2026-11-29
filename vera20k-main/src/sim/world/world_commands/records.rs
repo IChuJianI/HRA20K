@@ -15,7 +15,6 @@ use crate::sim::command::{
 use crate::sim::control_authority::CommandCapability;
 use crate::sim::intern::InternedId;
 use crate::sim::mission::MissionType;
-use crate::sim::world::sim_map_services::cell_grid;
 use crate::sim::world::{FrameEffects, SimSoundEvent, Simulation};
 use crate::sim::{combat, production};
 use std::borrow::Cow;
@@ -250,21 +249,7 @@ impl Simulation {
                 target_rx,
                 target_ry,
             } => {
-                if target_rx
-                    >= cell_grid(
-                        self.playfield_bounds(),
-                        self.playfield_size_height(),
-                        self.resolved_terrain.as_ref(),
-                    )
-                    .side()
-                    || target_ry
-                        >= cell_grid(
-                            self.playfield_bounds(),
-                            self.playfield_size_height(),
-                            self.resolved_terrain.as_ref(),
-                        )
-                        .side()
-                {
+                if target_rx >= self.cell_grid().side() || target_ry >= self.cell_grid().side() {
                     return None;
                 }
                 return SpecialPlaceRecord {
@@ -295,12 +280,7 @@ impl Simulation {
             _ => return None,
         };
         // As for SpecialPlace above, a target lies in this map's cell array.
-        let side = cell_grid(
-            self.playfield_bounds(),
-            self.playfield_size_height(),
-            self.resolved_terrain.as_ref(),
-        )
-        .side();
+        let side = self.cell_grid().side();
         if action != PaidSuperAction::Cancel && (cell.0 >= side || cell.1 >= side) {
             return None;
         }
@@ -316,67 +296,6 @@ impl Simulation {
         .encode()
     }
 
-    /// The semantic house command a player's production, placement or
-    /// superweapon record stands for, as a Wasm module's `Commanded`,
-    /// `OrderRefused` and `CommandAllowed` describe it
-    /// (`sim::ext_modules::orders`); `None` for other records. It reads the
-    /// record as [`Self::apply_production_record`] and
-    /// [`Self::superweapon_command_from_record`] do and decides nothing.
-    pub(crate) fn house_record_command(
-        &self,
-        record: &CommandRecord,
-        rules: &RuleSet,
-    ) -> Option<Command> {
-        if let Some((_, command)) = self.superweapon_command_from_record(record, rules) {
-            return Some(command);
-        }
-        let (_, record) = self.house_command_record(record)?;
-        let record = record.as_ref();
-        let type_of = |selection: production::ProductionSelection| {
-            self.interner.get(&selection.object_type(rules)?.id)
-        };
-        if let Some(event) = ProductionRecord::decode(record) {
-            let selection = production::ProductionSelection {
-                rtti: event.rtti,
-                type_index: event.type_index,
-                naval: event.naval != 0,
-            };
-            return Some(match event.event {
-                ProductionEvent::Produce => Command::QueueProduction {
-                    type_id: type_of(selection)?,
-                },
-                ProductionEvent::Suspend => Command::SuspendProduction {
-                    category: selection.category(rules)?,
-                },
-                ProductionEvent::Abandon | ProductionEvent::AbandonAll => {
-                    Command::CancelProductionByType {
-                        type_id: type_of(selection)?,
-                        all: event.event == ProductionEvent::AbandonAll,
-                    }
-                }
-            });
-        }
-        let event = PlaceRecord::decode(record)?;
-        let selection = production::ProductionSelection {
-            rtti: event.rtti,
-            type_index: event.type_index,
-            naval: event.naval != 0,
-        };
-        // An empty cell or (-1, -1) takes the producer-exit arm, as
-        // `production::place_production_with_overlays` decides.
-        Some(if matches!((event.x, event.y), (0, 0) | (-1, -1)) {
-            Command::PlaceProducedMobile {
-                category: selection.category(rules)?,
-            }
-        } else {
-            Command::PlaceReadyBuilding {
-                type_id: type_of(selection)?,
-                rx: u16::try_from(event.x).ok()?,
-                ry: u16::try_from(event.y).ok()?,
-            }
-        })
-    }
-
     pub(in crate::sim::world) fn superweapon_command_from_record(
         &self,
         record: &CommandRecord,
@@ -389,20 +308,8 @@ impl Simulation {
                 .get(rules.super_weapon_order.get(usize::try_from(index).ok()?)?)
         };
         if let Some(event) = SpecialPlaceRecord::decode(record) {
-            if !(0..cell_grid(
-                self.playfield_bounds(),
-                self.playfield_size_height(),
-                self.resolved_terrain.as_ref(),
-            )
-            .side() as i16)
-                .contains(&event.cell.0)
-                || !(0..cell_grid(
-                    self.playfield_bounds(),
-                    self.playfield_size_height(),
-                    self.resolved_terrain.as_ref(),
-                )
-                .side() as i16)
-                    .contains(&event.cell.1)
+            if !(0..self.cell_grid().side() as i16).contains(&event.cell.0)
+                || !(0..self.cell_grid().side() as i16).contains(&event.cell.1)
             {
                 return None;
             }
@@ -416,12 +323,7 @@ impl Simulation {
             ));
         }
         let event = PaidSuperRecord::decode(record)?;
-        let side = cell_grid(
-            self.playfield_bounds(),
-            self.playfield_size_height(),
-            self.resolved_terrain.as_ref(),
-        )
-        .side() as i16;
+        let side = self.cell_grid().side() as i16;
         if event.action != PaidSuperAction::Cancel
             && (!(0..side).contains(&event.cell.0) || !(0..side).contains(&event.cell.1))
         {
@@ -613,17 +515,8 @@ impl Simulation {
         }
         let ordinary =
             self.local_techno_controllable(id, rules) && self.local_techno_is_active(id, rules);
-        let mut miner = actor.category() == EntityCategory::Unit
+        let miner = actor.category() == EntityCategory::Unit
             && (actor.slave_manager.is_some() || actor.is_harvester());
-        // NPATCH (NPExt bug-fix changelog item 10, issue #2955): the native
-        // Guard730D60 miner fallback carries no ownership test, and the
-        // MEGAMISSION executor (Queue 0x004C73B9) rechecks neither owner nor
-        // friendship, so a foreign harvester caught in the selection is
-        // retasked onto area guard and stalls. Under NPatch the fallback also
-        // demands the issuing house's control, like the ordinary arm.
-        if rules.npatch_fixes() && miner && !player_can_order_actor {
-            miner = false;
-        }
         if !ordinary && !miner {
             return None;
         }
@@ -901,29 +794,6 @@ impl Simulation {
         house_index: i32,
     ) -> Option<CommandRecord> {
         self.encode_int_event(command_owner, crate::sim::command::ALLY_OPCODE, house_index)
-    }
-
-    /// VERA extension: a Wasm client module's message (RFC 0001 section
-    /// 10) from `command_owner`'s sender, for the simulation module of
-    /// `source` (0 mod, 1 map). `None` for a house this process does not
-    /// send for, an unknown source or a message over
-    /// [`crate::sim::command::MODULE_MESSAGE_BYTES`].
-    pub fn encode_module_message_record(
-        &self,
-        command_owner: InternedId,
-        source: u8,
-        data: &[u8],
-    ) -> Option<CommandRecord> {
-        if !self.houses.contains_key(&command_owner) {
-            return None;
-        }
-        crate::sim::command::ModuleMessageRecord {
-            house_id: self.command_sender(command_owner)?,
-            frame: self.session.binary_frame() as i32,
-            source,
-            data: data.to_vec(),
-        }
-        .encode()
     }
 
     /// `EventClass(house, type, value)` (`0x004C6720`): a header event
@@ -1302,16 +1172,6 @@ impl Simulation {
 
         if record.opcode() == crate::sim::command::DESTRUCT_OPCODE {
             return envelope(Command::Destruct);
-        }
-
-        // VERA 0x34: a Wasm client module's message; its sender is the
-        // header's (RFC 0001 section 10).
-        if record.opcode() == crate::sim::command::VERA_MODULE_MESSAGE_OPCODE {
-            let typed = crate::sim::command::ModuleMessageRecord::decode(record)?;
-            return envelope(Command::ModuleMessage {
-                source: typed.source,
-                data: typed.data,
-            });
         }
 
         // Native opcode 0x0D (EventClass::Execute type-13 @ 0x004C794B): the
