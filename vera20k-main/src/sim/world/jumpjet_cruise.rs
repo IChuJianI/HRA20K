@@ -22,6 +22,7 @@ use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::locomotor_type::LocomotorKind;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::cell_rect::cell_passability_map;
 use crate::sim::components::DriveCoord;
 use crate::sim::movement::air_movement::AirMovementTickStats;
 use crate::sim::movement::ground_pose::{
@@ -36,6 +37,7 @@ use crate::sim::movement::jumpjet_movement::jumpjet_flight::{
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::occupancy::RawCellKey;
 use crate::sim::world::FrameEffects;
+use crate::sim::world::sim_map_services::map_size_diamond;
 use crate::util::lepton::{ground_height_leptons, lepton_to_cell_packed};
 use crate::util::retail_trig::TrigTable;
 
@@ -97,6 +99,9 @@ impl CruiseHost<'_> {
 }
 
 impl JumpjetFlightHost for CruiseHost<'_> {
+    fn speed_factor(&self) -> f64 {
+        self.owner().module_speed_factor()
+    }
     fn binary_frame(&self) -> u32 {
         self.frame
     }
@@ -179,6 +184,7 @@ impl JumpjetFlightHost for CruiseHost<'_> {
                 self.stable_id,
                 self.rules,
                 Some(self.rules.overlay_registry()),
+                true,
             );
         }
         foot_set_location(
@@ -374,7 +380,9 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         crate::sim::movement::turret::facing_toward_target(
             owner,
             &owner.attack_target.target()?,
-            self.sim,
+            &self.sim.substrate.entities,
+            &self.sim.terrain_objects,
+            self.sim.resolved_terrain.as_ref(),
         )
     }
     fn cell_of(&self, xy: [i32; 2]) -> (i16, i16) {
@@ -627,7 +635,11 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         self.owner().crash.is_crashing()
     }
     fn in_bounds(&self, cell: (i16, i16)) -> bool {
-        self.sim.map_size_diamond().is_some_and(|(width, height)| {
+        map_size_diamond(
+            self.sim.playfield_bounds(),
+            self.sim.playfield_size_height(),
+        )
+        .is_some_and(|(width, height)| {
             crate::map::playfield::size_diamond_contains(width, height, cell)
         })
     }
@@ -713,7 +725,12 @@ impl JumpjetFlightHost for CruiseHost<'_> {
                     level: None,
                     is_bridge: true,
                 },
-                &self.sim.cell_passability_map(),
+                &cell_passability_map(
+                    &self.sim.substrate.raw_cell_occupation,
+                    self.sim.zone_grid.as_ref(),
+                    self.sim.resolved_terrain.as_ref(),
+                    self.sim.overlay_grid.as_ref(),
+                ),
             )
             .admits()
         })
@@ -994,14 +1011,14 @@ mod tests {
         super::super::lifecycle_tests::install_common_raw_terrain(&mut sim, 24, 16, 0, None);
         // A playfield holding the corpus corridor (x 6..20, y 9..11), for the
         // orders' searches and `In_Bounds`.
-        sim.playfield_bounds = Some(crate::sim::cell_rect::PlayfieldBounds {
+        *sim.playfield_bounds = Some(crate::sim::cell_rect::PlayfieldBounds {
             base: 12,
             off_fc: 0,
             off_100: 0,
             off_104: 16,
             off_108: 16,
         });
-        sim.playfield_size_height = Some(16);
+        *sim.playfield_size_height = Some(16);
         {
             let cell = sim
                 .resolved_terrain
@@ -1048,7 +1065,7 @@ mod tests {
         }
         entity.locomotor = Some(locomotor);
         sim.substrate.entities.insert(entity);
-        sim.interner = crate::sim::intern::test_interner();
+        *sim.interner = crate::sim::intern::test_interner();
         Simulation::set_object_height_unmarked(&mut sim.substrate, &sim.resolved_terrain, 1, 500);
         sim
     }
@@ -1080,7 +1097,7 @@ mod tests {
         let mut sim = hovering_jumpjet(0x40);
         let rules = crate::sim::crates::tests::crate_ruleset("");
         let registry = rules.overlay_registry();
-        sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(24, 16));
+        *sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(24, 16));
         let wood = registry.id_for_name("WOOD").unwrap();
         sim.overlay_grid
             .as_mut()
@@ -1138,7 +1155,7 @@ mod tests {
     #[test]
     fn a_jumpjet_touches_down_at_the_fixed_deck_above_a_depression() {
         let (mut sim, rules) = touchdown_crate_fixture();
-        sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(24, 16));
+        *sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(24, 16));
         let terrain = sim.resolved_terrain.as_mut().unwrap();
         let cell = terrain.native_cell_identity((10, 10));
         terrain
@@ -1824,7 +1841,7 @@ mod tests {
             let mut sim = hovering_jumpjet(0x40);
             // The owner's type is read through the world's interner once
             // rules are present.
-            sim.interner = crate::sim::intern::test_interner();
+            *sim.interner = crate::sim::intern::test_interner();
             {
                 let entity = sim.substrate.entities.get_mut(1).expect("jumpjet");
                 let runtime = entity

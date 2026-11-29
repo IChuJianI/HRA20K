@@ -6,8 +6,11 @@ use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::map::resolved_terrain::{AllocatedCellOrder, ROW_NEIGHBORS};
 use crate::rules::ruleset::RuleSet;
+use crate::sim::cell_kernel::nearest_cell_object;
 use crate::sim::intern::InternedId;
 use crate::sim::vision::FogState;
+use crate::sim::world::sim_house_ownership::owner_is_human;
+use crate::sim::world::sim_map_services::map_size_diamond;
 use crate::sim::{pathfinding::PathGrid, vision};
 
 /// The clients on which `HouseClass::IsHumanPlayer @ 0x0050B6F0` passes for
@@ -455,8 +458,7 @@ impl Simulation {
         mut context: UninitContext<'_>,
         notify: &mut dyn FnMut(&mut Self, vision::MapCellNotification, &mut UninitContext<'_>),
     ) {
-        let order = self
-            .map_size_diamond()
+        let order = map_size_diamond(self.playfield_bounds(), self.playfield_size_height())
             .filter(|_| !vision::visit_every_cell())
             .and_then(|(width, _)| {
                 let terrain = context.terrain().or(self.resolved_terrain.as_ref())?;
@@ -589,11 +591,11 @@ impl Simulation {
                 self.restamp_edge_dummy(viewer, order, notified, rank, context.reborrow());
             }
             let cursor = order.cursor_after(rank);
-            self.native_allocated_cell_cursor = Some(cursor);
+            *self.native_allocated_cell_cursor = Some(cursor);
             let mark = self.fog.edge_cells_listed(viewer, refresh);
             notify(self, change, &mut context);
             notified = Some(rank);
-            if self.native_allocated_cell_cursor != Some(cursor) {
+            if *self.native_allocated_cell_cursor != Some(cursor) {
                 // A nested walk moved the shared cursor: the complete walk
                 // goes on from there, and the cells it may skip wait for
                 // the next update.
@@ -619,7 +621,7 @@ impl Simulation {
         if refresh && let Some(last) = order.len().checked_sub(1) {
             self.restamp_edge_dummy(viewer, order, notified, last, context);
         }
-        self.native_allocated_cell_cursor = Some(order.end());
+        *self.native_allocated_cell_cursor = Some(order.end());
     }
 
     /// Leave the canonical Dummy as the complete refresh walk's lookups leave
@@ -756,7 +758,7 @@ impl Simulation {
         }
         let rules = context.rules();
         let (Some(waypoint), Some(bounds)) =
-            (self.session.waypoint_cell(index), self.playfield_bounds)
+            (self.session.waypoint_cell(index), *self.playfield_bounds)
         else {
             return false;
         };
@@ -779,8 +781,8 @@ impl Simulation {
             };
             zone
         };
-        self.native_local_cell_cursor = Some(NativeLocalCellCursor::reset(bounds));
-        let mut height_source = self.path_grid.clone();
+        *self.native_local_cell_cursor = Some(NativeLocalCellCursor::reset(bounds));
+        let mut height_source = (*self.path_grid).clone();
         let mut height_grid = self.sight_height_grid(&self.sight_reveal_config(rules));
         loop {
             // No borrow/cursor snapshot spans a reveal callback. A nested18
@@ -788,7 +790,7 @@ impl Simulation {
             let identity = {
                 let (Some(terrain), Some(bounds), Some(cursor)) = (
                     context.terrain().or(self.resolved_terrain.as_ref()),
-                    self.playfield_bounds,
+                    *self.playfield_bounds,
                     self.native_local_cell_cursor.as_mut(),
                 ) else {
                     return false;
@@ -851,14 +853,14 @@ impl Simulation {
                 // change. Reuse its snapshot across small radius2 passes;
                 // a synchronous discovery callback can republish it, so
                 // invalidate before the very next pass, not just next tick.
-                let same_heights = match (&height_source, &self.path_grid) {
+                let same_heights = match (&height_source, &*self.path_grid) {
                     (Some(before), Some(current)) => std::sync::Arc::ptr_eq(before, current),
                     (None, None) => true,
                     _ => false,
                 };
                 if !same_heights {
                     height_grid = self.sight_height_grid(&config);
-                    height_source = self.path_grid.clone();
+                    height_source = (*self.path_grid).clone();
                 }
                 for &viewer in active_viewers {
                     let _ = self.reveal_area(
@@ -1143,7 +1145,9 @@ impl Simulation {
                     trace.discovery_queries.insert(candidate);
                 }
             });
-            if let Some(id) = self.nearest_cell_object(
+            if let Some(id) = nearest_cell_object(
+                &self.substrate.occupancy,
+                &self.substrate.entities,
                 candidate,
                 crate::sim::movement::locomotor::MovementLayer::Ground,
                 None,
@@ -1235,7 +1239,7 @@ impl Simulation {
             .terrain()
             .or(self.resolved_terrain.as_ref())
             .is_none()
-            || self.map_size_diamond().is_none()
+            || map_size_diamond(self.playfield_bounds(), self.playfield_size_height()).is_none()
         {
             return false;
         }
@@ -1290,10 +1294,12 @@ impl Simulation {
     }
 
     pub(super) fn reset_allocated_map_cell_cursor(&mut self) -> bool {
-        let Some((width, _)) = self.map_size_diamond() else {
+        let Some((width, _)) =
+            map_size_diamond(self.playfield_bounds(), self.playfield_size_height())
+        else {
             return false;
         };
-        self.native_allocated_cell_cursor =
+        *self.native_allocated_cell_cursor =
             Some(crate::map::resolved_terrain::NativeAllocatedCellCursor::reset(width));
         true
     }
@@ -1304,7 +1310,7 @@ impl Simulation {
         &mut self,
         context: &UninitContext<'_>,
     ) -> Option<(u16, u16)> {
-        let (width, _) = self.map_size_diamond()?;
+        let (width, _) = map_size_diamond(self.playfield_bounds(), self.playfield_size_height())?;
         let terrain = context.terrain().or(self.resolved_terrain.as_ref())?;
         let identity = self
             .native_allocated_cell_cursor
@@ -1465,7 +1471,8 @@ impl Simulation {
     /// Tags. AbstractFlags14/1 admits every GameEntity, with no Alive90 gate.
     pub(crate) fn grow_shroud(&mut self, mut context: UninitContext<'_>) {
         let viewers = self.represented_player_maps();
-        if let Some(size) = self.map_size_diamond() {
+        if let Some(size) = map_size_diamond(self.playfield_bounds(), self.playfield_size_height())
+        {
             let cells = context
                 .terrain()
                 .or(self.resolved_terrain.as_ref())
@@ -1625,7 +1632,9 @@ impl Simulation {
             .order()
             .iter()
             .copied()
-            .filter(|house| Some(*house) == current || self.owner_is_human(*house))
+            .filter(|house| {
+                Some(*house) == current || owner_is_human(&self.session, &self.houses, *house)
+            })
             .collect();
         if let Some(current) = current
             && !viewers.contains(&current)
@@ -1642,18 +1651,15 @@ impl Simulation {
     /// (`0x0050B716`) passes only on `house`'s own. Mode zero reads `house`'s
     /// human and PlayerControl flags (`+0x1EC`, `+0x1ED`), so a campaign
     /// PlayerControl house passes on the player's client too.
-    pub(crate) fn human_player_clients(&self, house: InternedId) -> Vec<InternedId> {
-        self.human_player_client_set(house).to_vec()
-    }
-
-    /// [`Self::human_player_clients`] without the extra copy of the client
-    /// list (inside the object pass the list is the pass's own, so nothing is
-    /// copied): a shot's RevealOnFire asks it per shot at a human player's
-    /// object.
+    ///
+    /// The answer owns no copy of the client list (inside the object pass the
+    /// list is the pass's own), so a caller may reveal through `&mut self`
+    /// while it walks it: a shot's RevealOnFire asks it per shot at a human
+    /// player's object.
     pub(crate) fn human_player_client_set(&self, house: InternedId) -> HumanPlayerClients {
         let control = super::ControlProjection::for_native_view(&self.session, &self.houses);
         if control.uses_player_pointer() {
-            if self.owner_is_human(house) {
+            if owner_is_human(&self.session, &self.houses, house) {
                 HumanPlayerClients::Own(house)
             } else {
                 HumanPlayerClients::None
@@ -1665,6 +1671,9 @@ impl Simulation {
         }
     }
 
+    /// An owned list: it is built, not stored (offline, the current house
+    /// moved first), and its callers reveal through `&mut self` while they
+    /// walk it. [`Self::any_fog_client`] asks it without building it.
     fn fog_clients_current_first(&self) -> Vec<crate::sim::intern::InternedId> {
         if self.session.execution_topology().is_lockstep() {
             return self.represented_player_maps();
@@ -1675,6 +1684,16 @@ impl Simulation {
             clients.insert(0, current);
         }
         clients
+    }
+
+    /// Whether `admits` holds for one of [`Self::fog_clients_current_first`].
+    fn any_fog_client(&self, mut admits: impl FnMut(&InternedId) -> bool) -> bool {
+        if self.session.execution_topology().is_lockstep() {
+            return self
+                .each_represented_player_map()
+                .any(|house| admits(&house));
+        }
+        self.offline_player_map().iter().any(&mut admits) || self.fog_viewers().iter().any(admits)
     }
 
     /// RegrowFogAtCell4ACC50, with an explicit DFS stack preserving its
@@ -1691,7 +1710,7 @@ impl Simulation {
         mut context: UninitContext<'_>,
     ) {
         let in_bounds = |cell: (u16, u16)| {
-            self.map_size_diamond().map_or(
+            map_size_diamond(self.playfield_bounds(), self.playfield_size_height()).map_or(
                 cell.0 < self.fog.width() && cell.1 < self.fog.height(),
                 |(w, h)| {
                     crate::map::playfield::size_diamond_contains(
@@ -1736,16 +1755,17 @@ impl Simulation {
                 self.fog
                     .refresh_regrown_fog_neighbor(viewer, next, cells.as_ref())
             };
-            let in_bounds = self.map_size_diamond().map_or(
-                next.0 < self.fog.width() && next.1 < self.fog.height(),
-                |(w, h)| {
-                    crate::map::playfield::size_diamond_contains(
-                        w,
-                        h,
-                        (next.0 as i16, next.1 as i16),
-                    )
-                },
-            );
+            let in_bounds = map_size_diamond(self.playfield_bounds(), self.playfield_size_height())
+                .map_or(
+                    next.0 < self.fog.width() && next.1 < self.fog.height(),
+                    |(w, h)| {
+                        crate::map::playfield::size_diamond_contains(
+                            w,
+                            h,
+                            (next.0 as i16, next.1 as i16),
+                        )
+                    },
+                );
             if recurse && in_bounds {
                 stack.push((next, 0, begin(self, next)));
             }
@@ -2711,7 +2731,7 @@ impl Simulation {
             .map(|(&owner, _)| owner);
         vision::VisionConfig::new(
             rules,
-            self.map_size_diamond(),
+            map_size_diamond(self.playfield_bounds(), self.playfield_size_height()),
             self.playfield_bounds.is_some(),
             passive_owners,
         )
@@ -2850,10 +2870,7 @@ impl Simulation {
             };
             // A map that hears cell notifications hands them to receivers
             // beyond the maps: walk every map with it.
-            if quiet
-                && paranoid.unsettled.is_some()
-                && !self.fog_clients_current_first().iter().any(walked)
-            {
+            if quiet && paranoid.unsettled.is_some() && !self.any_fog_client(walked) {
                 let maps: Vec<_> = self.houses.order().iter().copied().filter(walked).collect();
                 walks.journaled = !maps.is_empty();
                 walks.maps = Some(maps);

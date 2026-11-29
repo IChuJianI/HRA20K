@@ -79,6 +79,8 @@ pub use departure::{
     DepartureRoute, depart_cargo_head, exit_cell_position, reveal_unloaded_passenger,
 };
 
+use vera20k_wasm_ext::triggers::{EVENT_PASSENGER_ADDED, EVENT_TRANSPORT_ENTERED};
+
 use crate::map::entities::EntityCategory;
 use crate::rules::object_type::ObjectType;
 use crate::rules::ruleset::RuleSet;
@@ -88,6 +90,7 @@ use crate::sim::intern::{InternedId, StringInterner};
 use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::world::ObjectSubstrate;
+use crate::sim::world::entity_object_type;
 use crate::sim::world::{ConcealOutcome, FrameEffects, SimSoundEvent, Simulation, UninitContext};
 
 /// The cargo hold of a type that holds passengers: CargoClass `Passengers`
@@ -478,14 +481,18 @@ impl Simulation {
     /// TechnoClass::ClearAllInOpenTransport @ 0x007104C0: clear only each
     /// Cargo member's +82 byte; do not detach +11C or pop its cargo link.
     pub(crate) fn clear_all_in_open_transport(&mut self, transport_id: u64) {
-        let passengers = self
-            .substrate
-            .entities
-            .get(transport_id)
-            .and_then(|transport| transport.passenger_role().cargo())
-            .map(|cargo| cargo.passengers().to_vec())
-            .unwrap_or_default();
-        for id in passengers {
+        // Each write is the passenger's own link, never the transport's
+        // cargo, so the walk reads the list in place.
+        for index in 0.. {
+            let Some(id) = self
+                .substrate
+                .entities
+                .get(transport_id)
+                .and_then(|transport| transport.passenger_role().cargo())
+                .and_then(|cargo| cargo.passengers().get(index).copied())
+            else {
+                break;
+            };
             if let Some(passenger) = self.substrate.entities.get_mut(id)
                 && let Some(link) = passenger.passenger_role().carrier_link()
             {
@@ -531,8 +538,7 @@ impl Simulation {
         let rules = context.rules();
         if voices
             && let Some(transport) = self.substrate.entities.get(carrier)
-            && let Some(sound_id) = self
-                .entity_object_type(transport, rules)
+            && let Some(sound_id) = entity_object_type(&self.interner, transport, rules)
                 .and_then(|object| object.enter_transport_sound.as_deref())
         {
             let coordinate =
@@ -551,8 +557,7 @@ impl Simulation {
             .is_some_and(|transport| {
                 transport.category().is_foot()
                     && transport.passenger_role().passenger_count() == 1
-                    && self
-                        .entity_object_type(transport, rules)
+                    && entity_object_type(&self.interner, transport, rules)
                         .is_some_and(|object| object.gunner)
             })
         {
@@ -566,6 +571,13 @@ impl Simulation {
                 carrier,
                 head,
             );
+        }
+        // Wasm module `TransportEntered` and `PassengerAdded` (RFC 0001
+        // appendix 4.3), after the entry completed.
+        if self.trigger_runtime.module_listens(EVENT_TRANSPORT_ENTERED)
+            || self.trigger_runtime.module_listens(EVENT_PASSENGER_ADDED)
+        {
+            self.raise_module_passengers_added(rules, context.effects(), carrier, head_first);
         }
         true
     }
@@ -1131,7 +1143,14 @@ pub fn can_dock_occupier_garrison(
         if occupants.count() as u32 == building_obj.max_number_occupants {
             return false;
         }
-        if red_health {
+        // NPATCH (NPExt bug-fix changelog item 34, issue #2966):
+        // CanBeOccupiedBy @ 0x00457CE0 refuses a building at or below red
+        // health (`IsRedHP @ 0x005F5CD0`, called at `0x00457D8F`) with no
+        // owner exemption, so infantry released from a bunker their own house
+        // let drop to red could never re-enter it. Under NPatch the
+        // building's own house is exempt; every other house keeps the
+        // refusal.
+        if red_health && !(rules.npatch_fixes() && same_owner) {
             return false;
         }
         // `0x00457D98`: `TechnoClass::IsMindControlled`.
@@ -1563,6 +1582,9 @@ pub fn add_garrison_occupant(
         sim.ares_occupier_entered(building_id, owner, rules, registry, effects);
     }
     sim.refresh_spatial_threat(building_id, rules, None);
+    // Wasm module `TransportEntered` and `PassengerAdded` in their garrison
+    // form (RFC 0001 appendix 4.3, `value2` 1).
+    sim.raise_module_garrison_entered(rules, effects, building_id, pax_id, count);
     if count == 1 {
         let type_id = sim
             .substrate
@@ -1669,8 +1691,7 @@ impl Simulation {
         }
         if passenger.is_some()
             && let Some(transport) = self.substrate.entities.get(transport_id)
-            && let Some(sound_id) = self
-                .entity_object_type(transport, rules)
+            && let Some(sound_id) = entity_object_type(&self.interner, transport, rules)
                 .and_then(|kind| kind.leave_transport_sound.as_deref())
         {
             self.sound_events
@@ -1692,8 +1713,7 @@ impl Simulation {
                     .passenger_role()
                     .cargo()
                     .is_some_and(|cargo| cargo.is_empty())
-                    && self
-                        .entity_object_type(entity, rules)
+                    && entity_object_type(&self.interner, entity, rules)
                         .is_some_and(|kind| kind.gunner)
             })
         {

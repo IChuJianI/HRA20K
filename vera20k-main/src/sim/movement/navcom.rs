@@ -8,7 +8,9 @@ use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::locomotor_type::LocomotorKind;
 use crate::sim::components::{DriveCoord, NavTargetRef};
 use crate::sim::entity_store::EntityStore;
-use crate::sim::game_entity::GameEntity;
+use crate::sim::game_entity::{GameEntity, NameNote};
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::voxel_anim::VoxelAnimStore;
 use crate::sim::world::FrameEffects;
 #[cfg(test)]
 use crate::util::fixed_math::SimFixed;
@@ -176,7 +178,7 @@ impl NavigationState {
     /// (`0x004D94C7`), NavCom stored (`0x004D9510`, `0x004D96BC`), and an owed
     /// class-setter call ([`Self::pending_destination_setter`]) settled by the
     /// setter it stood for.
-    pub(crate) fn publish_nav_com(&mut self, nav_com: Option<NavTargetRef>) {
+    pub(crate) fn publish_nav_com(&mut self, nav_com: Option<NavTargetRef>, _: NameNote) {
         self.nav_com_aux = None;
         self.nav_com = nav_com;
         self.pending_destination_setter = false;
@@ -213,7 +215,7 @@ impl NavigationState {
     /// locomotor's Move_To (Jumpjet's reached cell `0x0054B44B`, Teleport's
     /// NULL when it refuses `0x00718213`) and UnitClass::PerCellProcess's dock
     /// restore (`0x0073A4E9`).
-    pub(crate) fn store_nav_com(&mut self, nav_com: Option<NavTargetRef>) {
+    pub(crate) fn store_nav_com(&mut self, nav_com: Option<NavTargetRef>, _: NameNote) {
         self.nav_com = nav_com;
     }
 
@@ -233,7 +235,7 @@ impl NavigationState {
     /// A fixture's NavCom.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_nav_com_for_test(&mut self, nav_com: Option<NavTargetRef>) {
-        self.nav_com = nav_com;
+        self.store_nav_com(nav_com, NameNote::fixture());
     }
 
     /// A fixture's NavComAux.
@@ -245,6 +247,7 @@ impl NavigationState {
     /// A fixture's SuspendedNavCom.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_suspended_nav_com_for_test(&mut self, suspended_nav_com: Option<NavTargetRef>) {
+        NameNote::fixture();
         self.suspended_nav_com = suspended_nav_com;
     }
 
@@ -256,6 +259,7 @@ impl NavigationState {
     /// A fixture's NavQueue.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_nav_queue_for_test(&mut self, nav_queue: Vec<NavTargetRef>) {
+        NameNote::fixture();
         self.nav_queue = nav_queue;
     }
 
@@ -266,7 +270,7 @@ impl NavigationState {
 
     /// Insert at the NavQueue's front (`DynamicVectorClass` growth then a
     /// `memmove` up and a store at index 0, `0x0074231E..0x00742374`).
-    pub(crate) fn push_nav_queue_front(&mut self, target: NavTargetRef) {
+    pub(crate) fn push_nav_queue_front(&mut self, target: NavTargetRef, _: NameNote) {
         self.nav_queue.insert(0, target);
     }
 
@@ -277,14 +281,14 @@ impl NavigationState {
 
     /// Unit7447B0 appends route posts, then returns the first through the
     /// same queue owner. Entries retain their native order and duplicates.
-    pub(crate) fn append_nav_queue(&mut self, target: NavTargetRef) {
+    pub(crate) fn append_nav_queue(&mut self, target: NavTargetRef, _: NameNote) {
         self.nav_queue.push(target);
     }
 
     /// Append to a fixture's NavQueue.
     #[cfg(any(test, feature = "test-support"))]
     pub fn push_nav_queue_for_test(&mut self, target: NavTargetRef) {
-        self.append_nav_queue(target);
+        self.append_nav_queue(target, NameNote::fixture());
     }
 
     /// Keep only the NavQueue entries `keep` accepts.
@@ -304,7 +308,7 @@ impl NavigationState {
 
     /// Unit741F40..741FB6 prepends a moving Drive's next destination without
     /// Queue_Navigation_List's self-reference or empty-list loop rewrites.
-    pub(crate) fn prepend_nav_list(&mut self, target: NavTargetRef) {
+    pub(crate) fn prepend_nav_list(&mut self, target: NavTargetRef, _: NameNote) {
         self.nav_list.insert(0, target);
     }
 
@@ -312,7 +316,7 @@ impl NavigationState {
     /// Foot naming itself on a list that has entries makes it loop instead
     /// of being appended; a target appended to an empty list first clears
     /// the loop.
-    pub(crate) fn queue_nav_list(&mut self, target: NavTargetRef, names_self: bool) {
+    pub(crate) fn queue_nav_list(&mut self, target: NavTargetRef, names_self: bool, _: NameNote) {
         if names_self && !self.nav_list.is_empty() {
             self.nav_list_loops = true;
             return;
@@ -327,7 +331,7 @@ impl NavigationState {
     /// inlined at `0x004DA068..0x004DA094`), whatever the send left there,
     /// and a looping list appends `head` again (`0x004A7FE0`, inlined at
     /// `0x004DA096..0x004DA0D8`).
-    pub(crate) fn rotate_nav_list(&mut self, head: NavTargetRef) {
+    pub(crate) fn rotate_nav_list(&mut self, head: NavTargetRef, _: NameNote) {
         if !self.nav_list.is_empty() {
             self.nav_list.remove(0);
         }
@@ -350,6 +354,7 @@ impl NavigationState {
     /// A fixture's navigation list and loop flag.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_nav_list_for_test(&mut self, nav_list: Vec<NavTargetRef>, loops: bool) {
+        NameNote::fixture();
         self.nav_list = nav_list;
         self.nav_list_loops = loops;
     }
@@ -658,7 +663,9 @@ pub(crate) fn building_dock_coordinate(
 pub(crate) fn nav_target_coordinate(
     target: NavTargetRef,
     requester: Option<u64>,
-    world: &crate::sim::world::Simulation,
+    entity_store: &EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    terrain_objects: &TerrainObjectStore,
     terrain: Option<&ResolvedTerrainGrid>,
     rules: Option<(
         &crate::rules::ruleset::RuleSet,
@@ -677,14 +684,16 @@ pub(crate) fn nav_target_coordinate(
         }
         NavTargetRef::Object { id } => id,
     };
-    let entities = &world.substrate.entities;
+    let entities = entity_store;
     let Some(entity) = entities.get(id) else {
         // Terrain7F522C+4C is Object4104F0, which forwards virtual+48;
         // the requester does not alter its retained coordinate.
         let cells = terrain.map(crate::map::resolved_terrain::NativeCellQuery::canonical);
         return super::ground_pose::target_get_coords(
             crate::sim::combat::TargetKind::Entity(id),
-            world,
+            entity_store,
+            voxel_anims,
+            terrain_objects,
             cells.as_ref(),
         )
         .ok_or_else(|| format!("NavCom coordinate target {id} disappeared"));
@@ -741,14 +750,42 @@ impl crate::sim::world::Simulation {
         requester: Option<u64>,
         rules: &crate::rules::ruleset::RuleSet,
     ) -> Result<DriveCoord, String> {
-        nav_target_coordinate(
+        navigation_target_coordinate(
+            &self.substrate.entities,
+            &self.substrate.voxel_anims,
+            &self.interner,
+            &self.terrain_objects,
+            self.resolved_terrain.as_ref(),
             target,
             requester,
-            self,
-            self.resolved_terrain.as_ref(),
-            Some((rules, &self.interner)),
+            rules,
         )
     }
+}
+
+/// Query the existing virtual+4C navigation owner with the actual requester.
+/// Unlike Object+48, a moving Foot can return its retained head or tube exit;
+/// Buildings retain their requester/type-dependent coordinate policy.
+/// Radar6567F4 passes a null requester before its own signed cell clamp.
+pub fn navigation_target_coordinate(
+    entities: &EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    interner: &crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    terrain: Option<&ResolvedTerrainGrid>,
+    target: NavTargetRef,
+    requester: Option<u64>,
+    rules: &crate::rules::ruleset::RuleSet,
+) -> Result<DriveCoord, String> {
+    nav_target_coordinate(
+        target,
+        requester,
+        entities,
+        voxel_anims,
+        terrain_objects,
+        terrain,
+        Some((rules, interner)),
+    )
 }
 
 /// Cell callers of the shared non-null destination owner. Object callers
@@ -828,13 +865,15 @@ pub(crate) fn set_destination_internal_coord(
 /// system link (`0x004D954B`). The Foot+0x6AC skip (4D9607) stops after this,
 /// and a Teleport owner's Move_To is dispatched by the Unit setter.
 pub(crate) fn publish_nav_com(entity: &mut GameEntity, target: NavTargetRef) {
-    entity.navigation.publish_nav_com(Some(target));
+    let note = entity.note_names();
+    entity.navigation.publish_nav_com(Some(target), note);
     entity.release_fire_particle_system();
 }
 
 /// Foot4D94C7/4D9510 NULL reference publication, before locomotor Stop.
 pub(super) fn publish_null_nav_com(entity: &mut GameEntity) {
-    entity.navigation.publish_nav_com(None);
+    let note = entity.note_names();
+    entity.navigation.publish_nav_com(None, note);
 }
 
 fn drive_set_destination(
@@ -1091,7 +1130,8 @@ impl crate::sim::world::Simulation {
             self.locomotor_stop_moving(id, rules, registry, frame_effects)
                 .unwrap_or_else(|cause| panic!("Foot null destination {id}: {cause}"));
             if let Some(entity) = self.substrate.entities.get_mut(id) {
-                entity.navigation.store_nav_com(None);
+                let note = entity.note_names();
+                entity.navigation.store_nav_com(None, note);
             }
         }
         let timing = super::DestinationTiming::from_rules(self.session.binary_frame(), rules);
@@ -1127,7 +1167,8 @@ impl crate::sim::world::Simulation {
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
     ) -> Result<(), String> {
-        if let Some(cars) = self.train_cars_to_stop(id, rules) {
+        if let Some(cars) = train_cars_to_stop(&self.substrate.entities, &self.interner, id, rules)
+        {
             // A car normally has its follower byte set. A change of owner can
             // clear it; that car then stops its own followers before itself.
             // Use explicit frames so a long chain never consumes the call stack.
@@ -1135,7 +1176,8 @@ impl crate::sim::world::Simulation {
             let mut expanded = std::collections::BTreeSet::from([id]);
             while let Some((engine, cars)) = pending.last_mut() {
                 if let Some(car) = cars.next(&self.substrate.entities) {
-                    if let Some(followers) = self.train_cars_to_stop(car, rules)
+                    if let Some(followers) =
+                        train_cars_to_stop(&self.substrate.entities, &self.interner, car, rules)
                         && expanded.insert(car)
                     {
                         pending.push((car, followers));
@@ -1152,26 +1194,29 @@ impl crate::sim::world::Simulation {
             self.stop_active_locomotor(id, rules, registry, frame_effects)
         }
     }
+}
 
-    /// Drive 4AFE0C..4AFE57 / Ship 69F51C..69F567: a nonzero committed
-    /// HeadToCoord, IsTrain and a clear Unit follower byte dispatch a Stop
-    /// through every linked car's currently installed locomotor.
-    fn train_cars_to_stop(
-        &self,
-        id: u64,
-        rules: &crate::rules::ruleset::RuleSet,
-    ) -> Option<TrackFollowers> {
-        let unit = self.substrate.entities.get(id)?;
-        let first = unit.unit_follower()?;
-        if unit.is_unit_follower() || !self.object_type(unit.type_ref(), rules)?.is_train {
-            return None;
-        }
-        let locomotor = unit.locomotor.as_ref()?;
-        let family = TrackFamily::from_kind(locomotor.active_kind())?;
-        let head = locomotor.track_head(family)?;
-        (head.x != 0 || head.y != 0 || head.z != 0).then(|| TrackFollowers::new(id, first))
+/// Drive 4AFE0C..4AFE57 / Ship 69F51C..69F567: a nonzero committed
+/// HeadToCoord, IsTrain and a clear Unit follower byte dispatch a Stop
+/// through every linked car's currently installed locomotor.
+fn train_cars_to_stop(
+    entities: &EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    id: u64,
+    rules: &crate::rules::ruleset::RuleSet,
+) -> Option<TrackFollowers> {
+    let unit = entities.get(id)?;
+    let first = unit.unit_follower()?;
+    if unit.is_unit_follower() || !interner.object_type(unit.type_ref(), rules)?.is_train {
+        return None;
     }
+    let locomotor = unit.locomotor.as_ref()?;
+    let family = TrackFamily::from_kind(locomotor.active_kind())?;
+    let head = locomotor.track_head(family)?;
+    (head.x != 0 || head.y != 0 || head.z != 0).then(|| TrackFollowers::new(id, first))
+}
 
+impl crate::sim::world::Simulation {
     fn stop_active_locomotor(
         &mut self,
         id: u64,

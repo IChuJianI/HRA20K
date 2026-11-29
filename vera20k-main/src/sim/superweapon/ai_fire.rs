@@ -43,6 +43,7 @@ use crate::rules::object_type::{FactoryType, ObjectType};
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::rules::superweapon_type::SuperWeaponKind;
+use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs};
 use crate::sim::game_entity::GameEntity;
 use crate::sim::house_state::{HouseDifficulty, HouseState};
@@ -52,6 +53,7 @@ use crate::sim::occupancy::CellObjectMember;
 use crate::sim::rng::SimRng;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::Simulation;
+use crate::sim::world::cell_objects;
 use crate::util::lepton::lepton_to_cell_packed;
 
 /// The empty cell `0x00A8EF98`, every picker's "no target".
@@ -180,6 +182,11 @@ pub(crate) fn try_fire(
     };
     let human = house.is_controlled_by_human(sim.session.rule_policy());
     if !ares && human {
+        return;
+    }
+    // VERA: a Wasm module that claimed `SuperWeapons` chooses and fires
+    // them by order (RFC 0001 6i, `sim::ext_modules::claims`).
+    if sim.module_claims(owner, vera20k_wasm_ext::DOMAIN_SUPER_WEAPONS) {
         return;
     }
     for name in &rules.super_weapon_order {
@@ -438,20 +445,30 @@ fn extension_target(
         M::DropPod => {
             let zone = sim.scenario_rng.next_range_i32_inclusive(1, 4);
             let seed = sim.house_random_cell_in_zone(owner, zone)?;
-            let cell = sim
-                .nearby_passable_cell(
-                    seed,
-                    NearbyArgs::plain(
-                        PassabilityArgs {
-                            speed_type: SpeedType::Foot,
-                            required_zone_id: None,
-                            movement_zone: MovementZone::Normal,
-                            bridge_aware_zone: false,
-                        },
-                        NearbyFootprint::SINGLE,
-                    ),
-                )
-                .filter(|&cell| cell != (0, 0))?;
+            let cell = nearby_passable_cell(
+                sim.playfield_bounds(),
+                sim.playfield_size_height(),
+                &sim.substrate.occupancy,
+                &sim.substrate.raw_cell_occupation,
+                &sim.substrate.entities,
+                &sim.terrain_objects,
+                sim.zone_grid.as_ref(),
+                sim.path_grid.as_deref(),
+                sim.resolved_terrain.as_ref(),
+                sim.overlay_grid.as_ref(),
+                sim.session.binary_frame(),
+                seed,
+                NearbyArgs::plain(
+                    PassabilityArgs {
+                        speed_type: SpeedType::Foot,
+                        required_zone_id: None,
+                        movement_zone: MovementZone::Normal,
+                        bridge_aware_zone: false,
+                    },
+                    NearbyFootprint::SINGLE,
+                ),
+            )
+            .filter(|&cell| cell != (0, 0))?;
             super::targeting::check_with_data(sim, rules, owner, sw, cell, true, &data)
                 .is_ok()
                 .then_some(cell)
@@ -630,7 +647,7 @@ fn find_best_rally_target(
         .map(|entity| rally_entry(sim, rules, house, Some(enemy), entity, ladder))
         .collect();
     let ares = ladder == RallyLadder::BestRally && rules.ares_form();
-    pick_best_rally_target(&entries, &mut sim.scenario_rng, ares)
+    pick_best_rally_target(&entries, &mut sim.scenario_rng, ares, rules.npatch_fixes())
 }
 
 /// VERA's Tiberian Sun Ion Cannon arm: Firestorm 2.0's House AI picker
@@ -740,7 +757,7 @@ fn ares_spread_target(
             }
         },
         |cell, layer| {
-            sim.cell_objects(cell, layer)
+            cell_objects(&sim.substrate.occupancy, &sim.terrain_objects, cell, layer)
                 .skip_while(|member| genetic && !infantry(member))
                 .take_while(|member| {
                     if genetic {
@@ -901,11 +918,7 @@ fn rally_value(
             Some(FactoryType::UnitType) if !ty.naval => value(&values.war_factory),
             // `Power=` as the reader stores it (`0x00461080..0x0046109A`):
             // the bonus when not negative, else the negated drain.
-            _ if ty.power.max(0)
-                > crate::sim::power_system::native_building_power_drain(ty.power) =>
-            {
-                value(&values.power)
-            }
+            _ if ty.power.max(0) > ty.power_drain() => value(&values.power),
             _ if ty.is_base_defense => value(&values.base_defense),
             _ if ty.is_plug => value(&values.plug),
             _ if ty.is_temple => value(&values.temple),
@@ -972,11 +985,7 @@ fn ion_cannon_value(
         EntityCategory::Structure => match ty.factory_type() {
             Some(FactoryType::BuildingType) => value(&values.con_yard),
             Some(FactoryType::UnitType) => value(&values.war_factory),
-            _ if ty.power.max(0)
-                > crate::sim::power_system::native_building_power_drain(ty.power) =>
-            {
-                value(&values.power)
-            }
+            _ if ty.power.max(0) > ty.power_drain() => value(&values.power),
             _ if ty.is_base_defense => value(&values.base_defense),
             _ if ty.is_plug => value(&values.plug),
             _ if ty.is_temple => value(&values.temple),
@@ -997,15 +1006,22 @@ fn ion_cannon_value(
 /// Scenario draw `RandomRanged(0, picks - 1)` chooses; none is the empty cell.
 /// `ares` is [`RuleSet::ares`] for the BestRally ladder, false for the Ion
 /// Cannon walk.
-fn pick_best_rally_target(entries: &[RallyEntry], rng: &mut SimRng, ares: bool) -> (i16, i16) {
+fn pick_best_rally_target(
+    entries: &[RallyEntry],
+    rng: &mut SimRng,
+    ares: bool,
+    npatch: bool,
+) -> (i16, i16) {
     let mut best = 0i32;
     let mut picks: Vec<(i16, i16)> = Vec::new();
     for entry in entries {
         let mut value = if entry.in_playfield { entry.value } else { 0 };
         // Ares 3.0 HouseClass_PickOffensiveSWTarget 10034C50 (hook
         // 0x0050CFAA, size 0, resuming at 0x0050CFC9) replaces the cloaked
-        // entry's draw: its value becomes 0 and it is no candidate.
-        if ares && entry.cloaked {
+        // entry's draw: its value becomes 0 and it is no candidate. NPATCH
+        // (NPExt bug-fix changelog item 9, issue #2935) does the same, so the
+        // AI super weapon no longer aims at submerged subs or stealth tanks.
+        if (ares || npatch) && entry.cloaked {
             continue;
         }
         if entry.cloaked {
@@ -1058,20 +1074,30 @@ fn ground_rally_point(
         return (cell != NO_CELL).then_some((cell.0 as u16, cell.1 as u16));
     }
     let (x, y) = ground_rally_seed(&sim.houses, owner);
-    let found = sim
-        .nearby_passable_cell(
-            (i32::from(x as i16), i32::from(y as i16)),
-            NearbyArgs::plain(
-                PassabilityArgs {
-                    speed_type: SpeedType::Foot,
-                    required_zone_id: None,
-                    movement_zone: MovementZone::Normal,
-                    bridge_aware_zone: false,
-                },
-                NearbyFootprint::new(5, 5),
-            ),
-        )
-        .unwrap_or((0, 0));
+    let found = nearby_passable_cell(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        &sim.substrate.occupancy,
+        &sim.substrate.raw_cell_occupation,
+        &sim.substrate.entities,
+        &sim.terrain_objects,
+        sim.zone_grid.as_ref(),
+        sim.path_grid.as_deref(),
+        sim.resolved_terrain.as_ref(),
+        sim.overlay_grid.as_ref(),
+        sim.session.binary_frame(),
+        (i32::from(x as i16), i32::from(y as i16)),
+        NearbyArgs::plain(
+            PassabilityArgs {
+                speed_type: SpeedType::Foot,
+                required_zone_id: None,
+                movement_zone: MovementZone::Normal,
+                bridge_aware_zone: false,
+            },
+            NearbyFootprint::new(5, 5),
+        ),
+    )
+    .unwrap_or((0, 0));
     ground_rally_cell(found)
 }
 
@@ -1137,7 +1163,7 @@ fn genetic_mutator_target(
             }
         },
         |cell, layer| {
-            sim.cell_objects(cell, layer)
+            cell_objects(&sim.substrate.occupancy, &sim.terrain_objects, cell, layer)
                 .skip_while(|member| !is_infantry(member))
                 .take_while(is_infantry)
                 .filter(|member| {
@@ -1192,7 +1218,7 @@ fn psychic_dominator_target(
         PSYCHIC_DOMINATOR_SPREAD_BAND,
         |_| MovementLayer::Ground,
         |cell, layer| {
-            sim.cell_objects(cell, layer)
+            cell_objects(&sim.substrate.occupancy, &sim.terrain_objects, cell, layer)
                 .take_while(is_foot)
                 .filter(|member| {
                     counted(sim, member, |object| {

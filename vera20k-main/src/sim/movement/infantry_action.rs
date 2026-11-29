@@ -29,10 +29,15 @@
 //! and fall (`world::jumpjet_infantry_tests`).
 
 use crate::map::entities::EntityCategory;
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::infantry_sequence::{action_kind, action_record};
 use crate::rules::locomotor_type::MovementZone;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::entity_store::EntityStore;
 use crate::sim::game_entity::GameEntity;
+use crate::sim::movement::foot_coordinate::foot_navigation_coordinate;
+use crate::sim::movement::foot_path::foot_can_reach_navigation_cell;
+use crate::sim::world::FrameChannel;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::Simulation;
 use crate::sim::world::damage_consequences::DamageCommitReceipt;
@@ -62,6 +67,8 @@ pub(crate) const DO_AIR_DEATH_FALLING: i32 = 0x23;
 pub(crate) const DO_AIR_DEATH_FINISH: i32 = 0x24;
 pub(crate) const DO_PANIC: i32 = 0x25;
 pub(crate) const DO_CARRY: i32 = 0x27;
+/// Firestorm 2.0's Struggle (its DoType 20), VERA's action record 42.
+pub(crate) const DO_STRUGGLE: i32 = crate::rules::infantry_sequence::DO_STRUGGLE;
 
 /// `InfantryClass::IsInDeathSequence @ 0x00522CB0`: Die1..5, WetDie1/2 and the
 /// three AirDeath actions. Assign_Target refuses such an infantryman as a
@@ -188,6 +195,33 @@ impl Simulation {
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) -> Result<bool, String> {
+        self.infantry_do_action_from(id, requested, force, false, rules, effects)
+    }
+
+    /// `InfantryClass::Do_Action` 0x0051D6F0 with the random-frame argument
+    /// 1: an accepted action starts at a random stage. Firestorm 2.0's web
+    /// (`InfantryClass::Take_Damage` `0x004D2465..0x004D2493`) asks Struggle
+    /// this way.
+    pub(crate) fn infantry_do_action_random_start(
+        &mut self,
+        id: u64,
+        requested: i32,
+        force: bool,
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) -> Result<bool, String> {
+        self.infantry_do_action_from(id, requested, force, true, rules, effects)
+    }
+
+    fn infantry_do_action_from(
+        &mut self,
+        id: u64,
+        requested: i32,
+        force: bool,
+        random_start: bool,
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) -> Result<bool, String> {
         let actor = self
             .substrate
             .entities
@@ -195,10 +229,10 @@ impl Simulation {
             .ok_or("retired Do_Action receiver")?;
         let facts = DoActionType::of(&self.interner, actor.type_ref(), rules)
             .ok_or("Do_Action requires the Infantry type")?;
-        self.apply_infantry_do_action(id, requested, force, &facts, rules, effects)
+        self.apply_infantry_do_action(id, requested, force, random_start, &facts, rules, effects)
     }
 
-    /// `InfantryClass::Do_Action` 0x0051D6F0 with a random-frame argument 0.
+    /// `InfantryClass::Do_Action` 0x0051D6F0.
     ///
     /// In order:
     /// - The requested action's record must have frames (`0x0051D70F`, Type
@@ -223,19 +257,21 @@ impl Simulation {
     ///   the prone byte: Down lies down, Up and Deploy stand up
     ///   (`0x0051DAA7..0x0051DAC8`).
     ///
-    /// Not represented:
-    /// - the random first stage a caller's third argument asks for
-    ///   (`0x0051DA4A..0x0051DA84`, a Scenario draw): the crash latch, the
-    ///   impact notice, the AirDeath arm and the idle fidgets pass 0, and the
-    ///   native corpora's restarted stages show it for the other callers VERA
-    ///   ports.
-    ///
     /// Every accepted action restarts the shared native stage and timer.
+    /// With `random_start` (the third argument) the stage starts at a
+    /// Scenario draw in `0..count` of the action's record (`0x0051DA4A..
+    /// 0x0051DA84`, at least one frame); otherwise at 0. Only Firestorm's
+    /// web passes it; gamemd's own callers that VERA ports pass 0.
+    /// Residual: Firestorm 2.0's Do_Action draws this from the generator at
+    /// `0x0074BE20` (`0x004D6643..0x004D6673`), not Scenario; this one port
+    /// keeps gamemd's Scenario draw.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_infantry_do_action(
         &mut self,
         id: u64,
         requested: i32,
         force: bool,
+        random_start: bool,
         facts: &DoActionType,
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
@@ -315,6 +351,10 @@ impl Simulation {
                 // does not recheck the mapped record's count before admission.
                 requested = match requested {
                     0 | 2 => DO_TREAD,
+                    // NPatch (NPExt item 69, #2983): the native table leaves
+                    // Down out of the water remap, so a hero on water lies
+                    // down. NPatch remaps it to Tread like Walk/Stop.
+                    5 if rules.npatch_fixes() => DO_TREAD,
                     3 | 6 => DO_SWIM,
                     9 => 18,
                     10 => 19,
@@ -411,6 +451,21 @@ impl Simulation {
             // DoAction51D94F..51D9CA submits PlayAt before the Doing store.
             effects.flush_sound(self, rules);
         }
+        //51DA4A..51DA84: the random first stage reads the stored action's
+        // signed count (Type+0xE3C record +4), at least 1, and draws once
+        // from Scenario+0x218 (no draw for a single frame).
+        let first_stage = if random_start {
+            let count = match record(requested) {
+                Some(record) => record.frames_per_facing,
+                None => action_kind(requested)
+                    .and_then(|kind| sequences.and_then(|set| set.get(&kind)))
+                    .map_or(0, |sequence| i32::from(sequence.frame_count)),
+            };
+            self.scenario_rng
+                .next_range_i32_inclusive(0, count.max(1) - 1)
+        } else {
+            0
+        };
         let actor = self
             .substrate
             .entities
@@ -422,7 +477,7 @@ impl Simulation {
             .map_err(|error| format!("Do_Action wrote an invalid Doing: {error:?}"))?;
         //51D9D2..51DA44: every accepted class action writes Doing and
         // restarts its stage. The sequencer and draw share this exact state.
-        actor.restart_native_stage(0, self.session.binary_frame() as i32, rate);
+        actor.restart_native_stage(first_stage, self.session.binary_frame() as i32, rate);
         // `0x0051DA96..0x0051DAA1`: an accepted action at Health exactly 0
         // re-enters Stop_Driver, whose own Do_Action finds the action it
         // just wrote. The Can_Enter_Cell it runs reads no overlay here.
@@ -489,11 +544,13 @@ impl Simulation {
         // InfantryClass::AI @0x0051BAB0, retail gamemd.exe instructions:
         //51BE3E..51BE52 latches Team+82 from the retained playfield byte+3D5.
         // A fresh bounds query would discard ordinary movement's hysteresis.
+        // A team that holds the latch already is only read (`util::forked`).
         if self
             .substrate
             .entities
             .get(id)
             .is_some_and(|actor| actor.in_playfield())
+            && self.team_script_vm.member_team_leaving_map(id) == Some(false)
         {
             self.team_script_vm.mark_member_team_leaving_map(id);
         }
@@ -584,8 +641,24 @@ impl Simulation {
         } else {
             true
         };
+        // Firestorm 2.0 `InfantryClass::Doing_AI` 0x004D8A20: at the end of
+        // its sequence (or with no action), a webbed man holds whatever he
+        // does except a death (`0x004D8B3D..0x004D8B5E`), and his Struggle
+        // keeps looping while the web runs (`0x004D8A6B..0x004D8A8C`). Only a
+        // Webby warhead starts the timer.
+        let webbed = actor.is_webbed(self.session.binary_frame() as i32);
+        let complete = complete && !(webbed && !in_death_sequence(doing));
         let uninitialized = if complete {
             match doing {
+                DO_STRUGGLE => {
+                    // `0x004D8A92`: the web is over; the man ends it lying in
+                    // the Prone sequence. The prone byte is not written.
+                    if let Err(cause) = self.infantry_do_action(id, DO_PRONE, true, rules, effects)
+                    {
+                        log::debug!("infantry {id} Struggle completion: {cause}");
+                    }
+                    false
+                }
                 DO_AIR_DEATH_START => {
                     if let Err(cause) =
                         self.infantry_do_action(id, DO_AIR_DEATH_FALLING, true, rules, effects)
@@ -676,7 +749,14 @@ impl Simulation {
         {
             log::debug!("infantry {id} Paradrop completion: {cause}");
         }
-        self.infantry_sequence_sounds(id, rules);
+        infantry_sequence_sounds(
+            &self.substrate.entities,
+            &self.interner,
+            &mut self.sound_events,
+            self.resolved_terrain.as_ref(),
+            id,
+            rules,
+        );
         // Health zero is a retained death sequence, not UnInit. Keep its
         // native count boundary distinct from ordinary AI eligibility.
         uninitialized
@@ -686,54 +766,61 @@ impl Simulation {
                 .get(id)
                 .is_none_or(|actor| !actor.lifecycle.object_alive())
     }
+}
 
-    /// The sequencer's sound tail (`0x00520E75..0x00520EF2`), after any
-    /// completion action: each sound of the current Doing's record plays
-    /// through PlayAt (`0x007509E0`, Location `+0x9C`, context 0) when this
-    /// frame's stage step passed (`+0xFC`) and the stage modulo the record's
-    /// count (at least 1) is its frame. It runs after UnInit too while the
-    /// infantryman's state remains.
-    fn infantry_sequence_sounds(&mut self, id: u64, rules: &RuleSet) {
-        let Some(actor) = self.substrate.entities.get(id) else {
-            return;
-        };
-        let Some(doing) = actor.mission_leaf.as_infantry().map(|leaf| leaf.doing()) else {
-            return;
-        };
-        if doing == -1 || !actor.native_stage().changed() {
-            return;
-        }
-        let Some(object) = self.interner.object_type_in_category(
+/// The sequencer's sound tail (`0x00520E75..0x00520EF2`), after any
+/// completion action: each sound of the current Doing's record plays
+/// through PlayAt (`0x007509E0`, Location `+0x9C`, context 0) when this
+/// frame's stage step passed (`+0xFC`) and the stage modulo the record's
+/// count (at least 1) is its frame. It runs after UnInit too while the
+/// infantryman's state remains.
+fn infantry_sequence_sounds(
+    entities: &EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    sound_events: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+    rules: &RuleSet,
+) {
+    let Some(actor) = entities.get(id) else {
+        return;
+    };
+    let Some(doing) = actor.mission_leaf.as_infantry().map(|leaf| leaf.doing()) else {
+        return;
+    };
+    if doing == -1 || !actor.native_stage().changed() {
+        return;
+    }
+    let Some(object) = interner.object_type_in_category(
+        actor.type_ref(),
+        crate::rules::object_type::ObjectCategory::Infantry,
+        rules,
+    ) else {
+        return;
+    };
+    let mut sounds = object.sequence_sounds(doing).peekable();
+    if sounds.peek().is_none() {
+        return;
+    }
+    let count = interner
+        .animation_sequence_in_category(
             actor.type_ref(),
             crate::rules::object_type::ObjectCategory::Infantry,
             rules,
-        ) else {
-            return;
-        };
-        let mut sounds = object.sequence_sounds(doing).peekable();
-        if sounds.peek().is_none() {
-            return;
-        }
-        let count = self
-            .interner
-            .animation_sequence_in_category(
-                actor.type_ref(),
-                crate::rules::object_type::ObjectCategory::Infantry,
-                rules,
-            )
-            .and_then(|set| set.infantry_action(doing))
-            .map_or(0, |record| record.frames_per_facing);
-        let frame = actor.native_stage().value() % count.max(1);
-        for sound in sounds.filter(|sound| sound.frame == frame) {
-            self.sound_events
-                .emit(crate::sim::world::SimSoundEvent::voc_at_location(
-                    rules.sound_name(&sound.sound_id),
-                    actor,
-                    self.resolved_terrain.as_ref(),
-                ));
-        }
+        )
+        .and_then(|set| set.infantry_action(doing))
+        .map_or(0, |record| record.frames_per_facing);
+    let frame = actor.native_stage().value() % count.max(1);
+    for sound in sounds.filter(|sound| sound.frame == frame) {
+        sound_events.emit(crate::sim::world::SimSoundEvent::voc_at_location(
+            rules.sound_name(&sound.sound_id),
+            actor,
+            terrain,
+        ));
     }
+}
 
+impl Simulation {
     /// The Infantry `INoticeSink` answer to the Jumpjet crash impact
     /// (`0x00522A60` -> `0x00522AF7..0x00522BA1`, notice `0x117C`), for a
     /// `Crashable=` type: settle onto the bridge deck or ground, then force
@@ -826,7 +913,9 @@ impl Simulation {
         let destination = super::navcom::nav_target_coordinate(
             nav_com,
             Some(id),
-            self,
+            &self.substrate.entities,
+            &self.substrate.voxel_anims,
+            &self.terrain_objects,
             self.resolved_terrain.as_ref(),
             Some((rules, &self.interner)),
         )?;
@@ -840,7 +929,11 @@ impl Simulation {
                 .as_ref()
                 .ok_or("the recovery requires map cells")?;
             let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-            let here = super::foot_path::coord_cell(self.foot_navigation_coordinate(id)?);
+            let here = super::foot_path::coord_cell(foot_navigation_coordinate(
+                &self.substrate.entities,
+                self.resolved_terrain.as_ref(),
+                id,
+            )?);
             let answer = self.infantry_can_enter(
                 id,
                 cells.lookup(here),
@@ -863,7 +956,19 @@ impl Simulation {
         if super::motion_query::is_moving(actor) != Some(false)
             || actor.seldom.tether.partner().is_some()
             || !actor.in_playfield()
-            || self.foot_can_reach_navigation_cell(id, destination, rules)?
+            || foot_can_reach_navigation_cell(
+                self.playfield_bounds(),
+                self.playfield_size_height(),
+                &self.substrate.entities,
+                &self.interner,
+                &self.session,
+                &self.team_script_vm,
+                self.zone_grid.as_ref(),
+                self.resolved_terrain.as_ref(),
+                id,
+                destination,
+                rules,
+            )?
         {
             return Ok(());
         }

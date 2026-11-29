@@ -26,9 +26,11 @@ use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::base_plan::pack_base_plan_cell;
 use crate::sim::base_plan_generation::{preflight_recalc, recalc_base_plan};
+use crate::sim::cell_kernel::nearest_cell_object;
 use crate::sim::combat::Health;
 use crate::sim::combat::TargetKind;
 use crate::sim::combat::veterancy::{has_weapon_ability, rank_from_u16};
+use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs};
 use crate::sim::game_entity::{GameEntity, GeneratedTechnoInit, TechnoConstructorInit};
 use crate::sim::houses::Houses;
@@ -38,7 +40,10 @@ use crate::sim::production;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::vision::MAX_SIGHT_RANGE;
 use crate::sim::world::ObjectSubstrate;
+use crate::sim::world::cell_content::cell_objects;
+use crate::sim::world::sim_house_ownership::owner_is_human;
 use crate::util::fixed_math::SimFixed;
+pub(crate) use construction::entity_object_type;
 
 #[derive(Clone, Copy)]
 enum MapEntityOwner {
@@ -823,23 +828,33 @@ impl Simulation {
     ) -> Option<u64> {
         use crate::sim::movement::locomotor::MovementLayer;
         if game_active
-            && self
-                .cell_objects(cell, MovementLayer::Ground)
-                .any(|member| {
-                    matches!(member, crate::sim::occupancy::CellObjectMember::Entity(id)
+            && cell_objects(
+                &self.substrate.occupancy,
+                &self.terrain_objects,
+                cell,
+                MovementLayer::Ground,
+            )
+            .any(|member| {
+                matches!(member, crate::sim::occupancy::CellObjectMember::Entity(id)
                     if self.substrate.entities.get(id)
                         .is_some_and(|entity| entity.category() == EntityCategory::Aircraft))
-                })
+            })
         {
             return None;
         }
-        self.nearest_cell_object(cell, MovementLayer::Ground, None)
-            .filter(|&id| {
-                self.substrate
-                    .entities
-                    .get(id)
-                    .is_some_and(|entity| entity.category() == EntityCategory::Structure)
-            })
+        nearest_cell_object(
+            &self.substrate.occupancy,
+            &self.substrate.entities,
+            cell,
+            MovementLayer::Ground,
+            None,
+        )
+        .filter(|&id| {
+            self.substrate
+                .entities
+                .get(id)
+                .is_some_and(|entity| entity.category() == EntityCategory::Structure)
+        })
     }
 
     /// Building440871..440A2F returns before Techno/Object Unlimbo. Neither
@@ -855,8 +870,7 @@ impl Simulation {
     ) -> Option<RevealOutcome> {
         let entity = self.substrate.entities.get(temporary)?;
         if entity.category() != EntityCategory::Structure
-            || self
-                .entity_object_type(entity, rules)?
+            || entity_object_type(&self.interner, entity, rules)?
                 .building_upgrade()
                 .host()
                 .is_none()
@@ -1822,9 +1836,13 @@ impl Simulation {
         let at = terrain.native_cell_coord(cell);
         loop {
             let member = match cell {
-                NativeCellIdentity::Real(_) => self
-                    .cell_objects((at.0 as u16, at.1 as u16), MovementLayer::Ground)
-                    .next(),
+                NativeCellIdentity::Real(_) => cell_objects(
+                    &self.substrate.occupancy,
+                    &self.terrain_objects,
+                    (at.0 as u16, at.1 as u16),
+                    MovementLayer::Ground,
+                )
+                .next(),
                 NativeCellIdentity::Dummy => None,
             };
             let Some(member) = member else {
@@ -1880,28 +1898,38 @@ impl Simulation {
                 // Normal, no bridge-zone,1x1,noheight/nooccupancy.
                 // The shared FNPC owner preserves candidate order and frame
                 // choice and consumes no RNG. No 703590 getter substitutions.
-                let at = self
-                    .nearby_passable_cell(
-                        (
-                            i32::from(crate::util::lepton::lepton_to_cell_packed(location.x)),
-                            i32::from(crate::util::lepton::lepton_to_cell_packed(location.y)),
-                        ),
-                        // Both callers push 1 as FNPC's argument 12
-                        // (`0x00458CEF`, `0x004DF729`), the bridge filter's
-                        // allow flag (`0x0056DE6C`).
-                        NearbyArgs::plain(
-                            PassabilityArgs {
-                                speed_type: object.speed_type,
-                                required_zone_id: None,
-                                movement_zone: MovementZone::Normal,
-                                bridge_aware_zone: false,
-                            },
-                            NearbyFootprint::SINGLE,
-                        ),
-                    )
-                    // Original FNPC's failed output is Cell::Empty, and this
-                    // caller still performs its Map lookup and Unlimbo.
-                    .unwrap_or((0, 0));
+                let at = nearby_passable_cell(
+                    self.playfield_bounds(),
+                    self.playfield_size_height(),
+                    &self.substrate.occupancy,
+                    &self.substrate.raw_cell_occupation,
+                    &self.substrate.entities,
+                    &self.terrain_objects,
+                    self.zone_grid.as_ref(),
+                    self.path_grid.as_deref(),
+                    self.resolved_terrain.as_ref(),
+                    self.overlay_grid.as_ref(),
+                    self.session.binary_frame(),
+                    (
+                        i32::from(crate::util::lepton::lepton_to_cell_packed(location.x)),
+                        i32::from(crate::util::lepton::lepton_to_cell_packed(location.y)),
+                    ),
+                    // Both callers push 1 as FNPC's argument 12
+                    // (`0x00458CEF`, `0x004DF729`), the bridge filter's
+                    // allow flag (`0x0056DE6C`).
+                    NearbyArgs::plain(
+                        PassabilityArgs {
+                            speed_type: object.speed_type,
+                            required_zone_id: None,
+                            movement_zone: MovementZone::Normal,
+                            bridge_aware_zone: false,
+                        },
+                        NearbyFootprint::SINGLE,
+                    ),
+                )
+                // Original FNPC's failed output is Cell::Empty, and this
+                // caller still performs its Map lookup and Unlimbo.
+                .unwrap_or((0, 0));
                 self.resolved_terrain.as_ref().and_then(|terrain| {
                     let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
                     crate::sim::cell_kernel::native_cell_own_coords(
@@ -1976,7 +2004,7 @@ impl Simulation {
             || self
                 .resolved_terrain
                 .as_ref()
-                .zip(self.playfield_bounds)
+                .zip(*self.playfield_bounds)
                 .is_some_and(|(terrain, bounds)| {
                     !crate::sim::cell_rect::cell_is_in_playfield_height_aware(
                         (i32::from(packed_cell.0), i32::from(packed_cell.1)),
@@ -2698,7 +2726,7 @@ impl Simulation {
         // (`BuildingTypeClass::Flush_For_Placement @ 0x0045EE70`), so its
         // allied blockers make way for the next try.
         if !placeable
-            && !self.owner_is_human(owner_id)
+            && !owner_is_human(&self.session, &self.houses, owner_id)
             && let Some(yard) = yard
         {
             crate::sim::build_site::flush_for_placement(
@@ -2760,6 +2788,16 @@ impl Simulation {
                 entity.seldom.mcv_deploy_pending.raise();
             }
             return true;
+        }
+
+        // Wasm module `DeployAllowed` (veto, `ext_modules::control`): a
+        // refusal ends as a blocked deploy does, without its EVA.
+        if !self.module_allows_deploy(rules, stable_id) {
+            if let Some(entity) = self.substrate.entities.get_mut(stable_id) {
+                entity.seldom.mcv_deploy_pending.clear();
+            }
+            crate::sim::mcv_deploy::queue_guard(self, stable_id, rules);
+            return false;
         }
 
         // Native successful deploy transaction:
@@ -2954,7 +2992,7 @@ impl Simulation {
         // granting the repairable byte (+0x6CB). VERA uses the shared human
         // classification so the retained byte is the same on every peer.
         // The accompanying rebuildable byte (+0x6CA) has no building reader.
-        if !self.owner_is_human(owner_id)
+        if !owner_is_human(&self.session, &self.houses, owner_id)
             && let Some(building) = self.substrate.entities.get_mut(new_sid)
         {
             building.seldom.ai_sell_repair.make_repairable();
@@ -2979,7 +3017,7 @@ impl Simulation {
             new_sid,
             rules,
         );
-        self.mission_spawned_entities = true;
+        *self.mission_spawned_entities = true;
         if recalc_context.is_some() {
             // The new Building's committed north-west anchor is the native
             // `+0x9C/+0xA0` source. This bounded write order is load-bearing:
@@ -2996,16 +3034,8 @@ impl Simulation {
             // Phobos `[General] GatherWhenMCVDeploy=` skips the native
             // regroup (hook at `0x739920`) while keeping every earlier write.
             let gather = !rules.phobos() || rules.general.gather_when_mcv_deploy;
-            // A command-layer-driven house manages its own forces: the
-            // regroup overwrites every own ground unit's NavCom, which the
-            // external controller only observes a tick later. Every write
-            // above this gate stays.
-            if gather
-                && !self
-                    .houses
-                    .get(&owner_id)
-                    .is_some_and(|house| house.command_driven())
-            {
+            // A Wasm module that claims Forces owns this house's unit orders.
+            if gather && !self.module_claims(owner_id, vera20k_wasm_ext::DOMAIN_FORCES) {
                 self.move_ground_forces_to_base(owner_id, rules, frame_effects);
             }
         }
@@ -3023,6 +3053,11 @@ impl Simulation {
         // 0x00739971..0x007399B2: the building takes the unit's voice handle
         // and latch, so a line the unit is speaking plays on.
         self.move_unit_voice(stable_id, new_sid);
+        // Wasm module `Deployed` on the unit and `Birth` for the deployed
+        // building, the unit as `other`, while the unit is still there to
+        // read.
+        self.raise_module_deployed(rules, frame_effects, stable_id, Some(new_sid), true);
+        self.raise_module_birth(rules, frame_effects, new_sid, Some(stable_id));
         self.uninit_with_context(
             stable_id,
             super::UninitContext::new(rules).with_effects(frame_effects),
@@ -3232,6 +3267,19 @@ impl Simulation {
                 sid,
                 super::UninitContext::new(rules).with_effects(frame_effects),
             );
+            // NPatch (NPExt bug-fix changelog item 6, issue #2965): the refused
+            // conversion's limbo Unit is unreachable — no later code ever
+            // retries its placement — yet its retained Add_Tracking count
+            // (`0x004FF700`) feeds ShortGame's BaseUnit sum, so the defeat
+            // gate (`HouseClass::Update` `0x004F8E92..0x004F8F77`) keeps the
+            // empty house alive forever. Delete the phantom with the
+            // building. Native retains the limbo identity.
+            if rules.npatch_fixes() {
+                self.uninit_with_context(
+                    new_sid,
+                    super::UninitContext::new(rules).with_effects(frame_effects),
+                );
+            }
             return;
         }
         Self::initialize_cloak_after_unlimbo(
@@ -3292,6 +3340,11 @@ impl Simulation {
         for targeter in targeters {
             let _ = self.assign_target_represented(targeter, target, rules, frame_effects);
         }
+        // Wasm module `Deployed` (value 0) on the building and `Birth` for
+        // the undeployed unit, the building as `other`, while the building
+        // is still there to read.
+        self.raise_module_deployed(rules, frame_effects, sid, Some(new_sid), false);
+        self.raise_module_birth(rules, frame_effects, new_sid, Some(sid));
         self.uninit_with_context(
             sid,
             super::UninitContext::new(rules).with_effects(frame_effects),
@@ -3442,3 +3495,7 @@ mod techno_constructor_tests;
 #[cfg(all(test, tests_sim_world_t_z))]
 #[path = "failed_yard_repack_tests.rs"]
 mod failed_yard_repack_tests;
+
+#[cfg(test)]
+#[path = "failed_undeploy_defeat_tests.rs"]
+mod failed_undeploy_defeat_tests;

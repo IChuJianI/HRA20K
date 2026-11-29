@@ -687,7 +687,13 @@ impl Simulation {
             .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
         let center = target
             .and_then(|target| {
-                crate::sim::movement::ground_pose::target_get_coords(target, self, cells.as_ref())
+                crate::sim::movement::ground_pose::target_get_coords(
+                    target,
+                    &self.substrate.entities,
+                    &self.substrate.voxel_anims,
+                    &self.terrain_objects,
+                    cells.as_ref(),
+                )
             })
             .unwrap_or(crate::sim::components::DriveCoord {
                 x: detonation.impact.x,
@@ -836,6 +842,8 @@ impl Simulation {
 
     /// `BombClass::Defuse @ 0x004389B0`: remove the bomb and detach its cue
     /// through VocHandle405FD0 (`0x004389D6`), leaving the current clip's tail.
+    /// Every UnInit asks it, so the sound channel is written only for a
+    /// carrier.
     pub(crate) fn bomb_defuse(
         substrate: &mut ObjectSubstrate,
         bombs: &mut BombList,
@@ -860,11 +868,18 @@ impl Simulation {
         expired: u64,
     ) {
         for &carrier in &bombs.carriers {
+            // Every object's expiry comes here, so a carrier whose bomb
+            // another object planted is only read: a hand-out would wake it
+            // and enter the store's touch logs.
             if let Some(bomb) = substrate
                 .entities
-                .get_mut(carrier)
+                .get_mut_if(carrier, |entity| {
+                    entity
+                        .bomb
+                        .as_ref()
+                        .is_some_and(|bomb| bomb.planter == Some(expired))
+                })
                 .and_then(|entity| entity.bomb.as_mut())
-                && bomb.planter == Some(expired)
             {
                 bomb.planter = None;
             }

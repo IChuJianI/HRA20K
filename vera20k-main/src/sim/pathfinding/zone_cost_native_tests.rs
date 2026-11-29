@@ -3,6 +3,7 @@
 use super::*;
 use crate::map::resolved_terrain::test_flat_ground_grid;
 use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
+use crate::sim::movement::estimate_zone_cost;
 use crate::sim::pathfinding::{
     PathGrid,
     zone_map::{ZoneGrid, ZoneId},
@@ -108,6 +109,57 @@ fn threat_active_prechecks_bypass_the_precheck_memo() {
     precheck(Some(ZonePrecheckThreat::new(coefficient, &lookup)));
     assert!(!reads.borrow().is_empty());
     assert_eq!(graph.memo.len(), kept);
+}
+
+/// A threat memo answers a repeated threat-active precheck as a fresh search
+/// does, keeping each level's answer once; under another coefficient the
+/// precheck searches without it.
+#[test]
+fn a_threat_memo_keeps_one_coefficients_answers() {
+    let row = threat_packet()["prechecks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| !row["reads"].as_array().unwrap().is_empty())
+        .expect("a precheck that reads the threat");
+    let graph = hierarchy(&row["graphs"], None);
+    let lookup = |index| Ok(grid_value(&row["grid"], index));
+    let fresh = |coefficient| {
+        zone_precheck_flat(
+            &graph,
+            1,
+            4,
+            MovementZone::Normal,
+            &ZonePrecheckExclusions::default(),
+            Some(ZonePrecheckThreat::new(coefficient, &lookup)),
+        )
+        .unwrap()
+    };
+    let memo = ThreatPrecheckMemo::default();
+    let memoized = |coefficient| {
+        zone_precheck_flat_memoized(
+            &graph,
+            1,
+            4,
+            MovementZone::Normal,
+            ZonePrecheckThreat::new(coefficient, &lookup),
+            &memo,
+        )
+        .unwrap()
+    };
+    let coefficient = NativeF64Bits::from_bits(
+        u64::from_str_radix(row["coefficient_bits"].as_str().unwrap(), 16).unwrap(),
+    );
+    assert_eq!(memoized(coefficient), fresh(coefficient));
+    let kept = memo.answers.len();
+    assert!(kept > 0);
+    assert_eq!(memoized(coefficient), fresh(coefficient));
+    assert_eq!(memo.answers.len(), kept);
+
+    let other = NativeF64Bits::ONE;
+    assert_ne!(other, coefficient);
+    assert_eq!(memoized(other), fresh(other));
+    assert_eq!(memo.answers.len(), kept);
 }
 
 #[test]
@@ -263,7 +315,7 @@ fn simulation() -> (Simulation, RuleSet, u64) {
     sim.session.set_map_height_for_test(WIDTH);
     sim.intern_rule_type_ids(&rules);
     sim.resolve_type_handles(&rules);
-    sim.zone_grid = Some(zones.into());
+    *sim.zone_grid = Some(zones.into());
     sim.install_resolved_terrain_for_new_map(terrain);
     let id = sim.substrate.allocate_stable_id();
     let mut actor =
@@ -360,16 +412,23 @@ fn native_controls_cover_heap_ties_head_admission_and_binary32_costs() {
             );
         }
         sim.zone_grid.as_mut().unwrap().set_hierarchy(graph);
-        let result = sim
-            .estimate_zone_cost(
-                id,
-                start,
-                goal,
-                row["source_bridge"].as_bool().unwrap(),
-                row["target_bridge"].as_bool().unwrap(),
-                &rules,
-            )
-            .unwrap();
+        let result = estimate_zone_cost(
+            sim.playfield_bounds(),
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.team_script_vm,
+            &sim.houses,
+            sim.zone_grid.as_ref(),
+            sim.resolved_terrain.as_ref(),
+            id,
+            start,
+            goal,
+            row["source_bridge"].as_bool().unwrap(),
+            row["target_bridge"].as_bool().unwrap(),
+            &rules,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             i64::from(result),
             row["returned"].as_i64().unwrap(),
@@ -431,16 +490,23 @@ fn physical_fv_candidate_and_fallback_costs_match_four_native_bridge_states() {
             );
         }
         sim.zone_grid.as_mut().unwrap().set_hierarchy(graph);
-        let actual = sim
-            .estimate_zone_cost(
-                id,
-                start,
-                goal,
-                row["source_bridge"].as_bool().unwrap(),
-                row["target_bridge"].as_bool().unwrap(),
-                &rules,
-            )
-            .unwrap();
+        let actual = estimate_zone_cost(
+            sim.playfield_bounds(),
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.team_script_vm,
+            &sim.houses,
+            sim.zone_grid.as_ref(),
+            sim.resolved_terrain.as_ref(),
+            id,
+            start,
+            goal,
+            row["source_bridge"].as_bool().unwrap(),
+            row["target_bridge"].as_bool().unwrap(),
+            &rules,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             i64::from(actual),
             row["cost"].as_i64().unwrap(),

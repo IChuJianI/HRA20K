@@ -11,6 +11,7 @@ use crate::sim::components::NavTargetRef;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::movement::locomotor::{LocomotorState, MovementLayer};
 use crate::sim::movement::tunnel_movement::{TUNNEL_DEPTH_Z, TunnelState};
+use crate::sim::movement::tunnel_process::tunnel_dig_effect_types;
 use crate::sim::world::{FrameEffects, Simulation};
 
 const DIGGER: u64 = 1;
@@ -229,12 +230,9 @@ fn ares_dig_keys_replace_the_audio_visual_effects() {
     .expect("Ares dig fixture rules");
     let (sim, _) = fixture();
     let entity = sim.substrate.entities.get(DIGGER).unwrap();
-    let names = |effects| sim.tunnel_dig_effect_types(entity, effects, &rules);
-    let dig_sound = rules.general.dig_sound.clone();
-    assert_eq!(
-        names(DigEffects::DIG_IN),
-        (dig_sound.clone(), Some("MYDIG".into()))
-    );
+    let names = |effects| tunnel_dig_effect_types(&sim.interner, entity, effects, &rules);
+    let dig_sound = rules.general.dig_sound.as_deref();
+    assert_eq!(names(DigEffects::DIG_IN), (dig_sound, Some("MYDIG")));
     assert_eq!(names(DigEffects::DIG_OUT), (dig_sound, None));
 }
 

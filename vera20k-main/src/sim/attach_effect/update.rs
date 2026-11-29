@@ -315,7 +315,10 @@ impl Simulation {
                     object,
                     &crate::sim::combat::combat_weapon::attacker_facts(entity, object),
                     Some(&target),
-                    self,
+                    &self.substrate.entities,
+                    &self.terrain_objects,
+                    self.overlay_grid.as_ref(),
+                    self.session.binary_frame(),
                     &self.interner,
                     self.resolved_terrain.as_ref(),
                     Some(&self.house_alliances),
@@ -743,9 +746,13 @@ impl Simulation {
             }
         }
         // One record per instance, at the instance's index; the removal below
-        // drops both together so they stay aligned. Built per object that
-        // holds effects, as long as its effect list; only the `phobos` build
-        // runs this.
+        // drops both together so they stay aligned. A list beside the
+        // instances, not fields on them: the cumulative pass reads every
+        // other instance's `can_show`, after the removal, so the reads cannot
+        // be taken one instance at a time; and the instances and their list
+        // derive their hash and equality, so a frame's reads held on them
+        // would enter the saved and hashed state. Only an object that holds
+        // effects builds one.
         let mut records: Vec<InstanceFrame> = list
             .instances
             .iter()

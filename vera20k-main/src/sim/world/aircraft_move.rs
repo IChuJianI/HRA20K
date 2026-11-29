@@ -9,6 +9,7 @@ use crate::sim::aircraft::{enter_idle_mode_for, move_mission};
 use crate::sim::components::NavTargetRef;
 use crate::sim::mission::MissionType;
 use crate::sim::movement::{ground_pose, motion_query, nav_target_coordinate};
+use crate::sim::team_script_vm::member_team_is_moving_outside_playfield;
 
 #[cfg(test)] // shared by test groups
 #[path = "aircraft_move_tests.rs"]
@@ -81,16 +82,32 @@ impl Simulation {
         rules: &RuleSet,
     ) -> Option<NavTargetRef> {
         let target = target?;
-        if self.object_placement_scope_active() || self.member_team_is_moving_outside_playfield(id)
+        if self.object_placement_scope_active()
+            || member_team_is_moving_outside_playfield(
+                self.playfield_bounds(),
+                &self.session,
+                &self.team_script_vm,
+                self.resolved_terrain.as_ref(),
+                id,
+            )
         {
             return Some(target);
         }
         let mut claims = None;
-        if self.foot_land_zone_clear(id, target, rules) {
+        // The search asks the land zone about every candidate cell, and the
+        // live aircraft hold the same reservations throughout it: the search
+        // changes nothing, so the set it reads once answers them all.
+        let aircraft_claims = self
+            .resolved_terrain
+            .as_ref()
+            .map(|terrain| self.aircraft_nav_claims(id, terrain));
+        if self.foot_land_zone_clear(id, target, rules, aircraft_claims.as_ref()) {
             let coord = nav_target_coordinate(
                 target,
                 None,
-                self,
+                &self.substrate.entities,
+                &self.substrate.voxel_anims,
+                &self.terrain_objects,
                 self.resolved_terrain.as_ref(),
                 Some((rules, &self.interner)),
             )
@@ -119,7 +136,7 @@ impl Simulation {
                 let candidate = (x as i16, y as i16);
                 if !crate::sim::cell_rect::cell_is_in_playfield_height_aware(
                     (i32::from(candidate.0), i32::from(candidate.1)),
-                    self.playfield_bounds,
+                    *self.playfield_bounds,
                     self.resolved_terrain.as_ref(),
                 ) {
                     continue;
@@ -129,7 +146,7 @@ impl Simulation {
                         t.native_cell_coord(t.native_cell_identity(candidate))
                     });
                     let cell = NavTargetRef::cell(cell.0 as u16, cell.1 as u16);
-                    if self.foot_land_zone_clear(id, cell, rules)
+                    if self.foot_land_zone_clear(id, cell, rules, aircraft_claims.as_ref())
                         && self.aircraft_cell_free_for_landing(
                             id,
                             candidate,
@@ -156,7 +173,9 @@ impl Simulation {
         let coord = nav_target_coordinate(
             nav,
             Some(id),
-            self,
+            &self.substrate.entities,
+            &self.substrate.voxel_anims,
+            &self.terrain_objects,
             self.resolved_terrain.as_ref(),
             Some((rules, &self.interner)),
         )
@@ -224,7 +243,9 @@ impl move_mission::MoveHost for WorldMove<'_> {
         let coord = nav_target_coordinate(
             self.nav().expect("state 1 moves with a NavCom"),
             Some(self.id),
-            self.sim,
+            &self.sim.substrate.entities,
+            &self.sim.substrate.voxel_anims,
+            &self.sim.terrain_objects,
             self.sim.resolved_terrain.as_ref(),
             Some((self.rules, &self.sim.interner)),
         )
@@ -323,7 +344,7 @@ impl crate::sim::aircraft::carryall::CarryallMoveHost for WorldMove<'_> {
         move_mission::MoveHost::assign_attack_cell(self);
         // `0x00416EE4..0x00416EF5` rereads the team and the NavCom after the
         // destination setter.
-        if let Some((team, _)) = self.sim.team_script_vm.team_for_member(self.id) {
+        if let Some(team) = self.sim.team_script_vm.team_of(self.id) {
             let target = self
                 .nav()
                 .map(|nav| crate::sim::combat::TargetKind::from(nav).into());
@@ -344,7 +365,8 @@ impl crate::sim::aircraft::carryall::CarryallMoveHost for WorldMove<'_> {
 
     fn land_zone_clear(&mut self) -> bool {
         let nav = self.nav().expect("asked with a Cell NavCom");
-        self.sim.foot_land_zone_clear(self.id, nav, self.rules)
+        self.sim
+            .foot_land_zone_clear(self.id, nav, self.rules, None)
     }
 
     fn descending(&mut self) -> bool {

@@ -85,11 +85,13 @@ use crate::rules::ruleset::RuleSet;
 use crate::rules::terrain_rules::LandType;
 use crate::sim::combat::TargetKind;
 use crate::sim::components::{DriveCoord, NavTargetRef};
+use crate::sim::game_entity::NameNote;
 use crate::sim::houses::Houses;
 use crate::sim::intern::StringInterner;
 use crate::sim::mission::authority::LiveReadyInputProvider;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement::ScatterFlags;
+use crate::sim::movement::foot_current_coordinate;
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::projectile::ProjectileCoord;
 use crate::sim::rng::SimRng;
@@ -161,7 +163,7 @@ impl C4Detonation {
 
     /// The C4 arm's write (`0x0051A5A7..0x0051A608`): the fuse starts at
     /// `frame` with the planter as C4AppliedBy.
-    pub(crate) fn plant(&mut self, frame: i32, fuse: i32, planter: u64) {
+    pub(crate) fn plant(&mut self, frame: i32, fuse: i32, planter: u64, _: NameNote) {
         self.pending = Some(PendingC4Detonation::new(
             CdTimer::started(frame, fuse),
             Some(planter),
@@ -242,6 +244,7 @@ impl C4Detonation {
     /// Install a fixture's latch.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_for_test(&mut self, pending: Option<PendingC4Detonation>) {
+        NameNote::fixture();
         self.pending = pending;
     }
 }
@@ -341,7 +344,18 @@ impl Simulation {
             || crate::sim::superweapon::invulnerability::is_invulnerable(
                 target.invulnerability.as_ref(),
                 frame,
-            );
+            )
+            // NPatch (NPExt item 30, #2973): a building captured by an ally
+            // must not take a fresh charge from that ally's demolition unit.
+            || (rules.npatch_fixes()
+                && self.substrate.entities.get(id).is_some_and(|planter| {
+                    crate::sim::combat::combat_weapon::is_ally_by_object(
+                        Some(&self.house_alliances),
+                        &self.interner,
+                        planter.owner(),
+                        target.owner(),
+                    )
+                }));
         if !refused {
             if target.building.pending_c4_detonation.pending().is_some() {
                 self.assign_null_destination(id, rules, registry, effects);
@@ -361,10 +375,11 @@ impl Simulation {
             let (flash, fuse) = (rules.c4_flash_frames(), rules.c4_delay_frames());
             self.substrate.flash_building(building, flash, frame);
             if let Some(target) = self.substrate.entities.get_mut(building) {
+                let note = target.note_names();
                 target
                     .building
                     .pending_c4_detonation
-                    .plant(frame as i32, fuse, id);
+                    .plant(frame as i32, fuse, id, note);
             }
         }
         if let Some(infantry) = self.substrate.entities.get_mut(id) {
@@ -427,10 +442,11 @@ impl Simulation {
             let fuse = rules.c4_delay_frames();
             self.substrate.flash_building(building, fuse / 2, frame);
             if let Some(target) = self.substrate.entities.get_mut(building) {
+                let note = target.note_names();
                 target
                     .building
                     .pending_c4_detonation
-                    .plant(frame as i32, fuse, id);
+                    .plant(frame as i32, fuse, id, note);
             }
             let context = UninitContext::new(rules).with_effects(effects);
             self.dispatch_object_tag_event(building, 1, Some(id), None, context);
@@ -497,8 +513,7 @@ impl Simulation {
         let Some(infantry) = self.substrate.entities.get(id) else {
             return Ok(C4Arrival::default());
         };
-        let location = self
-            .foot_current_coordinate(id)
+        let location = foot_current_coordinate(&self.substrate.entities, id)
             .map_err(|cause| frame_error(self, cause))?;
         let own_cell = self.resolved_terrain.as_ref().map(|terrain| {
             let cells = NativeCellQuery::canonical(terrain);
@@ -518,8 +533,7 @@ impl Simulation {
         // Native re-reads Location (+0x9C) and the facing (+0x388) after the
         // first blast and Stop_Driver (`0x0051A6D0..0x0051A71D`), and again
         // before each sourceless blast (`0x0051A76C`, `0x0051A7A3`).
-        let location = self
-            .foot_current_coordinate(id)
+        let location = foot_current_coordinate(&self.substrate.entities, id)
             .map_err(|cause| frame_error(self, cause))?;
         let frame = self.session.binary_frame();
         let octant = crate::util::direction_tables::dir_from_facing16(
@@ -565,8 +579,7 @@ impl Simulation {
             self.foot_mark_put(id, rules, registry, effects);
         }
         for _ in 0..2 {
-            let location = self
-                .foot_current_coordinate(id)
+            let location = foot_current_coordinate(&self.substrate.entities, id)
                 .map_err(|cause| frame_error(self, cause))?;
             bridge_state_changed |= self.c4_cell_blast(None, location, rules, registry, effects);
         }
@@ -629,11 +642,17 @@ impl Simulation {
             NavTargetRef::Cell { rx, ry } => TargetKind::Cell(rx, ry),
             NavTargetRef::Object { id } => TargetKind::Entity(id),
         };
-        crate::sim::movement::ground_pose::target_get_coords(target, self, Some(&cells))
-            .is_some_and(|coord| {
-                cells.land_type(cells.lookup_world(coord.x, coord.y))
-                    == i32::from(LandType::Water.as_index())
-            })
+        crate::sim::movement::ground_pose::target_get_coords(
+            target,
+            &self.substrate.entities,
+            &self.substrate.voxel_anims,
+            &self.terrain_objects,
+            Some(&cells),
+        )
+        .is_some_and(|coord| {
+            cells.land_type(cells.lookup_world(coord.x, coord.y))
+                == i32::from(LandType::Water.as_index())
+        })
     }
 
     /// The planter's `RearmTimer.Start(GetROF(1))` (vt+0x318;

@@ -21,7 +21,9 @@ pub mod jumpjet_flight;
 
 use crate::sim::cell_kernel::{WorldCoordinate, cell_center};
 use crate::sim::components::DriveCoord;
+use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::world::Simulation;
+use crate::sim::world::map_size_diamond;
 use crate::util::lepton::lepton_to_cell_packed;
 use jumpjet_flight::{FlightOwnerKind, STATE_ASCEND, STATE_DESCEND};
 
@@ -412,7 +414,7 @@ pub(crate) fn infantry_destination_coordinate(
     entities: &crate::sim::entity_store::EntityStore,
     rules: &crate::rules::ruleset::RuleSet,
     interner: &crate::sim::intern::StringInterner,
-    rng: &mut crate::sim::rng::SimRng,
+    rng: &mut crate::util::forked::Forked<crate::sim::rng::SimRng>,
 ) -> Option<DriveCoord> {
     let (slot, bridge) = super::bump_crush::pick_infantry_sublocation(
         Some(terrain),
@@ -471,16 +473,26 @@ impl WorldOrderHost<'_> {
         allow_bridge_cells: bool,
     ) -> Option<(i16, i16)> {
         use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint};
-        self.sim
-            .nearby_passable_cell(
-                (i32::from(seed.0), i32::from(seed.1)),
-                NearbyArgs {
-                    allow_bridge_cells,
-                    ..NearbyArgs::plain(passability, NearbyFootprint::SINGLE)
-                },
-            )
-            .filter(|cell| *cell != (0, 0))
-            .map(|(x, y)| (x as i16, y as i16))
+        nearby_passable_cell(
+            self.sim.playfield_bounds(),
+            self.sim.playfield_size_height(),
+            &self.sim.substrate.occupancy,
+            &self.sim.substrate.raw_cell_occupation,
+            &self.sim.substrate.entities,
+            &self.sim.terrain_objects,
+            self.sim.zone_grid.as_ref(),
+            self.sim.path_grid.as_deref(),
+            self.sim.resolved_terrain.as_ref(),
+            self.sim.overlay_grid.as_ref(),
+            self.sim.session.binary_frame(),
+            (i32::from(seed.0), i32::from(seed.1)),
+            NearbyArgs {
+                allow_bridge_cells,
+                ..NearbyArgs::plain(passability, NearbyFootprint::SINGLE)
+            },
+        )
+        .filter(|cell| *cell != (0, 0))
+        .map(|(x, y)| (x as i16, y as i16))
     }
     fn cell_identity(&self, xy: [i32; 2]) -> crate::map::cell_index::NativeCellIdentity {
         self.terrain()
@@ -575,15 +587,14 @@ impl JumpjetOrderHost for WorldOrderHost<'_> {
         let (x, y) = self
             .terrain()
             .native_cell_coord(self.cell_identity([destination.x, destination.y]));
-        self.sim
-            .substrate
-            .entities
-            .get_mut(self.id)
-            .unwrap()
-            .navigation
-            .store_nav_com(Some(crate::sim::components::NavTargetRef::cell(
+        let entity = self.sim.substrate.entities.get_mut(self.id).unwrap();
+        let note = entity.note_names();
+        entity.navigation.store_nav_com(
+            Some(crate::sim::components::NavTargetRef::cell(
                 x as u16, y as u16,
-            )));
+            )),
+            note,
+        );
     }
 }
 
@@ -660,7 +671,7 @@ impl Simulation {
         rules: &crate::rules::ruleset::RuleSet,
         order: impl FnOnce(&mut JumpjetRuntime, &mut WorldOrderHost<'_>) -> R,
     ) -> Option<R> {
-        self.map_size_diamond()?;
+        map_size_diamond(self.playfield_bounds(), self.playfield_size_height())?;
         self.resolved_terrain.as_ref()?;
         self.with_jumpjet_process(id, |runtime, sim| {
             let mut host = WorldOrderHost { sim, id, rules };
@@ -801,7 +812,9 @@ impl Simulation {
         let input = match super::navcom::nav_target_coordinate(
             requested,
             Some(id),
-            self,
+            &self.substrate.entities,
+            &self.substrate.voxel_anims,
+            &self.terrain_objects,
             Some(terrain),
             Some((rules, &self.interner)),
         ) {
@@ -835,6 +848,7 @@ mod tests {
         occupancy::{OccupancyGrid, RawCellOccupationGrid},
         rng::SimRng,
     };
+    use crate::util::forked::Forked;
 
     /// `0x0054D930` on REMOVE: a grounded owner's receiver runs; an airborne
     /// one's runs only for an admitted landing, whose byte clears either way.
@@ -874,7 +888,7 @@ mod tests {
         occupancy: &'a OccupancyGrid,
         entities: &'a EntityStore,
         interner: &'a StringInterner,
-        rng: &'a mut SimRng,
+        rng: &'a mut Forked<SimRng>,
         fail: bool,
     }
 
@@ -980,7 +994,7 @@ mod tests {
             let occupancy = OccupancyGrid::new();
             let entities = EntityStore::new();
             let interner = StringInterner::new();
-            let mut rng = SimRng::new(31);
+            let mut rng = Forked::new(SimRng::new(31));
             let current = DriveCoord {
                 x: 2496,
                 y: 2624,

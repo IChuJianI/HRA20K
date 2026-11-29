@@ -20,6 +20,7 @@ use crate::rules::locomotor_type::MovementZone;
 use crate::rules::overlay_types::{OverlayTypeRegistry, TiberiumImageError};
 use crate::rules::ruleset::RuleSet;
 use crate::rules::terrain_rules::LandType;
+use crate::sim::movement::foot_navigation_coordinate;
 use crate::sim::movement::ground_pose;
 use crate::sim::pathfinding::zone_map::ZoneQueryCell;
 use crate::sim::world::FrameEffects;
@@ -163,10 +164,13 @@ pub(crate) fn scan_for_tiberium(
     let Some(entity) = sim.substrate.entities.get(id) else {
         return Ok(None);
     };
-    if entity.category() == crate::map::entities::EntityCategory::Structure {
-        return techno_scan_for_tiberium(sim, rules, overlay_registry, id, range);
-    }
-    foot_scan_for_tiberium(sim, rules, overlay_registry, id, range)
+    let native = if entity.category() == crate::map::entities::EntityCategory::Structure {
+        techno_scan_for_tiberium(sim, rules, overlay_registry, id, range)?
+    } else {
+        foot_scan_for_tiberium(sim, rules, overlay_registry, id, range)?
+    };
+    // Wasm module `HarvestCell` on the scan's answer (`ext_modules::control`).
+    Ok(sim.module_harvest_cell(rules, id, native))
 }
 
 /// `FootClass::Scan_For_Tiberium @ 0x004DD0A0`: the mover's own cell when
@@ -212,9 +216,12 @@ fn techno_scan_for_tiberium(
     id: u64,
     range: i32,
 ) -> Result<Option<(u16, u16)>, TiberiumImageError> {
-    let Some((x, y, _, _)) =
-        crate::sim::combat::resolve_target_coords(&crate::sim::combat::TargetKind::Entity(id), sim)
-    else {
+    let Some((x, y, _, _)) = crate::sim::combat::resolve_target_coords(
+        &crate::sim::combat::TargetKind::Entity(id),
+        &sim.substrate.entities,
+        &sim.terrain_objects,
+        sim.resolved_terrain.as_ref(),
+    ) else {
         return Ok(None);
     };
     let own = (x, y);
@@ -340,7 +347,9 @@ pub(crate) fn harvest_reach(sim: &Simulation, rules: &RuleSet, id: u64) -> Optio
     let entity = sim.substrate.entities.get(id)?;
     // `CDQ; AND EDX,0xFF; ADD; SAR 8` (`0x004DCF3E..0x004DCF5D`).
     let cell = crate::util::lepton::lepton_to_cell_packed;
-    let navigation = sim.foot_navigation_coordinate(id).ok()?;
+    let navigation =
+        foot_navigation_coordinate(&sim.substrate.entities, sim.resolved_terrain.as_ref(), id)
+            .ok()?;
     let source = (i32::from(cell(navigation.x)), i32::from(cell(navigation.y)));
     let cells = NativeCellQuery::canonical(sim.resolved_terrain.as_ref()?);
     // Original4DCF6F queries the source layer for each admitted probe. These
@@ -468,12 +477,12 @@ mod tests {
             let input = &row["input"];
             let terrain = native::terrain(input);
             let mut sim = Simulation::new();
-            sim.zone_grid = Some(native::zones(&terrain, row).into());
-            sim.resolved_terrain = Some(terrain);
+            *sim.zone_grid = Some(native::zones(&terrain, row).into());
+            *sim.resolved_terrain = Some(terrain);
             sim.substrate
                 .entities
                 .insert(native::candidate(input, 1, "MINER"));
-            sim.interner = crate::sim::intern::test_interner();
+            *sim.interner = crate::sim::intern::test_interner();
             let reach = harvest_reach(&sim, &rules, 1).unwrap();
             assert_eq!(
                 serde_json::json!([reach.source.0, reach.source.1]),

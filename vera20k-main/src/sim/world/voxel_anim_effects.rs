@@ -27,6 +27,8 @@ use crate::sim::occupancy::CellObjectMember;
 use crate::sim::overlay_mark_host::RuntimeOverlayError;
 use crate::sim::projectile::ProjectileCoord;
 use crate::sim::voxel_anim::VoxelAnimAiStep;
+use crate::sim::world::cell_content::cell_objects;
+use crate::sim::world::cell_content::next_cell_object;
 
 /// The native caller's packet and target-coordinate contract. Anim423A01
 /// asks virtual GetCoords and supplies a fresh local damage value; Voxel
@@ -210,37 +212,31 @@ impl Simulation {
                             anim_coord(old_location),
                         ));
                     }
-                    // RESIDUAL: native walks the cell's objects within
-                    // DamageRadius (X+Y distance) with no `Warhead=` too,
-                    // handing ReceiveDamage the type's own Damage and a null
-                    // warhead (`0x0074A884..0x0074A92E`); VERA skips the walk.
-                    // Every retail VoxelAnim with `Damage=` names a
-                    // `Warhead=`, but retail TIRE sets neither (Damage 0,
-                    // DamageRadius 0): a bounce on an object's exact XY
-                    // reaches TechnoClass::ReceiveDamage, which raises the
-                    // type's Damage to 1 (`0x00701900`), and a building there
-                    // loses 1 HP. It needs an exact-lepton hit.
-                    if let Some(name) = kind.warhead.as_deref() {
-                        let warhead = self.interner.intern(name);
-                        // 1005D640: a negative DamageRadius or a Damage of
-                        // zero skips the walk.
-                        let source = if rules.ares() {
-                            let damage = self.voxel_type_damage(type_id, rules);
-                            (kind.damage_radius >= 0 && damage != 0)
-                                .then_some(BounceContactDamage::AresVoxel(damage))
-                        } else {
-                            Some(BounceContactDamage::VoxelType(type_id))
-                        };
-                        if let Some(source) = source {
-                            changed |= self.apply_bounce_contact_damage(
-                                body.position_leptons(),
-                                kind.damage_radius,
-                                source,
-                                warhead,
-                                rules,
-                                effects,
-                            );
-                        }
+                    // VoxelAnimClass::AI 74A884..74A92E passes the Type's
+                    // Damage by address even with a null Warhead. The stock
+                    // TIRE can hit a CanC4=no building at its exact Location.
+                    // Ares 1005D659..1005D680 requires a warhead and nonzero
+                    // damage, and passes a separate copy to each receiver.
+                    let source = if rules.ares() {
+                        let damage = self.voxel_type_damage(type_id, rules);
+                        (kind.damage_radius >= 0 && damage != 0 && kind.warhead.is_some())
+                            .then_some(BounceContactDamage::AresVoxel(damage))
+                    } else {
+                        Some(BounceContactDamage::VoxelType(type_id))
+                    };
+                    if let Some(source) = source {
+                        let warhead = kind
+                            .warhead
+                            .as_deref()
+                            .map(|name| self.interner.intern(name));
+                        changed |= self.apply_bounce_contact_damage(
+                            body.position_leptons(),
+                            kind.damage_radius,
+                            source,
+                            warhead,
+                            rules,
+                            effects,
+                        );
                     }
                 }
             }
@@ -496,7 +492,7 @@ impl Simulation {
         position: IVec3,
         radius: i32,
         source: BounceContactDamage,
-        warhead_ref: InternedId,
+        warhead_ref: Option<InternedId>,
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) -> bool {
@@ -504,12 +500,27 @@ impl Simulation {
         else {
             return false;
         };
-        let mut current = self.cell_objects(cell, MovementLayer::Ground).next();
+        let mut current = cell_objects(
+            &self.substrate.occupancy,
+            &self.terrain_objects,
+            cell,
+            MovementLayer::Ground,
+        )
+        .next();
         let mut changed = false;
         while let Some(target) = current {
             // Only Ares' walk (`AresVoxel`) reads the successor first.
-            let ares_next = matches!(source, BounceContactDamage::AresVoxel(_))
-                .then(|| self.next_cell_object(target));
+            let ares_next = matches!(source, BounceContactDamage::AresVoxel(_)).then(|| {
+                next_cell_object(
+                    self.playfield_bounds(),
+                    self.playfield_size_height(),
+                    &self.substrate.occupancy,
+                    &self.substrate.entities,
+                    &self.terrain_objects,
+                    self.resolved_terrain.as_ref(),
+                    target,
+                )
+            });
             let center = match target {
                 CellObjectMember::Entity(id) => {
                     self.substrate.entities.get(id).map(|entity| match source {
@@ -530,6 +541,7 @@ impl Simulation {
                     .wrapping_abs()
                     .wrapping_add(position.y.wrapping_sub(y).wrapping_abs());
                 if distance <= radius {
+                    let warhead_ref = warhead_ref.unwrap_or_else(|| self.interner.intern(""));
                     let distance_leptons = crate::util::native_x87::adjust_for_z_standard(distance);
                     let (damage, writeback) = match source {
                         BounceContactDamage::Anim(value) => (value, None),
@@ -586,7 +598,15 @@ impl Simulation {
                 current = next;
                 continue;
             }
-            current = self.next_cell_object(target);
+            current = next_cell_object(
+                self.playfield_bounds(),
+                self.playfield_size_height(),
+                &self.substrate.occupancy,
+                &self.substrate.entities,
+                &self.terrain_objects,
+                self.resolved_terrain.as_ref(),
+                target,
+            );
         }
         changed
     }

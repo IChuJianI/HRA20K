@@ -7,6 +7,7 @@
 use crate::rules::ares_veterancy::PromotedRank;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::veterancy::{LEVEL_ELITE, LEVEL_UNSAMPLED, LEVEL_VETERAN};
+use crate::sim::world::entity_object_type;
 use crate::sim::world::{FrameEffects, SimSoundEvent, Simulation};
 
 impl Simulation {
@@ -47,12 +48,17 @@ impl Simulation {
         if cached == level {
             return;
         }
+        // The rank a promotion reached, for the Wasm module `Promoted`.
+        let mut promoted = None;
         if cached != LEVEL_UNSAMPLED
-            && let Some(object) = self.entity_object_type(entity, rules)
+            && let Some(object) = entity_object_type(&self.interner, entity, rules)
         {
             let ext = object.ares_veterancy();
             if ext.include_passengers() {
                 let raw = entity.veterancy.raw();
+                // A copy: each passenger's own rank update below runs through
+                // `&mut self` (its promotion and its own passengers), so the
+                // walk keeps the cargo this change saw.
                 let passengers = entity
                     .passenger_role()
                     .cargo()
@@ -63,7 +69,7 @@ impl Simulation {
                         .substrate
                         .entities
                         .get(passenger)
-                        .and_then(|entity| self.entity_object_type(entity, rules))
+                        .and_then(|entity| entity_object_type(&self.interner, entity, rules))
                         .is_some_and(|object| object.trainable);
                     if !trainable {
                         continue;
@@ -81,6 +87,7 @@ impl Simulation {
             };
             if let Some(rank) = rank {
                 let elite = rank == PromotedRank::Elite;
+                promoted = Some(if elite { 2 } else { 1 });
                 let global_sound = if elite {
                     rules.general.upgrade_elite_sound.as_deref()
                 } else {
@@ -122,6 +129,11 @@ impl Simulation {
         }
         if let Some(entity) = self.substrate.entities.get_mut(id) {
             entity.veterancy.store_level(level);
+        }
+        // Wasm module `Promoted` (1 veteran, 2 elite), after the rank is
+        // stored; a silent update (a passenger, a gunner) raises it too.
+        if let Some(rank) = promoted {
+            self.raise_module_promoted(rules, effects, id, rank);
         }
     }
 
@@ -170,8 +182,7 @@ impl Simulation {
         };
         if entity.category() != crate::map::entities::EntityCategory::Structure
             || (!added && !entity.lifecycle.cell_marked())
-            || !self
-                .entity_object_type(entity, rules)
+            || !entity_object_type(&self.interner, entity, rules)
                 .is_some_and(|object| object.academy().is_academy())
         {
             return;
@@ -223,7 +234,7 @@ impl Simulation {
                 .substrate
                 .entities
                 .get(academy)
-                .and_then(|building| self.entity_object_type(building, rules))
+                .and_then(|building| entity_object_type(&self.interner, building, rules))
                 .and_then(|building| building.academy().bonus_for(&reference, class))
             else {
                 continue;

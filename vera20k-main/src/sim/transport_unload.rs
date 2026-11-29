@@ -17,7 +17,9 @@
 use crate::map::entities::EntityCategory;
 use crate::rules::locomotor_type::{MovementZone, SpeedType};
 use crate::rules::ruleset::RuleSet;
+use crate::sim::cell_kernel::nearest_cell_object;
 use crate::sim::components::DriveCoord;
+use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs};
 use crate::sim::game_entity::GameEntity;
 use crate::sim::mission::authority::LiveReadyInputProvider;
@@ -175,12 +177,18 @@ fn octant_cell_open(
     if raw & 0xE0 != 0 || raw & 0x1F == 0x1F {
         return false;
     }
-    sim.nearest_cell_object(cell, MovementLayer::Ground, None)
-        .and_then(|id| sim.substrate.entities.get(id))
-        .is_none_or(|object| {
-            sim.house_alliances
-                .is_allied(&sim.interner, transport_owner, object.owner())
-        })
+    nearest_cell_object(
+        &sim.substrate.occupancy,
+        &sim.substrate.entities,
+        cell,
+        MovementLayer::Ground,
+        None,
+    )
+    .and_then(|id| sim.substrate.entities.get(id))
+    .is_none_or(|object| {
+        sim.house_alliances
+            .is_allied(&sim.interner, transport_owner, object.owner())
+    })
 }
 
 /// `FUN_00740B60` with a NULL passenger: score the eight neighbour cells and
@@ -437,7 +445,18 @@ fn eject_head_passenger(
                 let cell = sim
                     .object_type(passenger.type_ref(), rules)
                     .and_then(|object| {
-                        sim.nearby_passable_cell(
+                        nearby_passable_cell(
+                            sim.playfield_bounds(),
+                            sim.playfield_size_height(),
+                            &sim.substrate.occupancy,
+                            &sim.substrate.raw_cell_occupation,
+                            &sim.substrate.entities,
+                            &sim.terrain_objects,
+                            sim.zone_grid.as_ref(),
+                            sim.path_grid.as_deref(),
+                            sim.resolved_terrain.as_ref(),
+                            sim.overlay_grid.as_ref(),
+                            sim.session.binary_frame(),
                             (i32::from(exit.0), i32::from(exit.1)),
                             NearbyArgs::plain(
                                 PassabilityArgs {
@@ -557,7 +576,7 @@ fn eject_head_passenger(
             // `0x0073DC0C..0x0073DC19`: a transport in a team takes the
             // passenger into it (`Add_Member(passenger, 0)`); boarding's
             // Conceal had removed it from its own.
-            if let Some((team, _)) = sim.team_script_vm.team_for_member(transport_id) {
+            if let Some(team) = sim.team_script_vm.team_of(transport_id) {
                 sim.team_add_member(team, pax_id, false, rules, effects);
             }
 
@@ -925,7 +944,18 @@ fn ares_tunnel_unload_one(
                     movement_zone: MovementZone::Normal,
                     bridge_aware_zone: false,
                 };
-                let Some(found) = sim.nearby_passable_cell(
+                let Some(found) = nearby_passable_cell(
+                    sim.playfield_bounds(),
+                    sim.playfield_size_height(),
+                    &sim.substrate.occupancy,
+                    &sim.substrate.raw_cell_occupation,
+                    &sim.substrate.entities,
+                    &sim.terrain_objects,
+                    sim.zone_grid.as_ref(),
+                    sim.path_grid.as_deref(),
+                    sim.resolved_terrain.as_ref(),
+                    sim.overlay_grid.as_ref(),
+                    sim.session.binary_frame(),
                     (i32::from(near.0), i32::from(near.1)),
                     NearbyArgs::plain(passability, NearbyFootprint::SINGLE),
                 ) else {
@@ -1028,12 +1058,22 @@ pub(crate) fn unit_mission_unload(
                     movement_zone: MovementZone::Normal,
                     bridge_aware_zone: false,
                 };
-                let cell = sim
-                    .nearby_passable_cell(
-                        seed,
-                        NearbyArgs::plain(wheel_land, NearbyFootprint::SINGLE),
-                    )
-                    .unwrap_or((0, 0));
+                let cell = nearby_passable_cell(
+                    sim.playfield_bounds(),
+                    sim.playfield_size_height(),
+                    &sim.substrate.occupancy,
+                    &sim.substrate.raw_cell_occupation,
+                    &sim.substrate.entities,
+                    &sim.terrain_objects,
+                    sim.zone_grid.as_ref(),
+                    sim.path_grid.as_deref(),
+                    sim.resolved_terrain.as_ref(),
+                    sim.overlay_grid.as_ref(),
+                    sim.session.binary_frame(),
+                    seed,
+                    NearbyArgs::plain(wheel_land, NearbyFootprint::SINGLE),
+                )
+                .unwrap_or((0, 0));
                 if let Some(terrain) = sim.resolved_terrain.as_ref() {
                     // This fresh lookup precedes the Unit setter. Retain its
                     // identity even if a later setter lookup restamps Dummy.
@@ -1289,8 +1329,8 @@ pub(crate) fn mission_unload(
                         .entities
                         .get(pax_id)
                         .is_some_and(|pax| !pax.is_on_carryall())
-                    && sim.team_script_vm.team_for_member(pax_id).is_some()
-                    && let Some((team, _)) = sim.team_script_vm.team_for_member(id)
+                    && sim.team_script_vm.team_of(pax_id).is_some()
+                    && let Some(team) = sim.team_script_vm.team_of(id)
                 {
                     sim.team_add_member(team, pax_id, false, rules, effects);
                 }
@@ -1379,7 +1419,7 @@ fn eject_from_aircraft(
         |sim, pax_id, effects| {
             // `0x0041552E`: with the head popped, the aircraft leaves its Cell
             // (`MapClass::Pick_Up`), taking its list entry and raw bit along.
-            sim.foot_pick_up(aircraft_id, rules, overlay_registry);
+            sim.foot_pick_up(aircraft_id, rules, overlay_registry, true);
             picked_up = true;
             let location = match sim.substrate.entities.get(aircraft_id) {
                 Some(aircraft) => aircraft.position,
@@ -1482,6 +1522,7 @@ fn eject_from_aircraft(
             overlay_registry,
             &mut |_, _| {},
             effects,
+            true,
         );
     }
     passenger.filter(|_| ejected)

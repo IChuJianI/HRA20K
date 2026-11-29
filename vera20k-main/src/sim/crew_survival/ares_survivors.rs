@@ -13,6 +13,8 @@ use crate::sim::combat::{KillCallback, KillSource};
 use crate::sim::components::DriveCoord;
 use crate::sim::movement::{ScatterFlags, ground_pose, locomotor::MovementLayer, walk_head};
 use crate::sim::passenger::{DepartureRoute, depart_cargo_head};
+use crate::sim::world::entity_object_type;
+use crate::sim::world::owner_is_human;
 use crate::sim::world::{FrameEffects, SimSoundEvent, UninitContext};
 use crate::util::fixed_math::SimFixed;
 
@@ -191,7 +193,7 @@ impl Simulation {
                 effects,
             );
             if let Some(entity) = self.substrate.entities.get(id) {
-                let mission = if self.owner_is_human(entity.owner()) {
+                let mission = if owner_is_human(&self.session, &self.houses, entity.owner()) {
                     super::MissionType::Guard
                 } else {
                     super::MissionType::Hunt
@@ -217,10 +219,13 @@ impl Simulation {
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) {
-        self.record_the_kill(
+        // A pilot never placed: no Wasm module `FatalDamage`
+        // (`record_the_kill`).
+        self.record_the_kill_by_warhead(
             id,
             KillSource::Techno(dying.attacker),
             KillCallback::Terminal,
+            -1,
             UninitContext::new(rules).with_effects(effects),
         );
         self.discard_constructed_limbo(id, rules, effects);
@@ -239,7 +244,7 @@ impl Simulation {
         let Some(unit) = self.substrate.entities.get(unit_id) else {
             return;
         };
-        let Some(object) = self.entity_object_type(unit, rules) else {
+        let Some(object) = entity_object_type(&self.interner, unit, rules) else {
             return;
         };
         let crew_rules = object.crew_rules();
@@ -407,6 +412,8 @@ impl Simulation {
                             effects,
                         ) {
                             self.trigger_runtime.transfer_object_tag(unit_id, id);
+                            // Wasm module `Birth`, the vehicle as `other`.
+                            self.raise_module_birth(rules, effects, id, Some(unit_id));
                         } else {
                             self.discard_ares_pilot(id, dying, rules, effects);
                         }

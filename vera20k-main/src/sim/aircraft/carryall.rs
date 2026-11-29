@@ -41,6 +41,7 @@ use crate::rules::ruleset::RuleSet;
 use crate::sim::components::NavTargetRef;
 use crate::sim::passenger::{DepartureFailure, DepartureRoute, depart_cargo_head};
 use crate::sim::radio::{RadioMessage, RadioResponse};
+use crate::sim::world::entity_object_type;
 use crate::sim::world::{FrameEffects, PlacementEvidence, Simulation, UninitContext};
 
 /// `FootClass+0x424` IsOnCarryall: the cargo a Carryall took aboard
@@ -244,8 +245,7 @@ impl Simulation {
     pub(crate) fn is_carryall(&self, aircraft: u64, rules: &RuleSet) -> bool {
         self.substrate.entities.get(aircraft).is_some_and(|entity| {
             entity.category() == crate::map::entities::EntityCategory::Aircraft
-                && self
-                    .entity_object_type(entity, rules)
+                && entity_object_type(&self.interner, entity, rules)
                     .is_some_and(|object| object.carryall)
         })
     }
@@ -321,8 +321,8 @@ impl Simulation {
             return false;
         };
         let (Some(carrier_type), Some(unit_type)) = (
-            self.entity_object_type(carrier, rules),
-            self.entity_object_type(unit, rules),
+            entity_object_type(&self.interner, carrier, rules),
+            entity_object_type(&self.interner, unit, rules),
         ) else {
             return false;
         };
@@ -552,7 +552,7 @@ impl Simulation {
                     .substrate
                     .entities
                     .get(cargo)
-                    .and_then(|entity| sim.entity_object_type(entity, rules).cloned())
+                    .and_then(|entity| entity_object_type(&sim.interner, entity, rules).cloned())
                     .ok_or(DepartureFailure::MissingPassenger)?;
                 if let Some(entity) = sim.substrate.entities.get_mut(cargo) {
                     entity.on_bridge.store(bridge);
@@ -582,10 +582,16 @@ impl Simulation {
                 )?;
                 // 10048920's success arm: the rates the AI copy brought from
                 // the Carryall go back to the cargo type's `ROT=` and
-                // `TurretROT=` (else `ROT=`).
-                if ares && let Some(entity) = sim.substrate.entities.get_mut(cargo) {
-                    entity.body_facing.set_rot(object.turret_rot);
-                    if let Some(turret) = entity.barrel_facing.as_mut() {
+                // `TurretROT=` (else `ROT=`), the body's through a module
+                // `ROTMultiplier`.
+                if ares {
+                    sim.set_body_rot(cargo, object.turret_rot);
+                    if let Some(turret) = sim
+                        .substrate
+                        .entities
+                        .get_mut(cargo)
+                        .and_then(|entity| entity.barrel_facing.as_mut())
+                    {
                         turret.set_rot(object.secondary_turn_rate());
                     }
                 }
@@ -666,7 +672,7 @@ impl Simulation {
                 self.session.binary_frame(),
                 &crate::sim::mission::authority::LiveReadyInputProvider { rules },
             );
-            if let Some((team, _)) = self.team_script_vm.team_for_member(cargo) {
+            if let Some(team) = self.team_script_vm.team_of(cargo) {
                 self.team_add_member(team, cargo, false, rules, effects);
             }
         }

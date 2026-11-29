@@ -39,10 +39,47 @@ fn a_turn_finds_its_own_object_without_the_id_index() {
         sim.advance_live_object_turn(tank, &rules, &mut techno_ai::ObjectAiCtx::default())
             .unwrap();
     });
+    // An idle tank's turn took 126 lookups when this ceiling was set: the
+    // ground-unit tail asks its category once and skips the aircraft-only
+    // helpers, each of which looked the object up to learn it was no
+    // aircraft. A turn may take fewer.
+    assert!(
+        lookups <= 126,
+        "an idle tank's turn took {lookups} lookups, more than its ceiling of 126"
+    );
     assert!(
         hashed <= 8,
         "the id index answered {hashed} of the turn's {lookups} lookups"
     );
+}
+
+/// Walk and Mech have no Drive/Ship slope state, so their Process must not
+/// take the sampler's second entity lookup.
+#[test]
+fn walk_and_mech_skip_the_drive_ship_slope_lookup() {
+    use crate::map::resolved_terrain::{ResolvedTerrainCell, test_grid};
+    use crate::rules::locomotor_type::LocomotorKind;
+    use crate::sim::game_entity::GameEntity;
+    use crate::sim::movement::locomotor::LocomotorState;
+
+    for kind in [LocomotorKind::Walk, LocomotorKind::Mech] {
+        let mut sim = Simulation::new();
+        let mut entity = GameEntity::test_default(1, "WALK", "Americans", 0, 0);
+        entity.locomotor = Some(LocomotorState::for_test_kind(kind));
+        sim.substrate.entities.insert(entity);
+        *sim.resolved_terrain = Some(test_grid(1, 1, |rx, ry| {
+            ResolvedTerrainCell::clear_for_test(rx, ry)
+        }));
+        sim.substrate.entities.focus(1);
+
+        let before = sim.substrate.entities.lookups();
+        sim.sample_ground_locomotor_slope(1);
+        assert_eq!(
+            sim.substrate.entities.lookups().0 - before.0,
+            1,
+            "{kind:?} took the Drive/Ship slope sampler"
+        );
+    }
 }
 
 /// A tank's turn writes none of the state only a Building holds, so its
@@ -83,7 +120,9 @@ fn a_tanks_turn_and_a_load_store_no_building_state() {
 /// pointer, so moving it into every build costs the seldom part 8 bytes.
 /// Tiberian Sun's limpets are another 8 there: every vehicle's speed query
 /// would read them each step, so a byte in the main part's padding
-/// (`FootSpeedState::limpeted`) says when to.
+/// (`FootSpeedState::limpeted`) says when to. Tiberian Sun's web timer sits
+/// there too, and a byte in `InfantryRuntime`'s padding says when to read it.
+/// The Wasm module modifier cache is another 8 in the seldom part.
 #[cfg(all(
     target_pointer_width = "64",
     not(any(feature = "phobos", feature = "debug-tools"))
@@ -96,7 +135,7 @@ fn the_object_record_stays_under_its_ceiling() {
         std::mem::size_of::<Seldom>(),
     );
     assert!(
-        main <= 1208 && seldom <= 832,
+        main <= 1208 && seldom <= 840,
         "GameEntity is {main} bytes and Seldom {seldom}"
     );
 }
@@ -145,7 +184,7 @@ fn a_buildings_turn_keeps_its_deliveries_and_takes_no_foot_tail() {
         let (mut sim, rules, _, plant) = scene();
         let mut smudges = crate::sim::smudge_grid::SmudgeGrid::new(32, 32);
         smudges.test_force_set(3, 4, Default::default());
-        sim.smudge_grid = Some(smudges);
+        *sim.smudge_grid = Some(smudges);
         sim.dirty_cells.clear_tactical_for_test();
         (sim, rules, plant)
     };
@@ -216,7 +255,7 @@ fn a_fire_visit_without_a_target_keeps_its_deliveries() {
     ] {
         let mut smudges = crate::sim::smudge_grid::SmudgeGrid::new(32, 32);
         smudges.test_force_set(cell.0, cell.1, Default::default());
-        sim.smudge_grid = Some(smudges);
+        *sim.smudge_grid = Some(smudges);
         sim.dirty_cells.clear_tactical_for_test();
         let receipt = sim.commit_fire_visit(
             visit,

@@ -16,6 +16,7 @@ use crate::map::entities::EntityCategory;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::cell_kernel::CellQueryPoint;
+use crate::sim::cell_kernel::nearest_cell_object_from;
 use crate::sim::docking::bunker_link;
 use crate::sim::movement;
 use crate::sim::movement::ScatterFlags;
@@ -248,7 +249,9 @@ fn arrived_and_stopped(sim: &Simulation, building_id: u64, unit_id: u64) -> bool
 /// ground-list `Find_Nearest_Object` (`0x0047C3D0`) to
 /// [`OCCUPY_SCAN_POINT`], the bunker excluded.
 fn occupy_cell_object(sim: &Simulation, building_id: u64, cell: (u16, u16)) -> Option<u64> {
-    sim.nearest_cell_object_from(
+    nearest_cell_object_from(
+        &sim.substrate.occupancy,
+        &sim.substrate.entities,
         cell,
         OCCUPY_SCAN_POINT,
         MovementLayer::Ground,
@@ -580,7 +583,7 @@ mod tests {
         {
             let (mut sim, bunker, tank) = retail_bunker_entry(&rules, start);
             if batched {
-                sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
+                *sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
                 sim.batch_path_searches();
             }
             let case = format!("{start:?}, {}", if batched { "batched" } else { "serial" });
@@ -1305,7 +1308,7 @@ mod tests {
                     })
                 })
                 .collect();
-            sim.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(32, 32, cells));
+            *sim.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(32, 32, cells));
             sim.session.set_binary_frame_for_test(100);
             spawn_bunker(&mut sim, 2);
             spawn_tank_on(&mut sim, 1, 10, 10);
@@ -1533,8 +1536,9 @@ mod tests {
         assert_eq!(rt(&sim, 2).state, BunkerState::TurnToBuilding);
 
         // Let the facing owner finish, then enter TrackStep even at the centre.
-        sim.session.set_binary_frame_for_test(
-            sim.session.binary_frame()
+        let session = &mut *sim.session;
+        session.set_binary_frame_for_test(
+            session.binary_frame()
                 + u32::from(
                     sim.substrate
                         .entities
