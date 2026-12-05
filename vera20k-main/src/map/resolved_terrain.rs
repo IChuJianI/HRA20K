@@ -85,6 +85,7 @@ pub(crate) use cell_recalc::{
 };
 use cliffs::DestroyableCliffCatalog;
 pub(crate) use ice::IceTiles;
+pub(crate) use native_cell::DetachedRun;
 pub(crate) use native_cell::SavedSharedCellDummy;
 pub(crate) use native_cell::{
     CellClassProjectionView, NativeAllocatedCellCursor, NativeLocalCellCursor,
@@ -1177,7 +1178,7 @@ impl ResolvedTerrainGrid {
     }
 
     /// Bring `mirror`, the presentation copy of the live grid, up to this
-    /// one (docs/sim-thread.md): the cell chunks and per-cell tables written
+    /// one (docs/en/sim-thread.md): the cell chunks and per-cell tables written
     /// since the last sync, and the rest whole. The copy keeps a Dummy of
     /// its own, a copy of this grid's, which the simulation stamps.
     pub(crate) fn sync_into(&mut self, mirror: &mut Self) {

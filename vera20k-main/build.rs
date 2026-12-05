@@ -1,5 +1,7 @@
 #[path = "src/app/shell_network_setup/network_build.rs"]
 mod network_build;
+#[path = "src/ice_build.rs"]
+mod ice_build;
 #[path = "src/util/sha256.rs"]
 mod sha256;
 #[path = "src/test_group_cfgs.rs"]
@@ -27,13 +29,13 @@ fn main() {
 }
 
 /// `VERA20K_NETWORK_BUILD`, which decides with the package version which
-/// builds play together (docs/Networking.md, "Build check"). A package version
+/// builds play together (docs/en/Networking.md, "Build check"). A package version
 /// alone cannot identify two different development builds. Hash portable
 /// source inputs (`network_build::add_source`), never paths on the build
 /// machine, retail data, credentials or timestamps, and every enabled Cargo
-/// feature but the test groups and the browser's thread pool
-/// (`network_build::add_features`). The same source and features therefore
-/// give the same hash on every platform.
+/// feature but the test groups, the browser's thread pool and the Android
+/// library's fallback fonts (`network_build::add_features`). The same source
+/// and features therefore give the same hash on every platform.
 fn multiplayer_build_identity() {
     use std::path::{Path, PathBuf};
     fn sources(directory: &Path, files: &mut Vec<PathBuf>) {
@@ -77,6 +79,11 @@ fn multiplayer_build_identity() {
                 .to_string_lossy(),
             &std::fs::read(&file).expect("read multiplayer build source"),
         );
+    }
+    // The MIX is binary; hash its raw identity instead of normalizing CRLF
+    // as the source walk does. The runtime checks these exact release bytes.
+    for (name, _, digest) in ice_build::identities(&root.join("Terrain")) {
+        network_build::add_source(&mut input, &format!("Terrain/{name}"), sha256::digest_hex(digest).as_bytes());
     }
     let variables = std::env::vars().map(|(name, _)| name);
     for feature in network_build::add_features(&mut input, variables) {

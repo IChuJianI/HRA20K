@@ -35,7 +35,7 @@ mod in_game_shell;
 pub use in_game_shell::InGameShellArt;
 #[path = "sidebar_chrome_layout_art.rs"]
 mod layout_art;
-pub use layout_art::LayoutArt;
+pub use layout_art::{LayoutArt, NamedPictures, PictureSource};
 #[path = "sidebar_chrome_observer.rs"]
 mod observer_art;
 pub use observer_art::ObserverArt;
@@ -313,7 +313,7 @@ impl SidebarDarkenMask {
         let name = built_in_name(SidebarPart::Cameos.name(), "Darken", theme)?;
         let source = assets.load_file_from_mix(name)?;
         log::info!("Sidebar {name} resolved from {}", source.source_archive);
-        Self::from_bytes(&gpu.device, &gpu.queue, batch, &source.bytes, palette)
+        Self::from_bytes(gpu.device(), gpu.queue(), batch, &source.bytes, palette)
     }
 }
 
@@ -374,14 +374,16 @@ impl SidebarChromeAtlas {
     }
 
     /// Follow the smooth sidebar's scale; None draws the atlas's own pixels.
+    /// `hd_art` is whether HD art is on (`sidebar_smoothing::follow_scale`).
     pub fn set_smooth_scale(
         &mut self,
         gpu: &GpuContext,
         batch: &BatchRenderer,
         scale: Option<u32>,
+        hd_art: bool,
     ) {
         let source = self.sidebar_pieces.source();
-        sidebar_smoothing::follow_scale(&mut self.smooth, source, scale, gpu, batch);
+        sidebar_smoothing::follow_scale(&mut self.smooth, source, scale, hd_art, gpu, batch);
     }
 
     /// The smooth copy of the sidebar's pieces, when there is one.
@@ -514,11 +516,12 @@ impl SidebarChromeSet {
         gpu: &GpuContext,
         batch: &BatchRenderer,
         scale: Option<u32>,
+        hd_art: bool,
     ) {
         let current = self.resolve_index(side_index).map(|(_, index)| index);
         for (index, (_, atlas)) in self.atlases.iter_mut().enumerate() {
             let scale = scale.filter(|_| current == Some(index));
-            atlas.set_smooth_scale(gpu, batch, scale);
+            atlas.set_smooth_scale(gpu, batch, scale, hd_art);
         }
     }
 }
@@ -680,18 +683,18 @@ impl SidebarArtNames {
 }
 
 /// The scenario side's retained Side sidebar configuration (its MIX index and
-/// Yuri filename switch) when Ares plays in the game (`RuleSet::ares`), which
-/// selects the side's MIX group (Ares1002FA00). A side without one draws the
-/// stock sidebar: a game whose Rules were not read the Ares way has no Side
-/// extensions.
+/// Yuri filename switch) when Ares plays in the game (`RuleSet::ares`) or for
+/// a fourth or later Side, whose defaults exist without Ares. The first three
+/// stock sides still keep the stock sidebar. A side without one draws the
+/// stock sidebar.
 pub(crate) fn ares_sidebar_config(
     rules: &crate::rules::ruleset::RuleSet,
     side_index: i32,
 ) -> Option<(i32, bool)> {
-    let side = crate::rules::ruleset::SideIdx(u8::try_from(side_index).ok()?);
-    if !rules.ares() {
+    if !rules.ares() && side_index < 3 {
         return None;
     }
+    let side = crate::rules::ruleset::SideIdx(u8::try_from(side_index).ok()?);
     Some((
         rules.side_sidebar_mix_file_index(side)?,
         rules.side_sidebar_yuri_file_names(side)?,
@@ -1284,7 +1287,7 @@ fn build_theme_atlas(
         [atlas_width, atlas_height],
         &sidebar_pieces,
         CHROME_PADDING,
-        gpu.device.limits().max_texture_dimension_2d,
+        gpu.device().limits().max_texture_dimension_2d,
     );
     Some(SidebarChromeAtlas {
         source_identity,
@@ -1487,7 +1490,10 @@ mod provenance_tests {
             for theme in [SidebarTheme::Soviet, SidebarTheme::Yuri] {
                 let (radar, radar_palette) = names.radar(theme);
                 assert_eq!(radar.to_ascii_uppercase(), expected["radar"]);
-                assert_eq!(radar_palette.to_ascii_uppercase(), expected["radar_palette"]);
+                assert_eq!(
+                    radar_palette.to_ascii_uppercase(),
+                    expected["radar_palette"]
+                );
             }
             assert_eq!(
                 names.background_palette.to_ascii_uppercase(),

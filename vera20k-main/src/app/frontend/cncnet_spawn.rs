@@ -10,8 +10,8 @@
 //! This boundary admits one local human in any row of the MPModesMD.ini the
 //! game loaded, network launches in the stock YR modes, and stock YR
 //! campaigns. A game read the Ares way also carries allocated custom Country
-//! identities into Battle startup. External campaigns pass an explicit Scenario independently
-//! of record0. Multiplayer files (`PlayerCount>1` or `[Relay]`, docs/spawn.md)
+//! identities into Battle startup. External campaigns supply a Scenario; a
+//! launcher catalog selects its matching mission, and retail retains record 0. Multiplayer files (`PlayerCount>1` or `[Relay]`, docs/en/spawn.md)
 //! normalize into a canonical source-ordered session plus a relay or direct
 //! transport.
 //! It does not load native saves or load extension DLLs.
@@ -81,7 +81,7 @@ fn validate_mode_teams(mode: &SkirmishLaunchMode, teams: &[LaunchTeam]) -> Resul
 }
 
 /// `[Settings] ExpectedVersion`, `ExpectedRulesDigest`, `ExpectedMapDigest`
-/// (docs/spawn.md). Absent values are not checked.
+/// (docs/en/spawn.md). Absent values are not checked.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct SpawnExpectations {
     pub(crate) version: Option<String>,
@@ -152,7 +152,7 @@ impl SpawnExpectations {
 
 /// The launch's rules differ from the `ExpectedRulesDigest` the launcher
 /// probed: the launch report names the failure and this game's parts
-/// (docs/spawn.md, "Rules parts").
+/// (docs/en/spawn.md, "Rules parts").
 #[derive(Debug)]
 pub(crate) struct RulesMismatch {
     message: String,
@@ -205,7 +205,7 @@ pub(crate) struct RelaySpawn {
     pub(crate) gateway_url: Option<String>,
     /// Bearer for `service_url`. A watcher's only polls for its renewals.
     pub(crate) token: String,
-    /// `[Relay] Ticket` is a watch ticket (docs/spawn.md "Watching"): this
+    /// `[Relay] Ticket` is a watch ticket (docs/en/spawn.md "Watching"): this
     /// game watches the match from its first frame, controls nothing and
     /// sends the match service nothing but its renewal polls.
     pub(crate) watch: bool,
@@ -272,26 +272,51 @@ impl CampaignSpawn {
         game_speed: i32,
         clock: &mut impl crate::app::match_bootstrap::MatchSeedClock,
     ) -> Result<crate::app::match_bootstrap::PreparedCampaignStartup> {
-        // CnCNet/yrpp-spawner de64f070, Spawner.cpp327 passes
-        // StartScenario(ScenarioName,1,0). Original683AB0 keeps this index
-        // independently of the explicit filename; see campaign_start_prefix.json.
-        // Do not infer a record from Scenario, Side or client CampaignID.
-        // An empty Scenario takes the record's own (Start_Scenario683AC8).
         anyhow::ensure!(
             self.scenario.is_empty() || crate::map::source::is_logical_name(&self.scenario),
             "campaign Scenario {:?} is not a map name",
             self.scenario
         );
-        let campaign_index = 0;
+        // A launcher selector identifies an authored mission by its Scenario.
+        // Preserve its row and physical spelling through the same start as the menu.
+        let listed = if catalog.is_client_catalog() {
+            let requested = self.scenario.replace('\\', "/");
+            let found = catalog
+                .iter()
+                .enumerate()
+                .find(|(_, entry)| entry.scenario().eq_ignore_ascii_case(&requested));
+            anyhow::ensure!(
+                found.is_some() || !requested.contains('/') || self.scenario_directory.is_some(),
+                "Campaign Scenario {:?} has no launch directory",
+                self.scenario
+            );
+            found
+        } else {
+            None
+        };
+        let (campaign_index, scenario, directory) = if let Some((index, entry)) = listed {
+            anyhow::ensure!(
+                entry.enabled(),
+                "Launcher mission {} is disabled",
+                entry.id()
+            );
+            (index, None, None)
+        } else {
+            // CnCNet/yrpp-spawner de64f070, Spawner.cpp327 passes
+            // StartScenario(ScenarioName,1,0). Original683AB0 keeps index 0
+            // independently of the explicit filename, Side and CampaignID.
+            // This includes a launcher's generated spawnmap.ini beside spawn.ini.
+            (0, Some(self.scenario.as_str()), self.scenario_directory)
+        };
         crate::app::match_bootstrap::prepare_campaign_startup_at_index(
             catalog,
             campaign_index,
             self.difficulty,
-            Some(&self.scenario),
+            scenario,
             Some(crate::app::match_bootstrap::CampaignLaunchOptions {
                 game_speed,
                 build_off_ally: self.build_off_ally,
-                scenario_directory: self.scenario_directory,
+                scenario_directory: directory,
             }),
             clock,
         )
@@ -384,11 +409,11 @@ impl SpawnRequest {
             }
         };
         let max = max_spawn_country_index(ares);
+        // VERA shared control: a shared House plays its leader's Country.
         let countries = session
-            .humans
-            .iter()
-            .filter(|human| !human.is_observer())
-            .map(|human| human.slot.country)
+            .humans_with_house_leaders()
+            .filter(|(index, human, leader)| index == leader && !human.is_observer())
+            .map(|(_, human, _)| human.slot.country)
             .chain(session.opponents.iter().map(|opponent| opponent.country));
         for country in countries {
             ensure!(
@@ -607,8 +632,10 @@ fn skirmish(
     let handicaps = ini.section_or_empty("HouseHandicaps");
     let mut active = Vec::new();
     let mut rows = Vec::new();
-    let mut colors = Vec::new();
-    let mut used_starts = [false; SKIRMISH_MAX_SLOT_COUNT];
+    // VERA shared control: in a mode with shared starts, humans who write one
+    // start share its House (`humans_with_house_leaders`).
+    let shared_starts = mode.class.policy().shared_start_positions;
+    let mut held_starts = [None; SKIRMISH_MAX_SLOT_COUNT];
     let mut humans: Vec<Option<SkirmishHumanSlot>> = vec![None; player_count];
     let mut names = std::collections::BTreeSet::new();
     let mut local_player_index = 0;
@@ -639,7 +666,7 @@ fn skirmish(
         } else {
             section.read_string("Name", "Player", 512)
         };
-        // docs/spawn.md: a multiplayer human may watch. Spectators take no
+        // docs/en/spawn.md: a multiplayer human may watch. Spectators take no
         // country, colour or start; scenario startup normalizes them.
         let observer = spectator(ini, house)?;
         ensure!(
@@ -652,7 +679,15 @@ fn skirmish(
         } else {
             (country(section, "Side")?, color(section, "Color")?)
         };
-        let start = start(ini, house, house_limit, &mut used_starts)?;
+        let start = start(
+            ini,
+            house,
+            house_limit,
+            StartHolder::Human {
+                shares: shared_starts,
+            },
+            &mut held_starts,
+        )?;
         ensure!(
             !observer || start == LaunchStartPosition::Auto,
             "spectator Multi{} cannot have a start location",
@@ -670,9 +705,6 @@ fn skirmish(
         }
         active.push(house);
         rows.push(source as u8);
-        if !observer {
-            colors.push(color);
-        }
         humans[source] = Some(SkirmishHumanSlot {
             raw_slot_index: Some(source as u8),
             name,
@@ -714,14 +746,19 @@ fn skirmish(
         let color_index = color(ini.section_or_empty("HouseColors"), &key)?;
         active.push(raw_slot);
         rows.push(raw_slot as u8);
-        colors.push(color_index);
         opponents.push(SkirmishAiSlot {
             raw_slot_index: raw_slot as u8,
             country: country(ini.section_or_empty("HouseCountries"), &key)?,
             country_random: false,
             color_index,
             color_random: false,
-            start_position: start(ini, raw_slot, house_limit, &mut used_starts)?,
+            start_position: start(
+                ini,
+                raw_slot,
+                house_limit,
+                StartHolder::Ai,
+                &mut held_starts,
+            )?,
             team: LaunchTeam::None,
             difficulty: match difficulty {
                 0 => AiDifficulty::Hard,
@@ -736,27 +773,6 @@ fn skirmish(
         "AIPlayers={ai_count} does not match {} active HouseHandicaps entries",
         opponents.len()
     );
-    // The lobby's start admission (docs/lobby-protocol.md): at least two
-    // participants play; spectators may watch AI play too. Each spectator
-    // takes an observer House (`ScenarioSession::observer_houses`).
-    let spectators = humans.iter().filter(|human| human.is_observer()).count();
-    ensure!(
-        !multiplayer || humans.len() - spectators + ai_count >= 2,
-        "a multiplayer launch needs at least two playing participants"
-    );
-    // Up to eight houses keep distinct colours. Past eight the launcher
-    // decides: this reader runs before the rules' colour list is known, and
-    // VERA's rooms keep colours apart while their list covers every player
-    // (`network_color_in_use`).
-    if colors.len() <= SKIRMISH_PLAYER_SLOT_COUNT {
-        let mut used = [false; COLOR_SLOTS];
-        for &index in &colors {
-            ensure!(
-                !std::mem::replace(&mut used[usize::from(index)], true),
-                "duplicate player color {index}"
-            );
-        }
-    }
     // `active` lists the humans' houses first, then the AI houses in order.
     let teams = teams(ini, &active, &rows, house_limit)?;
     for (row, team) in rows.iter().zip(&teams).take(player_count) {
@@ -793,14 +809,6 @@ fn skirmish(
             mode.id
         );
     }
-    let playing_teams: Vec<_> = humans
-        .iter()
-        .filter(|human| !human.is_observer())
-        .map(|human| human.slot.team)
-        .chain(opponents.iter().map(|opponent| opponent.team))
-        .collect();
-    validate_mode_teams(&mode, &playing_teams)?;
-
     let options = SkirmishLaunchOptions {
         starting_credits: ranged(settings, "Credits", 10000, 0, i32::MAX)?,
         unit_count: ranged(settings, "UnitCount", 0, 0, i32::MAX)?,
@@ -821,6 +829,8 @@ fn skirmish(
         tiberium_grows: true,
         multi_engineer: boolean(settings, "MultiEngineer", false)?,
         harvester_truce: boolean(settings, "HarvesterTruce", false)?,
+        // VERA's own room option, which no spawner writes.
+        no_harvester_auto_attack: false,
         ally_change_allowed: boolean(settings, "AlliesAllowed", false)?,
         bans: Default::default(),
         teams: None,
@@ -836,6 +846,49 @@ fn skirmish(
         opponents,
         options,
     );
+    // VERA shared control: a shared House is one participant, and plays its
+    // leader's Side, Color and team; its other players' are ignored.
+    let houses: Vec<_> = session
+        .humans_with_house_leaders()
+        .filter(|(index, human, leader)| index == leader && !human.is_observer())
+        .map(|(_, human, _)| &human.slot)
+        .collect();
+    // The lobby's start admission (docs/en/lobby-protocol.md): at least two
+    // participants play; spectators may watch AI play too. Each spectator
+    // takes an observer House (`ScenarioSession::observer_houses`).
+    ensure!(
+        !multiplayer || houses.len() + ai_count >= 2,
+        "a multiplayer launch needs at least two playing participants"
+    );
+    // Up to eight houses keep distinct colours. Past eight the launcher
+    // decides: this reader runs before the rules' colour list is known, and
+    // VERA's rooms keep colours apart while their list covers every player
+    // (`network_color_in_use`).
+    let colors: Vec<_> = houses
+        .iter()
+        .map(|slot| slot.color_index)
+        .chain(
+            session
+                .opponents
+                .iter()
+                .map(|opponent| opponent.color_index),
+        )
+        .collect();
+    if colors.len() <= SKIRMISH_PLAYER_SLOT_COUNT {
+        let mut used = [false; COLOR_SLOTS];
+        for &index in &colors {
+            ensure!(
+                !std::mem::replace(&mut used[usize::from(index)], true),
+                "duplicate player color {index}"
+            );
+        }
+    }
+    let playing_teams: Vec<_> = houses
+        .iter()
+        .map(|slot| slot.team)
+        .chain(session.opponents.iter().map(|opponent| opponent.team))
+        .collect();
+    validate_mode_teams(&session.mode, &playing_teams)?;
     // The gates network setup's host runs before its assignments: the mode's
     // Start (`validate_setup_start`, vtable+14), then TXT_CANNOT_ALLY.
     let roles: Vec<_> = session
@@ -921,13 +974,22 @@ fn color(section: &IniSection, key: &str) -> Result<u8> {
     Ok(priority as u8)
 }
 
+/// Who wrote a start already taken: VERA shared control lets humans share one
+/// when `shares` (the mode's `shared_start_positions`); an AI shares none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartHolder {
+    Human { shares: bool },
+    Ai,
+}
+
 /// Waypoints below `house_limit`: 0..29 in network rooms, as for one human
 /// with a relay, and 0..119 offline; the map decides which exist.
 fn start(
     ini: &IniFile,
     raw_slot: usize,
     house_limit: usize,
-    used: &mut [bool; SKIRMISH_MAX_SLOT_COUNT],
+    holder: StartHolder,
+    held: &mut [Option<StartHolder>; SKIRMISH_MAX_SLOT_COUNT],
 ) -> Result<LaunchStartPosition> {
     let key = format!("Multi{}", raw_slot + 1);
     let value = ranged(
@@ -940,8 +1002,12 @@ fn start(
     if value < 0 {
         return Ok(LaunchStartPosition::Auto);
     }
-    ensure!(!used[value as usize], "duplicate starting waypoint {value}");
-    used[value as usize] = true;
+    let entry = &mut held[value as usize];
+    match (*entry, holder) {
+        (None, _) => *entry = Some(holder),
+        (Some(StartHolder::Human { .. }), StartHolder::Human { shares: true }) => {}
+        _ => bail!("duplicate starting waypoint {value}"),
+    }
     Ok(LaunchStartPosition::Position(value as u8))
 }
 
@@ -1104,7 +1170,7 @@ fn transport(
         let match_id = text(relay, "MatchId")?;
         let player_id = text(relay, "PlayerId")?;
         let ticket = text(relay, "Ticket")?;
-        // docs/spawn.md "Watching": a watch ticket makes this game a watcher
+        // docs/en/spawn.md "Watching": a watch ticket makes this game a watcher
         // of the match, nothing else does.
         let watch = crate::app::shell_wol::relay_ticket_is_watch(&ticket);
         let grant = if watch {

@@ -59,6 +59,16 @@ impl ObjectType {
         self.weapon_offsets.weapon(index, use_elite)
     }
 
+    /// The Kratos crawling offsets retained by this type.
+    pub(crate) fn kratos_crawling(&self) -> crate::rules::kratos_crawling_flh::CrawlingFlh<'_> {
+        self.weapon_offsets.kratos_crawling()
+    }
+
+    /// Kratos' frozen status inputs for this type (`kratos_freeze`).
+    pub(crate) fn kratos_freeze(&self) -> &crate::rules::kratos_freeze::FreezeRules {
+        &self.kratos_freeze
+    }
+
     /// GetFLH6F3AF5: an open transport lends its zero-based cargo port.
     pub fn alternate_fire_flh(&self, port: usize) -> crate::rules::flh::Flh {
         self.weapon_offsets.alternate(port)
@@ -827,13 +837,11 @@ impl ObjectType {
     }
 
     /// Phobos `TechnoTypeExt::LaserTargetColor`, unset when the key is absent.
-    #[cfg(feature = "phobos")]
     pub(crate) const fn laser_target_color(&self) -> Option<i32> {
         self.laser_target_color
     }
 
     /// Phobos `TechnoTypeExt::AirstrikeLineColor`, unset when the key is absent.
-    #[cfg(feature = "phobos")]
     pub(crate) const fn airstrike_line_color(&self) -> Option<[u8; 3]> {
         self.airstrike_line_color
     }
@@ -926,11 +934,17 @@ impl ObjectType {
     /// GetCurrentWeapon70E1A0's resolved range; Option already represents the
     /// null WeaponStruct/WeaponType test70E240. No General.GapRadius fallback.
     /// `ares` is [`RuleSet::ares`](crate::rules::ruleset::RuleSet::ares).
+    ///
+    /// NPATCH deviation (issue #2930, NPExt bug-fix changelog item 53): under
+    /// NPatch `SensorArray=` is out of the ring-radius choice, so a plain
+    /// sensor array falls through to the weapon-range arm instead of drawing
+    /// `CloakRadiusInCells=`; the cloak-generator arm stays native.
     pub fn building_sensor_range(
         &self,
         gap_supercharged: bool,
         weapon_range: Option<i32>,
         ares: bool,
+        npatch: bool,
     ) -> i32 {
         // Ares BuildingClass_GetRangeOfRadial_Radius (10048E60, hook
         // 0x4566B0) answers a set RadialIndicatorRadius at the entry.
@@ -949,7 +963,7 @@ impl ObjectType {
             // Ares GetRangeOfRadial_SensorArray10016D30 (hook4566F9) shows
             // the SensorsSight the array deposits.
             i32::from(self.sensors_sight)
-        } else if self.sensor_array || self.cloak_generator {
+        } else if (self.sensor_array && !npatch) || self.cloak_generator {
             i32::from(self.cloak_radius_in_cells)
         } else {
             weapon_range
@@ -1084,7 +1098,7 @@ impl ObjectType {
         // only loads a custom foundation's `Foundation.X` as that width and
         // resumes at 0x0045ECED. Stock buildings draw no Tiberium pips
         // (DrawPipScalePips 0x00709B61), so the Tiberium arm shows only with
-        // Ares' storage pips (docs/ares-tiberium.md).
+        // Ares' storage pips (docs/en/ares-tiberium.md).
         if self.category == ObjectCategory::Building {
             let cap = i32::from(self.foundation.dimensions().0) * 60 / 8;
             match self.pip_scale {
@@ -1546,7 +1560,7 @@ impl ObjectType {
 
     /// `Owner=` (`+0x6CC`) as a House-type mask: `Get_Ownable @ 0x00711EC0`
     /// answers it outside `DoubleOwned=`.
-    pub(crate) fn owner_mask(&self, rules: &crate::rules::ruleset::RuleSet) -> u32 {
+    pub fn owner_mask(&self, rules: &crate::rules::ruleset::RuleSet) -> u32 {
         self.house_masks(rules).owner
     }
 
@@ -1624,6 +1638,15 @@ impl ObjectType {
         self.can_occupy_fire || self.ra2_occupy_fire
     }
 
+    /// An infantry garrison built as a base defense. The stock YR rules
+    /// give this combination to the Soviet Battle Bunker.
+    pub(crate) fn is_battle_bunker(&self) -> bool {
+        self.is_base_defense
+            && self.can_be_occupied
+            && self.can_occupy_fire
+            && !self.ra2_occupy_fire
+    }
+
     /// Store the type's `SiloDamage=` resolved in `art`.
     pub(crate) fn project_silo_damage(&mut self, art: &crate::rules::art_data::ArtRegistry) {
         self.silo_damage = self.art_silo_damage(art);
@@ -1661,14 +1684,22 @@ impl ObjectType {
         self.undeploys_into.is_some() && self.foundation.dimensions() == (1, 1)
     }
 
+    /// BuildingType::ReadINI at 0x0046108A negates a negative `Power=`
+    /// into the signed drain dword. INT_MIN stays negative on x86.
+    pub(crate) fn power_drain(&self) -> i32 {
+        if self.power < 0 {
+            self.power.wrapping_neg()
+        } else {
+            0
+        }
+    }
+
     /// YRpp `BuildingTypeClass::CanTogglePower`, inlined in DetermineAction's
     /// power arm (`0x0069286F..0x00692891`) and Ares 3.0's (`1005C790`):
     /// `TogglePower=` (`+0x154A`) with a positive drain (`+0xEE4`) or
     /// `Powered=` (`+0x1573`).
     pub fn can_toggle_power(&self) -> bool {
-        self.toggle_power
-            && (crate::sim::power_system::native_building_power_drain(self.power) > 0
-                || self.powered)
+        self.toggle_power && (self.power_drain() > 0 || self.powered)
     }
 
     /// BuildingClass::CanBeSelectedNow's type test (`0x00459C03`): whether a

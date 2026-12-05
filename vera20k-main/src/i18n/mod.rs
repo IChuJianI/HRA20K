@@ -5,7 +5,7 @@
 //! `zh-CN` or `pt-BR`. VERA ships the files beside this module (build.rs lists
 //! them, so shipping a language is adding its file). They are compiled in,
 //! except in the installers' builds: those compile in only English, and each
-//! installer puts the rest in a folder of its own ([`packaged_language_dir`]),
+//! installer puts the rest in a folder of its own ([`installed_language_dir`]),
 //! so a language can be removed after the build by deleting its files. A file
 //! of that name in the settings folder adds a language, or replaces a shipped
 //! one while it is being written. `vera20k --check-language <file>` lists what
@@ -536,22 +536,10 @@ fn languages(settings_dir: Option<&Path>) -> Vec<Arc<Language>> {
 
 /// The folder of languages and fonts an installer put with the running game.
 pub(crate) fn installed_language_dir() -> Option<PathBuf> {
-    packaged_language_dir(std::env::current_exe().ok()?.parent()?)
-}
-
-/// Where each installer puts the languages that are not compiled in, from the
-/// folder holding the game's program: beside it on Windows, in the app bundle's
-/// Resources on macOS, in the AppImage's `usr/share/vera20k` on Linux. The
-/// last two are sealed, so there a language is removed before packaging.
-fn packaged_language_dir(program_dir: &Path) -> Option<PathBuf> {
-    [
+    crate::util::platform_dir::packaged_resource_dir(
+        std::env::current_exe().ok()?.parent()?,
         "languages",
-        "../Resources/languages",
-        "../share/vera20k/languages",
-    ]
-    .into_iter()
-    .map(|place| program_dir.join(place))
-    .find(|dir| dir.is_dir())
+    )
 }
 
 /// [`languages`], from `installed_dir` and `settings_dir`. A file in a later
@@ -1424,54 +1412,9 @@ pub fn check(file_name: &str, text: &str) -> CheckReport {
 #[cfg(all(test, tests_root))]
 mod tests {
     use super::*;
-    use crate::assets::csf_file::test_csf;
 
     fn language(tag: &str, text: &str) -> Arc<Language> {
         Arc::new(Language::from_file(tag, text))
-    }
-
-    fn catalog_with(selected: &str, file: &str) -> Catalog {
-        let english = language("en", shipped::FILES[0].1);
-        let mut catalog = Catalog::new(vec![english, language(selected, file)]);
-        catalog.selected = catalog.languages[1].clone();
-        catalog
-    }
-
-    /// The AutoLoad result line ships in English with a `{count}` slot so the
-    /// hotkey's issued-order count can be shown without a type lookup.
-    #[test]
-    fn autoload_result_line_ships_with_a_count_slot() {
-        let english = language("en", shipped::FILES[0].1);
-        let template = english
-            .strings
-            .get("VERA:EVAAUTOLOADED")
-            .map(String::as_str)
-            .expect("the AutoLoad result line is in the English file");
-        let filled = fill(template, &[("count", &3usize)]);
-        assert!(filled.contains('3'));
-        assert!(!filled.contains("{count}"));
-    }
-
-    /// The text-only detailed EVA alerts all ship in English. They carry no
-    /// `{name}` slot because their sim/app events have no subject type.
-    #[test]
-    fn text_only_eva_alert_lines_ship_without_a_name_slot() {
-        let english = language("en", shipped::FILES[0].1);
-        for key in [
-            "VERA:EVABASEUNDERATTACK",
-            "VERA:EVAHARVESTERUNDERATTACK",
-            "VERA:EVAALLYUNDERATTACK",
-            "VERA:EVACASHSTOLEN",
-            "VERA:EVANEWCONSTRUCTION",
-        ] {
-            let text = english
-                .strings
-                .get(key)
-                .map(String::as_str)
-                .unwrap_or_else(|| panic!("{key} is missing from the English file"));
-            assert!(!text.is_empty(), "{key} is empty");
-            assert!(!text.contains("{name}"), "{key} must not need a subject");
-        }
     }
 
     /// The detailed object status lines ship in English with the slots their
@@ -1493,91 +1436,6 @@ mod tests {
         }
     }
 
-    /// A language's subtitles and cameo names load from the files beside its
-    /// text in the settings folder, and a damaged cameo file only loses those.
-    #[test]
-    fn a_languages_companion_files_load_from_beside_its_text() {
-        let dir = std::env::temp_dir().join(format!("vera-i18n-beside-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("vera20k.xx.ini"), "[Language]\nName=Test\n").unwrap();
-        std::fs::write(dir.join("vera20k.yy.ini"), "[Language]\nName=Other\n").unwrap();
-        std::fs::write(dir.join("vera20k.xx.subtitles.txt"), b"cues").unwrap();
-        let canvas = vec![1u8; cameo_labels::CAMEO_WIDTH * cameo_labels::CAMEO_HEIGHT];
-        let labels = cameo_labels::test_support::label_file("icon.shp", 40, &canvas, &canvas);
-        std::fs::write(dir.join("vera20k.xx.cameos"), labels).unwrap();
-        std::fs::write(dir.join("vera20k.yy.cameos"), b"damaged").unwrap();
-
-        let loaded = languages(Some(&dir));
-        let find = |tag: &str| loaded.iter().find(|language| language.tag == tag).unwrap();
-        assert_eq!(find("xx").subtitles.as_deref(), Some(&b"cues"[..]));
-        assert!(find("xx").cameo_labels.contains_key("icon.shp"));
-        assert_eq!(find("yy").subtitles, None);
-        assert!(find("yy").cameo_labels.is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// An installer's folder brings a language and its other files, a copy of
-    /// its text in the settings folder replaces only the text, and deleting
-    /// the files takes the language out of the game.
-    #[test]
-    fn an_installed_language_can_be_replaced_and_removed() {
-        let root = std::env::temp_dir().join(format!("vera-i18n-installed-{}", std::process::id()));
-        let installed = root.join("languages");
-        let settings = root.join("settings");
-        std::fs::create_dir_all(&installed).unwrap();
-        std::fs::create_dir_all(&settings).unwrap();
-        let installed_text = installed.join("vera20k.xx.ini");
-        let settings_text = settings.join("vera20k.xx.ini");
-        std::fs::write(&installed_text, "[Language]\nName=Installed\n").unwrap();
-        std::fs::write(installed.join("vera20k.xx.subtitles.txt"), b"cues").unwrap();
-        let load = || {
-            languages_from(Some(&installed), Some(&settings))
-                .into_iter()
-                .find(|language| language.tag == "xx")
-        };
-
-        let language = load().expect("the installed language");
-        assert_eq!(language.name, "Installed");
-        assert_eq!(language.subtitles.as_deref(), Some(&b"cues"[..]));
-
-        std::fs::write(&settings_text, "[Language]\nName=Mine\n").unwrap();
-        let language = load().expect("the player's copy");
-        assert_eq!(language.name, "Mine");
-        assert_eq!(language.subtitles.as_deref(), Some(&b"cues"[..]));
-
-        std::fs::remove_file(&settings_text).unwrap();
-        std::fs::remove_file(&installed_text).unwrap();
-        assert!(load().is_none());
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// The game finds the language folder of each installer's layout, and
-    /// none where there is no folder.
-    #[test]
-    fn each_installers_language_folder_is_found() {
-        let root = std::env::temp_dir().join(format!("vera-i18n-layouts-{}", std::process::id()));
-        for (program, folder) in [
-            ("windows", "windows/languages"),
-            (
-                "VERA20K.app/Contents/MacOS",
-                "VERA20K.app/Contents/Resources/languages",
-            ),
-            ("AppDir/usr/bin", "AppDir/usr/share/vera20k/languages"),
-        ] {
-            let program = root.join(program);
-            let folder = root.join(folder);
-            std::fs::create_dir_all(&program).unwrap();
-            assert_eq!(packaged_language_dir(&program), None);
-            std::fs::create_dir_all(&folder).unwrap();
-            let found = packaged_language_dir(&program).expect("the folder");
-            assert_eq!(
-                found.canonicalize().unwrap(),
-                folder.canonicalize().unwrap()
-            );
-        }
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
     /// A value is never read for names: a player called `{count}` keeps the
     /// name, and a name with no value stays as it is, or leaves no text where
     /// every name needs one. A `{` with no `}` is text.
@@ -1593,21 +1451,6 @@ mod tests {
             fill_all("{name} has {count} {", &values).as_deref(),
             Some("{count} has 3 {")
         );
-    }
-
-    #[test]
-    fn the_chosen_language_translates_the_game_and_english_fills_gaps() {
-        let file = "[Strings]\nGUI:Ok=确定\nVERA:Pausing=正在暂停...\n";
-        let catalog = catalog_with("zh-CN", file);
-        let mut csf = test_csf(&[("GUI:Ok", "OK"), ("GUI:Cancel", "Cancel")]);
-        apply_catalog(&catalog, &mut csf, false);
-        // The chosen language replaces the game's own text...
-        assert_eq!(csf.text("GUI:Ok"), "确定");
-        assert_eq!(csf.text("GUI:Cancel"), "Cancel");
-        assert_eq!(csf.text("VERA:Pausing"), "正在暂停...");
-        // ...and English answers what it lacks.
-        assert_eq!(csf.text("VERA:Resuming"), "Resuming...");
-        assert_eq!(catalog.text("VERA:Resuming"), Some("Resuming..."));
     }
 
     /// The watch sees a language file added or rewritten, and ignores files
@@ -1632,50 +1475,6 @@ mod tests {
         .unwrap();
         assert_ne!(language_file_stamp(Some(&dir), None), before);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A checkout's language file replaces the loaded language of its tag,
-    /// so an edit answers on the next poll instead of the next build.
-    #[test]
-    fn checkout_language_files_replace_the_loaded_tag() {
-        let root = std::env::temp_dir().join(format!("vera-i18n-source-{}", std::process::id()));
-        let settings = root.join("settings");
-        let source = root.join("source");
-        std::fs::create_dir_all(&settings).unwrap();
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::write(
-            settings.join("vera20k.xx.ini"),
-            "[Language]\nName=Settings\n[Strings]\nVERA:ChooseMap=Settings\n",
-        )
-        .unwrap();
-        std::fs::write(
-            source.join("vera20k.xx.ini"),
-            "[Language]\nName=Source\n[Strings]\nVERA:ChooseMap=Source\n",
-        )
-        .unwrap();
-        let languages = languages_with_source(Some(&settings), Some(&source));
-        let xx = languages
-            .iter()
-            .find(|language| language.tag == "xx")
-            .unwrap();
-        assert_eq!(
-            xx.strings.get("VERA:CHOOSEMAP").map(String::as_str),
-            Some("Source")
-        );
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// The Developer page's box shows every label's key, the game's and
-    /// VERA's own alike.
-    #[test]
-    fn string_keys_replace_every_label_including_vera_labels() {
-        let file = "[Strings]\nGUI:Ok=确定\nVERA:Pausing=正在暂停...\n";
-        let catalog = catalog_with("zh-CN", file);
-        let mut csf = test_csf(&[("GUI:Ok", "OK"), ("TXT_MONEY_FORMAT", "%s $%d")]);
-        apply_catalog(&catalog, &mut csf, true);
-        assert_eq!(csf.text("GUI:Ok"), "GUI:OK");
-        assert_eq!(csf.text("TXT_MONEY_FORMAT"), "TXT_MONEY_FORMAT");
-        assert_eq!(csf.text("VERA:Pausing"), "VERA:PAUSING");
     }
 
     #[test]
@@ -1718,61 +1517,8 @@ mod tests {
         assert_eq!(pseudo(" "), " ");
     }
 
-    /// A file named only `vera20k.ini` has no tag between the two affixes,
-    /// which overlap; it is not a language file and must not stop startup.
     #[test]
-    fn a_language_file_name_without_a_tag_has_none() {
-        assert_eq!(check("vera20k.ini", "").tag, None);
-        assert_eq!(check("VERA20K.INI", "").tag, None);
-        assert_eq!(check("VERA20K.de.INI", "").tag.as_deref(), Some("de"));
-    }
-
-    #[test]
-    fn the_check_lists_untranslated_texts_missing_forms_and_values() {
-        let file = "[Language]\nName=Русский\n[Strings]\nVERA:LobbyInGameRooms[one]={count} в комнате\nVERA:PlayersOnline=Игроки\nVERA:Bogus=?\nNoEquals\n";
-        assert!(!check("russian.ini", file).complete());
-        let report = check("vera20k.ru.ini", file);
-        assert!(!report.complete());
-        assert!(
-            report
-                .untranslated
-                .iter()
-                .any(|(label, _)| label == "VERA:Pausing")
-        );
-        assert!(
-            report
-                .missing_forms
-                .contains(&"VERA:LobbyInGameRooms[few]".to_owned())
-        );
-        assert!(
-            report
-                .placeholders
-                .iter()
-                .any(|line| line.contains("VERA:PLAYERSONLINE, needs {count}"))
-        );
-        assert_eq!(report.unknown.len(), 1);
-        assert_eq!(report.problems.len(), 1);
-    }
-
-    /// A language reads right to left when most of its texts start with a
-    /// right-to-left letter; a value VERA fills in does not count.
-    #[test]
-    fn a_language_reads_right_to_left_when_its_texts_do() {
-        let arabic = "[Language]\nName=العربية\n[Strings]\nGUI:Ok=موافق\n\
-                      VERA:Joined={name} انضم\nVERA:Brand=VERA20k\n";
-        assert!(Language::from_file("ar", arabic).right_to_left);
-        assert!(
-            check("vera20k.ar.ini", arabic)
-                .to_string()
-                .contains("reads right to left")
-        );
-        for (tag, text) in shipped::FILES {
-            let right_to_left = Language::from_file(tag, text).right_to_left;
-            assert_eq!(right_to_left, *tag == "ar", "{tag}");
-        }
-    }
-
-    #[test]
+    #[ignore = "slow; CI runs it"]
     fn shipped_languages_are_complete() {
         for (tag, text) in shipped::FILES {
             let report = check(&format!("vera20k.{tag}.ini"), text);

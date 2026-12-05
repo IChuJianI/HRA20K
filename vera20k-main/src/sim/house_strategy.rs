@@ -33,7 +33,9 @@
 //!    state four sells everything and sends everyone hunting.
 //! 5. In a nonzero game mode, a house outside state three with no live
 //!    building whose type has `Factory=` sells everything and sends everyone
-//!    hunting as well (`0x004FD879..0x004FD904`); then a house that must
+//!    hunting as well (`0x004FD879..0x004FD904`); in original RA2 only one
+//!    with a tracked building (game.exe `0x004E8C53..0x004E8CD4`, `+0x230`);
+//!    then a house that must
 //!    rebuild its economy (Check_Build_Need, asked first) runs
 //!    Manage_Build_Queue (`sim::ai_build_need`). Phobos
 //!    `[General] AIFireSale=`/`AIAllToHunt=` gate only these two last-legs
@@ -58,6 +60,8 @@ use crate::sim::world::FrameEffects;
 use crate::map::entities::EntityCategory;
 use crate::rules::rule_policy::RulePolicy;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::entity_store::EntityStore;
+use crate::sim::ext_modules::module_claims;
 use crate::sim::house_diplomacy::HouseAlliances;
 use crate::sim::house_state::HouseState;
 use crate::sim::houses::Houses;
@@ -66,6 +70,7 @@ use crate::sim::mission::authority::LiveReadyInputProvider;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::production::{SellOrder, sell_back};
 use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::team_script_vm::leave_team;
 use crate::sim::world::Simulation;
 
 /// `0x004FD918..0x004FD928`: `RandomRanged(1, 7) + 105`.
@@ -157,19 +162,44 @@ fn building_strategy(
     // `0x004FD848..0x004FD911`: urgency slot 0 is the missing factory (4),
     // slot 1 Check_Build_Need's answer (0 or 1), both asked before either
     // acts; from level 4 down, slot 0's sells off and hunts and slot 1's
-    // runs Manage_Build_Queue.
+    // runs Manage_Build_Queue. Original RA2 (game.exe `0x004E8C53..0x004E8CD4`)
+    // sets slot 0 only for a house with a tracked building (`+0x230`, the
+    // `+0x2F0` here), and asks the same again before it sells and hunts.
     let no_factory = policy.runs_ai_strategy()
-        && sim
-            .houses
-            .get(&owner)
-            .is_some_and(|house| house.strategy_emergency().mode() != 3)
-        && !has_live_factory(sim, rules, owner);
-    let build_need =
-        policy.runs_ai_strategy() && crate::sim::ai_build_need::check_build_need(sim, rules, owner);
+        && sim.houses.get(&owner).is_some_and(|house| {
+            house.strategy_emergency().mode() != 3
+                && (!rules.ra2() || house.tracking().buildings() >= 1)
+        })
+        && !has_live_factory(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.houses,
+            rules,
+            owner,
+        );
+    let build_need = policy.runs_ai_strategy()
+        && crate::sim::ai_build_need::check_build_need(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.production,
+            &sim.session,
+            &sim.houses,
+            rules,
+            owner,
+        );
     if no_factory {
         last_legs_actions(sim, rules, owner, registry, frame_effects);
     }
-    if build_need {
+    // VERA: a Wasm module that claimed `Production` manages the build
+    // queue instead (RFC 0001 6i, `sim::ext_modules::claims`).
+    if build_need
+        && !module_claims(
+            &sim.houses,
+            &sim.ext_modules,
+            owner,
+            vera20k_wasm_ext::DOMAIN_PRODUCTION,
+        )
+    {
         crate::sim::ai_build_need::manage_build_queue(sim, rules, owner, registry, frame_effects);
     }
 
@@ -191,8 +221,24 @@ fn sell_off_and_hunt(
         "{} sells off and hunts ({why})",
         sim.interner.resolve(owner)
     );
-    fire_sale(sim, rules, owner, registry, frame_effects);
-    all_to_hunt(sim, rules, owner, registry, frame_effects);
+    // VERA: a Wasm module's claims take the sale (`Production`) and the
+    // hunt (`Forces`) from the native AI (RFC 0001 6i).
+    if !module_claims(
+        &sim.houses,
+        &sim.ext_modules,
+        owner,
+        vera20k_wasm_ext::DOMAIN_PRODUCTION,
+    ) {
+        fire_sale(sim, rules, owner, registry, frame_effects);
+    }
+    if !module_claims(
+        &sim.houses,
+        &sim.ext_modules,
+        owner,
+        vera20k_wasm_ext::DOMAIN_FORCES,
+    ) {
+        all_to_hunt(sim, rules, owner, registry, frame_effects);
+    }
 }
 
 /// `0x004FD8F7..0x004FD907`, the no-factory block's calls, as Phobos
@@ -244,12 +290,26 @@ fn phobos_last_legs_actions(
                 None => false,
             }
         };
-        if sale_due {
+        if sale_due
+            && !module_claims(
+                &sim.houses,
+                &sim.ext_modules,
+                owner,
+                vera20k_wasm_ext::DOMAIN_PRODUCTION,
+            )
+        {
             log::debug!("{} sells off on its last legs", sim.interner.resolve(owner));
             fire_sale(sim, rules, owner, registry, frame_effects);
         }
     }
-    if rules.general.ai_all_to_hunt {
+    if rules.general.ai_all_to_hunt
+        && !module_claims(
+            &sim.houses,
+            &sim.ext_modules,
+            owner,
+            vera20k_wasm_ext::DOMAIN_FORCES,
+        )
+    {
         all_to_hunt(sim, rules, owner, registry, frame_effects);
     }
 }
@@ -362,13 +422,19 @@ fn forget_defeated_enemy(
 /// `0x004FD879..0x004FD8C3`: a building in the house's list (House+0x68)
 /// that is alive (`+0x90`), not in limbo (`+0x81`) and whose type has
 /// `Factory=` (`+0xEB8`).
-fn has_live_factory(sim: &Simulation, rules: &RuleSet, owner: InternedId) -> bool {
-    sim.houses.get(&owner).is_some_and(|house| {
+fn has_live_factory(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    houses: &Houses,
+    rules: &RuleSet,
+    owner: InternedId,
+) -> bool {
+    houses.get(&owner).is_some_and(|house| {
         house.base_projection().buildings().iter().any(|&id| {
-            sim.substrate.entities.get(id).is_some_and(|building| {
+            entities.get(id).is_some_and(|building| {
                 building.is_ai_alive()
                     && !building.lifecycle.in_limbo()
-                    && sim
+                    && interner
                         .object_type(building.type_ref(), rules)
                         .is_some_and(|ty| ty.has_factory())
             })
@@ -481,14 +547,24 @@ pub(crate) fn all_to_hunt(
             crate::sim::passenger::garrison_eject::sell_building_occupants(
                 sim,
                 rules,
-                registry,
                 id,
                 crate::sim::passenger::garrison_eject::GarrisonEjectMode::Hunt,
                 frame_effects,
             );
             continue;
         }
-        sim.leave_team(id, false, rules, frame_effects);
+        leave_team(
+            sim.object_placement_scope_depth(),
+            &mut sim.substrate.entities,
+            &mut sim.substrate.call_follow_ups,
+            &sim.session,
+            &mut sim.team_script_vm,
+            &sim.houses,
+            &mut sim.trigger_runtime,
+            id,
+            false,
+        );
+        sim.apply_call_follow_ups(rules, frame_effects);
         let _ = sim.mission_queue_exact(
             id,
             hunt,

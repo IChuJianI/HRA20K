@@ -5,6 +5,7 @@
 use super::*;
 use crate::sim::house_state::HouseState;
 use crate::sim::world::PlacementEvidence;
+use crate::sim::world::path_grid_snapshot;
 
 fn packet() -> &'static serde_json::Value {
     crate::test_fixture::json("tools/spatial_oracle/astar_threat_inputs.json")
@@ -124,14 +125,19 @@ fn invalid_grid_dependencies_fail_before_mutation() {
     assert!(grid.at_padded_index(LENGTH as i32).is_err());
     let (mut sim, rules, _) = fixture(7);
     actor(&mut sim, &rules, (13, 15));
-    let map = sim.resolved_terrain.take();
+    let map = sim.map.resolved_terrain.take();
     let before = sim.state_hash();
     assert!(
-        sim.house_threat_at_cell(sim.interner.get("Russians").unwrap(), (13, 15))
-            .is_err()
+        house_threat_at_cell(
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            sim.interner.get("Russians").unwrap(),
+            (13, 15)
+        )
+        .is_err()
     );
     assert_eq!(sim.state_hash(), before);
-    sim.resolved_terrain = map;
+    *sim.map.resolved_terrain = map;
 }
 
 #[test]
@@ -280,18 +286,21 @@ fn real_garrison_append_and_complete_ejection_refresh_the_existing_building_cach
             .cached_spatial_threat(),
         Some(7)
     );
-    assert!(sim.apply_command_with_overlays(
-        None,
-        "Americans",
-        &crate::sim::command::Command::CaptureBuilding {
-            engineer_id: passenger,
-            target_building_id: building,
-        },
-        &rules,
-        Some(&registry),
-        &mut crate::sim::world::FrameEffects::default(),
-    ));
-    let grid = sim.path_grid_snapshot().unwrap();
+    assert!(
+        (sim.apply_command_with_overlays(
+            crate::sim::command::CommandSender::Player(None),
+            "Americans",
+            &crate::sim::command::Command::CaptureBuilding {
+                engineer_id: passenger,
+                target_building_id: building,
+            },
+            &rules,
+            Some(&registry),
+            &mut crate::sim::world::FrameEffects::default(),
+        ))
+        .is_ok()
+    );
+    let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
     for _ in 0..64 {
         sim.advance_tick(&[], Some(&rules), Some(&grid), Some(&registry), 67);
         if sim
@@ -343,7 +352,6 @@ fn real_garrison_append_and_complete_ejection_refresh_the_existing_building_cach
     crate::sim::passenger::garrison_eject::sell_building_occupants(
         &mut sim,
         &rules,
-        Some(&registry),
         building,
         crate::sim::passenger::garrison_eject::GarrisonEjectMode::Release,
         &mut crate::sim::world::FrameEffects::default(),
@@ -486,6 +494,29 @@ fn threat_receivers_ask_their_own_ally_masks() {
             interner.resolve(owner)
         );
     }
+}
+
+/// The presentation copy keeps every House body under its key, in the
+/// registration order a draw reads (`Houses::order`), even though the bodies
+/// clone on the worker pool.
+#[test]
+fn the_presentation_copy_carries_every_house_in_registration_order() {
+    let mut sim = Simulation::new();
+    let allied = sim.interner.intern("Americans");
+    let soviet = sim.interner.intern("Russians");
+    // Register in the opposite order to the interned keys.
+    sim.houses
+        .register(HouseState::new(soviet, 1, None, false, 0, 20));
+    sim.houses
+        .register(HouseState::new(allied, 0, None, true, 0, 10));
+
+    let copy = sim.presentation_copy(None, None);
+
+    assert_eq!(copy.houses.order(), &[soviet, allied]);
+    assert_eq!(copy.houses.get(&allied).unwrap().side_index(), 0);
+    assert!(copy.houses.get(&allied).unwrap().is_human());
+    assert_eq!(copy.houses.get(&soviet).unwrap().side_index(), 1);
+    assert!(!copy.houses.get(&soviet).unwrap().is_human());
 }
 
 /// The presentation copy of the world holds no House threat grid, and the

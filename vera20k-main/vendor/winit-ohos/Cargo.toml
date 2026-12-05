@@ -25,6 +25,6 @@ smol_str = "0.2"
 winit_official = { package = "winit", version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 
 # winit refuses to compile for Android without a backend feature; this adds the
-# NativeActivity backend while the desktop features above stay on.
+# GameActivity backend while the desktop features above stay on.
 [target.'cfg(target_os = "android")'.dependencies]
-winit_official = { package = "winit", version = "0.30.13", default-features = false, features = ["android-native-activity"] }
+winit_official = { package = "winit", version = "0.30.13", default-features = false, features = ["android-game-activity"] }

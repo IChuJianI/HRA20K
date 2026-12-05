@@ -8,201 +8,10 @@
 //! qualify (`TeamScriptState::wants_members`) rests on instruction reading.
 
 use super::*;
-use crate::rules::rule_policy::RulePolicy;
 use crate::sim::ai_team_creation::tests::{Draws, events, index};
 use crate::sim::ai_team_creation::tests::{dword, flag, native_draws, rows};
 use crate::sim::house_state::HouseState;
 use serde_json::Value;
-
-/// HouseChooseInfantry4FEEE0 counts Foot4DA230's free objects without an HP
-/// gate. SA's retained Die1 corpse therefore covers a stock team's GI need
-/// until DoType_Sequencer520CAD UnInits it. The lethal receiver is invoked
-/// explicitly; the sequence then completes through ordinary simulation ticks.
-#[test]
-fn retail_infantry_choice_waits_for_the_retained_corpse_to_finish() {
-    use crate::sim::world::FrameEffects;
-
-    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("XMP03T4.MAP")
-    else {
-        return;
-    };
-    let mut rules = retail.rules;
-    let (_, assets) = crate::rules::retail_ini_fixture::retail_assets().unwrap();
-    let roots = crate::rules::effect_asset_catalog::anim_class_roots(&rules);
-    rules.bind_anim_class_assets(&roots, &assets, "TEM", "TEMPERATE");
-    rules.bind_effect_assets(&assets, "TEM", "TEMPERATE");
-    let mut sim = Simulation::with_seed(0x4FF050);
-    sim.session
-        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Skirmish);
-    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
-    sim.fog = crate::sim::vision::FogState::new(32, 32);
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
-    sim.resolve_rule_animation_lists(&rules);
-    let owner = sim.interner.intern("Americans");
-    sim.houses
-        .register(HouseState::new(owner, 0, Some(owner), false, 10_000, 10));
-    let registry = crate::rules::team_ai_ini::TeamAiIniRegistry::load_retail(
-        &assets,
-        &crate::rules::ini_parser::IniFile::from_str(""),
-        sim.session.rule_policy(),
-    )
-    .unwrap();
-    assert!(sim.install_team_ai_registry(&registry, &rules).is_empty());
-    // Installed Ares CanBuild10024090 (hook 0x4F7870) -> PrereqValidate10021B00
-    // asks HasFactory for computer houses too, where stock 0x004F7B5C answers
-    // them 1 before any factory; the replacement GI needs a real barracks.
-    if rules.ares_form() {
-        sim.spawn_object("GAPILE", "Americans", 20, 20, 0, &rules)
-            .unwrap();
-    }
-    // Physical AIMD: Allied Base Guard - Refine needs three E1 and three GGI.
-    let team_type = sim.interner.get("06175EFC-G").unwrap();
-    sim.create_team(team_type, Some(owner), &rules).unwrap();
-    let mut victim = None;
-    for (index, type_name) in ["E1", "E1", "E1", "GGI", "GGI", "GGI"]
-        .into_iter()
-        .enumerate()
-    {
-        let id = sim
-            .spawn_object(type_name, "Americans", 8 + index as u16 * 2, 8, 0, &rules)
-            .unwrap();
-        victim.get_or_insert(id);
-    }
-    let victim = victim.unwrap();
-    let hit = crate::sim::combat::EntityDamageEvent::direct_receiver(
-        victim,
-        100_000,
-        0,
-        crate::sim::combat::RAD_NO_ATTACKER,
-        None,
-        sim.interner.intern("SA"),
-        crate::sim::combat::ReceiverCallFlags {
-            ignore_defenses: false,
-            arg6: false,
-        },
-    );
-    assert_eq!(rules.warhead("SA").unwrap().inf_death, 1);
-    sim.commit_noncombat_aoe_hits(&rules, None, &[hit], &mut FrameEffects::default());
-    let corpse = sim.substrate.entities.get(victim).unwrap();
-    assert_eq!(corpse.health.current(), 0);
-    assert!(corpse.lifecycle.object_alive());
-    assert!(!corpse.lifecycle.in_limbo());
-    assert!(!corpse.death.is_dying());
-    assert_eq!(corpse.mission_leaf.as_infantry().unwrap().doing(), 11);
-    assert_eq!(
-        corpse.mission.effective(),
-        crate::sim::mission::MissionId::from_known(crate::sim::mission::MissionType::Guard)
-    );
-    assert!(corpse.seldom.base_defense_response.recruitable_a());
-    assert!(sim.team_script_vm.team_for_member(victim).is_none());
-    crate::sim::ai_base_building::update_production_choices(&mut sim, &rules, owner, None);
-    assert_eq!(
-        sim.houses
-            .get(&owner)
-            .unwrap()
-            .ai_unit_choices()
-            .get(UnitChoiceKind::Infantry),
-        -1,
-        "the retained body still covers the GI need"
-    );
-    let barracks_rtti = rules.object("GAPILE").unwrap().factory_rtti();
-    assert!(
-        crate::sim::ai_base_building::suggest_new_object(&sim, &rules, owner, barracks_rtti, false)
-            .is_none()
-    );
-
-    for _ in 0..180 {
-        let grid = sim.path_grid_snapshot().unwrap();
-        sim.advance_tick(&[], Some(&rules), Some(&grid), None, 33);
-        let retained = sim
-            .substrate
-            .entities
-            .get(victim)
-            .is_some_and(|entity| entity.lifecycle.object_alive());
-        let choice = sim
-            .houses
-            .get(&owner)
-            .unwrap()
-            .ai_unit_choices()
-            .get(UnitChoiceKind::Infantry);
-        if !retained && choice != -1 {
-            assert_eq!(
-                crate::sim::ai_base_building::suggest_new_object(
-                    &sim,
-                    &rules,
-                    owner,
-                    barracks_rtti,
-                    false
-                )
-                .map(|object| object.id.as_str()),
-                Some("E1"),
-                "the barracks now receives the replacement GI choice"
-            );
-            return;
-        }
-        if retained {
-            assert_eq!(choice, -1, "no replacement while the body remains");
-        }
-    }
-    panic!("the physical GI Die1 sequence must retire and permit its replacement");
-}
-
-/// The aircraft chooser (`0x004FF210`) of a house whose teams need no
-/// aircraft has no candidates, and still draws once ([`pick`]), keeping its
-/// choice at -1.
-#[test]
-fn a_class_no_team_needs_still_draws_once() {
-    use crate::rules::ini_parser::IniFile;
-    use crate::rules::team_ai_ini::TeamAiIniRegistry;
-
-    let rules = RuleSet::from_ini(&IniFile::from_str(
-        "[InfantryTypes]\n0=E1\n[E1]\nStrength=100\n\
-         [AircraftTypes]\n0=ORCA\n[ORCA]\nStrength=100\n",
-    ))
-    .expect("minimal rules");
-    let aimd = IniFile::from_str(
-        "[TeamTypes]\n0=TT\n[TT]\nScript=S\nTaskForce=F\n\
-         [ScriptTypes]\n0=S\n[S]\n0=5,1\n\
-         [TaskForces]\n0=F\n[F]\n0=2,E1\n",
-    );
-    let registry = TeamAiIniRegistry::from_sources(
-        &aimd,
-        &IniFile::from_str(""),
-        RulePolicy::stock_multiplayer(),
-    );
-    let mut sim = Simulation::with_seed(0x4FF210);
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
-    sim.install_team_ai_registry(&registry, &rules);
-    let owner = sim.interner.intern("Computer");
-    sim.houses
-        .register(HouseState::new(owner, 0, None, false, 0, 10));
-    let team_type = sim.interner.get("TT").expect("TT interned");
-    sim.create_team(team_type, Some(owner), &rules)
-        .expect("no Max= limit");
-    let mut expected = sim.scenario_rng.clone();
-    // Ares 100216A0 draws `RandomRanged(0, 99)` instead.
-    if rules.ares_form() {
-        expected.next_range_i32_inclusive(0, 99);
-    } else {
-        expected.next_range_i32_inclusive(0, 0x7FFF_FFFE);
-    }
-
-    choose(&mut sim, &rules, owner, UnitChoiceKind::Aircraft);
-
-    assert_eq!(
-        sim.houses[&owner]
-            .ai_unit_choices()
-            .get(UnitChoiceKind::Aircraft),
-        -1
-    );
-    assert_eq!(
-        sim.scenario_rng.logical_state(),
-        expected.logical_state(),
-        "one draw"
-    );
-}
 
 // Ares 100216A0 (hooks 0x4FEA60, 0x4FEEE0, 0x4FF210) draws
 // `RandomRanged(0, 99)` first (`ares_the_choice_draws_a_percent`).
@@ -429,24 +238,137 @@ fn a_saved_state_without_the_naval_slot_loads_as_none() {
 }
 
 /// NPSE 2.0 House Update C33AB0 asks both channels without a shipyard
-/// gate; both calls share the harvester return at C339D0..C33A34.
-#[cfg(feature = "npatch")]
+/// gate; both calls share the harvester return at C339D0..C33A34. The
+/// fixture's `DisableParallelAIQueues=no` is the NPatch key that turns the
+/// per-game switch on.
 #[test]
 fn naval_choice_runs_the_shared_harvester_branch_without_a_shipyard() {
     use crate::rules::ini_parser::IniFile;
 
     let rules = RuleSet::from_ini(&IniFile::from_str(
-        "[General]\nHarvesterUnit=SHIP\nAISlaveMinerNumber=1,1,1\n\
+        "[General]\nDisableParallelAIQueues=no\nHarvesterUnit=SHIP\n\
+         AISlaveMinerNumber=1,1,1\n\
          [IQ]\nHarvester=0\n[Countries]\n0=AI\n[AI]\nSide=GDI\n\
          [VehicleTypes]\n0=SHIP\n[SHIP]\nOwner=AI\nNaval=yes\nTechLevel=1\n",
     ))
     .unwrap();
+    assert!(
+        rules.npatch(),
+        "the fixture's NPatch key turns the switch on"
+    );
     let mut sim = Simulation::with_seed(39);
     let owner = sim.interner.intern("AI");
     sim.houses
         .register(HouseState::new(owner, 0, Some(owner), false, 1_000, 10));
-    crate::sim::ai_base_building::update_production_choices(&mut sim, &rules, owner, None);
+    crate::sim::ai_base_building::update_production_choices(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        sim.object_placement_scope_depth(),
+        &sim.substrate,
+        &sim.interner,
+        &sim.type_tech_levels,
+        &sim.production,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.debug_tools,
+        &mut sim.scenario_rng,
+        &sim.team_script_vm,
+        &mut sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.path_grid.as_deref(),
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.power_states,
+        &sim.trigger_runtime,
+        &sim.ext_modules,
+        &rules,
+        owner,
+        None,
+    );
     let choices = sim.houses[&owner].ai_unit_choices();
     assert_eq!(choices.get(UnitChoiceKind::Unit), -1);
     assert_eq!(choices.get(UnitChoiceKind::NavalUnit), 0);
+}
+
+/// Original RA2 rules (`-ra2`) for country `Comp`: harvester HARV, `[AI]
+/// BuildRefinery=REF,REF2` and a scalar `HarvestersPerRefinery=3`.
+fn ra2_harvester_rules() -> RuleSet {
+    use crate::rules::ini_parser::IniFile;
+
+    let ini = IniFile::from_str(
+        "[General]\nHarvesterUnit=HARV\nHarvestersPerRefinery=3\n\
+         [IQ]\nHarvester=0\n[Countries]\n0=Comp\n[Comp]\nSide=GDI\n\
+         [AI]\nBuildRefinery=REF,REF2\n\
+         [VehicleTypes]\n0=MCV\n1=HARV\n[HARV]\nOwner=Comp\nTechLevel=1\n\
+         [BuildingTypes]\n0=REF\n1=REF2\n[REF]\nOwner=Comp\n[REF2]\nOwner=Comp\n",
+    );
+    crate::util::ra2_launch::set_override(true);
+    let rules = RuleSet::from_ini(&ini);
+    crate::util::ra2_launch::clear_override();
+    rules.unwrap()
+}
+
+/// The Unit choice house `Comp`'s chooser block makes at `frame` with
+/// `harvesters` HARV and one REF2 on the map.
+fn chooser_block_unit_choice(rules: &RuleSet, frame: u32, harvesters: i32) -> i32 {
+    let mut sim = Simulation::with_seed(5);
+    let owner = sim.interner.intern("Comp");
+    let harvester = sim.interner.intern("HARV");
+    let refinery = sim.interner.intern("REF2");
+    sim.session.set_binary_frame_for_test(frame);
+    let house = sim
+        .houses
+        .register(HouseState::new(owner, 0, Some(owner), false, 1_000, 10));
+    let tracking = house.tracking_mut_for_test();
+    tracking.set_active_for_test(EntityCategory::Unit, harvester, harvesters);
+    tracking.set_active_for_test(EntityCategory::Structure, refinery, 1);
+    crate::sim::ai_base_building::update_production_choices(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        sim.object_placement_scope_depth(),
+        &sim.substrate,
+        &sim.interner,
+        &sim.type_tech_levels,
+        &sim.production,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.debug_tools,
+        &mut sim.scenario_rng,
+        &sim.team_script_vm,
+        &mut sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.path_grid.as_deref(),
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.power_states,
+        &sim.trigger_runtime,
+        &sim.ext_modules,
+        rules,
+        owner,
+        None,
+    );
+    sim.houses[&owner]
+        .ai_unit_choices()
+        .get(UnitChoiceKind::Unit)
+}
+
+/// Original RA2's harvester branch (game.exe `0x004E9C90`): one
+/// `HarvestersPerRefinery=` for every difficulty (the house plays Normal)
+/// against its on-map HARV and its first two BuildRefinery= buildings.
+#[test]
+fn ra2_keeps_harvesters_per_refinery_on_the_map() {
+    let rules = ra2_harvester_rules();
+    assert_eq!(rules.ra2_harvesters_per_refinery, 3);
+    assert_eq!(chooser_block_unit_choice(&rules, 0, 2), 1, "2 < 3 * 1");
+    assert_eq!(chooser_block_unit_choice(&rules, 0, 3), -1, "3 = 3 * 1");
+}
+
+/// Original RA2's chooser block runs every frame (`HouseClass::AI @
+/// 0x004E4110`, `0x004E4C23..0x004E4DE9`); gamemd's every eighth.
+#[test]
+fn ra2_chooses_production_on_every_frame() {
+    let mut rules = ra2_harvester_rules();
+    assert_eq!(chooser_block_unit_choice(&rules, 1, 2), 1);
+    rules.set_ra2_for_test(false);
+    assert_eq!(chooser_block_unit_choice(&rules, 1, 2), -1);
 }

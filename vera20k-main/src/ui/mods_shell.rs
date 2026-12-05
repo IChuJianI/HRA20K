@@ -2,7 +2,7 @@
 //! A family page shaped like the movie list `0x129`: the mods in the `Mods`
 //! folder with the original game first, what the selected one says of itself,
 //! and Use This Mod, Check Files, New Mod, Add Mod, Open Mods Folder and Back
-//! (docs/modding.md).
+//! (docs/en/modding.md).
 //!
 //! The rows and the choice belong to `app::mods`; this is the page's shape.
 
@@ -19,8 +19,22 @@ pub(crate) const OPEN_FOLDER: u16 = 0x7E32;
 pub(crate) const BACK: u16 = 0x7E33;
 pub(crate) const CHECK: u16 = 0x7E34;
 pub(crate) const NEW: u16 = 0x7E35;
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android"
+))]
 pub(crate) const ADD: u16 = 0x7E36;
+/// Android: remove the selected mod's folder (the app owns it).
+#[cfg(target_os = "android")]
+pub(crate) const DELETE: u16 = 0x7E37;
+/// Android: add a home-screen shortcut for the selected mod.
+#[cfg(target_os = "android")]
+pub(crate) const PIN: u16 = 0x7E38;
+/// Android: rename the selected mod's folder.
+#[cfg(target_os = "android")]
+pub(crate) const RENAME: u16 = 0x7E39;
 
 /// The Options button's caption and the page's heading.
 pub(crate) const TITLE_KEY: &str = "VERA:Mods";
@@ -40,6 +54,16 @@ pub(crate) const HINT_TEXT: u16 = 0x7E40;
 pub(crate) const DETAIL_TEXTS: [u16; 5] = [0x7E41, 0x7E42, 0x7E43, 0x7E44, 0x7E45];
 pub(crate) const PROMPT_TEXT: u16 = 0x7E46;
 
+/// Android: New Mod's and Rename Mod's name dialog, a page dialog rather than
+/// a message box so the edit keeps its text and focus across frames. Hidden
+/// until one of them opens it (`app::shell_mods`).
+#[cfg(target_os = "android")]
+pub(crate) const NAME_EDIT: u16 = 0x7E62;
+#[cfg(target_os = "android")]
+pub(crate) const NAME_OK: u16 = 0x7E63;
+#[cfg(target_os = "android")]
+pub(crate) const NAME_CLOSE: u16 = 0x7E64;
+
 /// The page's buttons, then its statics in the order they paint.
 pub(crate) fn nodes() -> NodeSpec {
     let text = |id: u16, align: ShellAlign| {
@@ -47,29 +71,117 @@ pub(crate) fn nodes() -> NodeSpec {
             .id(id.into())
             .with(Prop::Align, Value::Int(align.0.into()))
     };
-    PAGE.nodes()
+    let page = PAGE
+        .nodes()
         .child(text(HINT_TEXT, ShellAlign::NONE))
         .children(DETAIL_TEXTS.map(|id| text(id, ShellAlign::NONE)))
-        .child(text(PROMPT_TEXT, ShellAlign::H_CENTER).label(PROMPT_KEY))
+        .child(text(PROMPT_TEXT, ShellAlign::H_CENTER).label(PROMPT_KEY));
+    #[cfg(target_os = "android")]
+    let page = page.children(name_dialog_nodes());
+    page
+}
+
+/// Android: the name dialog in window pixels, on the message box template's
+/// dialog, text body and two buttons, so it sits where the Mods page's boxes
+/// do (`App::name_dialog_parts`).
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NameDialogRects {
+    /// The panel: the template's dialog in `PUDLGBGN.SHP`'s shape.
+    pub(crate) panel: RectPx,
+    /// Where the hint and the name field start, as a box's text does.
+    pub(crate) body: RectPx,
+    pub(crate) ok: RectPx,
+    pub(crate) close: RectPx,
+}
+
+#[cfg(target_os = "android")]
+impl NameDialogRects {
+    /// `aspect`: the panel art's height over its width, when it is loaded;
+    /// the panel keeps that shape, centred on the template's dialog.
+    pub(crate) fn new(
+        dialog: RectPx,
+        body: RectPx,
+        ok: RectPx,
+        close: RectPx,
+        aspect: Option<f32>,
+    ) -> Self {
+        let h = aspect
+            .filter(|aspect| aspect.is_finite() && *aspect > 0.0)
+            .map_or(dialog.h, |aspect| {
+                ((dialog.w as f32 * aspect).round() as i32).max(80)
+            });
+        let y = dialog.y + (dialog.h - h) / 2;
+        Self {
+            panel: RectPx::new(dialog.x, y.max(0), dialog.w, h),
+            body,
+            ok,
+            close,
+        }
+    }
+
+    /// OK's or Close's window.
+    pub(crate) fn rect_of(&self, id: u16) -> Option<RectPx> {
+        match id {
+            NAME_OK => Some(self.ok),
+            NAME_CLOSE => Some(self.close),
+            _ => None,
+        }
+    }
+}
+
+/// Android: the name dialog's widgets, flat under the page's dialog: the edit,
+/// which only takes keys (the overlay paints its field and the hint), OK and
+/// Close. `app::shell_mods` shows them and places them.
+#[cfg(target_os = "android")]
+fn name_dialog_nodes() -> [NodeSpec; 3] {
+    let hidden = |spec: NodeSpec| spec.with(Prop::Visible, Value::Bool(false));
+    let button =
+        |id: u16, key: &str| hidden(NodeSpec::new(NodeKind::Button).id(id.into()).label(key));
+    [
+        hidden(NodeSpec::new(NodeKind::Edit).id(NAME_EDIT.into())),
+        button(NAME_OK, "TXT_OK"),
+        button(NAME_CLOSE, "VERA:Close"),
+    ]
 }
 
 /// The mod actions in the right column, Back on the bottom row.
+///
+/// Android has no file manager path into the app's storage: Add Mod picks
+/// through the system file manager, Open Folder becomes Export Mod through
+/// its folder picker, and Rename, Delete and Add Desktop Entry join the
+/// column (`docs/en/android.md`).
+#[cfg(target_os = "android")]
+pub(crate) const ACTIONS: &[MenuPageButtonSpec] = &[
+    MenuPageButtonSpec::new(USE, 122, "VERA:ModUse", "VERA:ModUseHelp"),
+    MenuPageButtonSpec::new(CHECK, 149, "VERA:ModCheck", "VERA:ModCheckHelp"),
+    MenuPageButtonSpec::new(NEW, 176, "VERA:ModNew", "VERA:ModNewHelp"),
+    MenuPageButtonSpec::new(ADD, 203, "VERA:ModAdd", "VERA:ModAddHelp"),
+    MenuPageButtonSpec::new(OPEN_FOLDER, 230, "VERA:ModExport", "VERA:ModExportHelp"),
+    MenuPageButtonSpec::new(RENAME, 257, "VERA:ModRename", "VERA:ModRenameHelp"),
+    MenuPageButtonSpec::new(DELETE, 284, "VERA:ModDelete", "VERA:ModDeleteHelp"),
+    MenuPageButtonSpec::new(PIN, 311, "VERA:ModPin", "VERA:ModPinHelp"),
+];
+
+#[cfg(not(target_os = "android"))]
+pub(crate) const ACTIONS: &[MenuPageButtonSpec] = &[
+    MenuPageButtonSpec::new(USE, 122, "VERA:ModUse", "VERA:ModUseHelp"),
+    MenuPageButtonSpec::new(CHECK, 149, "VERA:ModCheck", "VERA:ModCheckHelp"),
+    MenuPageButtonSpec::new(NEW, 176, "VERA:ModNew", "VERA:ModNewHelp"),
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    MenuPageButtonSpec::new(ADD, 203, "VERA:ModAdd", "VERA:ModAddHelp"),
+    MenuPageButtonSpec::new(
+        OPEN_FOLDER,
+        230,
+        "VERA:ModsOpenFolder",
+        "VERA:ModsOpenFolderHelp",
+    ),
+];
+
 pub(crate) const PAGE: MenuPageSpec = MenuPageSpec {
     dialog: DIALOG,
     title_key: TITLE_KEY,
-    stacked: &[
-        MenuPageButtonSpec::new(USE, 122, "VERA:ModUse", "VERA:ModUseHelp"),
-        MenuPageButtonSpec::new(CHECK, 149, "VERA:ModCheck", "VERA:ModCheckHelp"),
-        MenuPageButtonSpec::new(NEW, 176, "VERA:ModNew", "VERA:ModNewHelp"),
-        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-        MenuPageButtonSpec::new(ADD, 203, "VERA:ModAdd", "VERA:ModAddHelp"),
-        MenuPageButtonSpec::new(
-            OPEN_FOLDER,
-            230,
-            "VERA:ModsOpenFolder",
-            "VERA:ModsOpenFolderHelp",
-        ),
-    ],
+    stacked: ACTIONS,
     back: MenuPageButtonSpec::new(BACK, 346, "GUI:Back", "STT:MsnDltButtonBack").returning(-1),
 };
 
@@ -136,6 +248,26 @@ pub(crate) fn compute_layout(screen_w: u32, screen_h: u32) -> ModsLayout {
         about,
         terms,
     }
+}
+
+/// VERA's wide page (`[VERA] WideMainMenu=`): the panel as
+/// [`menu_page::compute_wide_layout`] docks it, the rest moved to the middle
+/// of the space left of it. None in a window no wider than 4:3.
+pub(crate) fn compute_wide_layout(screen_w: u32, screen_h: u32) -> Option<ModsLayout> {
+    let page = menu_page::compute_wide_layout(&PAGE, screen_w, screen_h)?;
+    let authored = compute_layout(800, 600);
+    let placed = |rect| page.wide_content(rect);
+    Some(ModsLayout {
+        prompt: placed(authored.prompt),
+        list: placed(authored.list),
+        details: placed(authored.details),
+        name: placed(authored.name),
+        state: placed(authored.state),
+        author: placed(authored.author),
+        about: placed(authored.about),
+        terms: placed(authored.terms),
+        page,
+    })
 }
 
 vera20k_gui::scaled_rects!(ModsLayout {
@@ -246,6 +378,40 @@ mod tests {
                 9,
                 "{width}x{height}"
             );
+        }
+    }
+
+    /// The wide page docks the family panel and keeps the rest, at its size,
+    /// in the middle of the space beside it.
+    #[test]
+    fn the_wide_page_centres_its_boxes_beside_the_docked_panel() {
+        for (w, h) in [(1280, 720), (1366, 768), (1920, 1080), (1920, 1200)]
+            .into_iter()
+            .chain([(2560, 1440), (3440, 1440), (3840, 2160)])
+        {
+            let wide = compute_wide_layout(w, h).unwrap();
+            let page = crate::ui::shell::geom::fit_window(w, h, compute_layout);
+            assert!(wide.page.is_wide() && !page.page.is_wide(), "{w}x{h}");
+            let step = wide.page.scale.factor().ceil() as i32 + 1;
+            for (placed, centred) in [
+                (wide.prompt, page.prompt),
+                (wide.list, page.list),
+                (wide.details, page.details),
+                (wide.name, page.name),
+                (wide.state, page.state),
+                (wide.author, page.author),
+                (wide.about, page.about),
+                (wide.terms, page.terms),
+            ] {
+                assert!((placed.x - centred.x).abs() <= step, "{w}x{h}");
+                assert!((placed.w - centred.w).abs() <= 1, "{w}x{h}");
+                assert_eq!((placed.y, placed.h), (centred.y, centred.h), "{w}x{h}");
+                assert!(placed.x + placed.w < wide.page.right_panel.top.x, "{w}x{h}");
+            }
+            assert_eq!(wide.rect_of(BACK), wide.page.button_rect(BACK), "{w}x{h}");
+        }
+        for (w, h) in [(640, 480), (800, 600), (1024, 768), (1280, 1024)] {
+            assert!(compute_wide_layout(w, h).is_none(), "{w}x{h}");
         }
     }
 }

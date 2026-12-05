@@ -6,6 +6,7 @@
 
 pub mod choose_map_page;
 mod layout;
+pub(crate) mod online_map_folders;
 pub mod page;
 pub mod random_map_page;
 mod state;
@@ -22,8 +23,10 @@ pub use layout::{
     SkirmishRowRects, SkirmishShellLayout, GAME_TYPE_STATIC, MAP_LABEL_STATIC, TITLE_STATIC,
     SkirmishTrackbarId, checkbox_icon_rect,
     checkbox_text_rect, combo_arrow_hit_rect, combo_arrow_rect, combo_dropdown_row_rect,
-    combo_face_rect, combo_swatch_rect, combo_text_rect, compute_choose_map_modal_layout,
-    compute_layout, compute_layout_for_rows, compute_layout_on,
+    combo_centred_text_rect, combo_face_rect, combo_swatch_rect, combo_text_rect, compute_choose_map_modal_layout,
+    compute_layout, compute_layout_for_rows, compute_layout_on, compute_wide_choose_map_layout,
+    compute_wide_layout, compute_wide_panel_map_layout, compute_wide_random_map_setup_layout,
+    compute_wide_saved_seed_layout, compute_wide_setups_layout, compute_wide_side_preview,
     compute_random_map_setup_layout, compute_saved_seed_layout, compute_setups_layout,
     random_map_setup_dropdown_rect, FRAMED_EDIT_TEXT_INSET,
 };
@@ -53,7 +56,7 @@ pub use state::{
     starts_by_team, MenuPick, apply_seat_action, apply_team_colors, apply_team_preset,
     apply_team_starts, balance_teams_by_strength, team_start_seats, skirmish_session_options,
     status_help_key_for_choose_map_hover,
-    status_help_key_for_hover, status_help_key_for_random_map_setup, team_choices,
+    status_help_key_for_hover, status_help_key_for_random_map_setup, team_choices, team_items,
 };
 
 pub mod game_options;

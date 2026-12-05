@@ -18,7 +18,7 @@ pub(crate) use combos::{apply_combo_selection, combo_open};
 pub use combos::{
     available_color_choices, available_start_choices, combo_dropdown_max_visible_rows,
     combo_enabled, combo_items, combo_rect, country_choices, selected_combo_item,
-    selected_combo_item_index, team_choices,
+    selected_combo_item_index, team_choices, team_items,
 };
 pub(crate) use hit_test::status_help_key_for_hover_with_catalog;
 pub use hit_test::{
@@ -68,8 +68,6 @@ use crate::skirmish_launch::{
 };
 
 use self::player_name::inactive_ai_team_default;
-#[cfg(test)]
-use self::trackbars::CREDITS_MAX;
 use super::layout::{ChooseMapModalButton, SkirmishCheckboxId, SkirmishTrackbarId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +78,8 @@ pub enum OwnerDrawButton {
     GameOptions,
     /// VERA's Setups: the page that saves and loads named setups.
     Setups,
+    /// VERA's Switch Layout, on the wide page alone.
+    SwitchLayout,
     Back0x5c0,
 }
 
@@ -93,6 +93,8 @@ pub enum SkirmishShellAction {
     GameOptions,
     /// The app owns the saved setups.
     Setups,
+    /// The profile keeps the wide page's layout.
+    SwitchLayout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

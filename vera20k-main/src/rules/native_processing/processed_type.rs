@@ -170,6 +170,9 @@ pub(super) struct WarheadAnimReadState {
     /// `DebrisTypes=` (+18C, `0x0075DAF5`): ReadString128, then each `strtok`
     /// token's non-null VoxelAnimType replaces the list.
     pub(super) debris_types: Vec<String>,
+    /// Firestorm's web keys (`WarheadWeb::read_pass`); `None` until a pass
+    /// gives them other values than the constructor's.
+    pub(super) web: Option<crate::rules::warhead_type::WarheadWeb>,
 }
 
 /// Installed Ares TechnoTypeExt ctor1003CB1D..1003CB41: empty Country
@@ -787,7 +790,7 @@ pub(crate) struct AnimTypeReferences {
     /// longer reads: Firestorm 2.0's AnimTypeClass::Read_INI reads them after
     /// `StartSound=` the way StopSound= is read here (`0x00419181..
     /// 0x00419216`, AnimType +180/+184, constructor -1). See
-    /// docs/ts-anim-sounds.md.
+    /// docs/en/ts-anim-sounds.md.
     #[serde(default)]
     pub(super) bounce_sound: Option<String>,
     #[serde(default)]
@@ -1236,6 +1239,11 @@ pub(super) fn find_or_construct_type(
     let native_stored_id = abstract_type_stored_id(incoming);
     let index = members.len();
     members.push(ProcessedType::new(native_stored_id.clone()));
+    if family == RulesTypeFamily::Animation && crate::util::ra2_launch::enabled() {
+        members[index]
+            .object_image
+            .load_ra2_anim_constructor(&native_stored_id);
+    }
     if family == RulesTypeFamily::Infantry {
         members[index].infantry_sequence_bank = Some(Default::default());
     }

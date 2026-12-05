@@ -329,6 +329,10 @@ fn missile_flight_override(
 ) -> Option<bool> {
     if entity.category() == EntityCategory::Aircraft
         && rules_context.is_some_and(|(rules, interner)| {
+            // By name: the rules hold `V3RocketType=` and `DMislType=` as
+            // names, and `interner.get` would cost a hash probe each. A
+            // case-insensitive compare tests the lengths first, so for most
+            // aircraft this is two length compares.
             let name = interner.resolve(entity.type_ref());
             name.eq_ignore_ascii_case(&rules.missile_spawn.v3.type_name)
                 || name.eq_ignore_ascii_case(&rules.missile_spawn.dmisl.type_name)
@@ -474,14 +478,14 @@ pub(crate) mod tests {
         let mut entity = GameEntity::test_default(1, "ORCA", "Americans", 10, 10);
         entity.locomotor = Some(make_fly_loco());
         sim.substrate.entities.insert(entity);
-        sim.interner = crate::sim::intern::test_interner();
+        *sim.interner = crate::sim::intern::test_interner();
 
         let ok = crate::sim::world::Simulation::move_air_coordinate(
             &mut sim.interner,
             &sim.session,
             &mut sim.substrate,
             &mut sim.sound_events,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             1,
             crate::sim::movement::target_cell_coord(20, 15, None),
             None,
@@ -504,7 +508,7 @@ pub(crate) mod tests {
         // Should trigger ascending.
         let loco = e.locomotor.as_ref().expect("has loco");
         assert_eq!(
-            loco.air_phase(current_fly_height(e, sim.resolved_terrain.as_ref())),
+            loco.air_phase(current_fly_height(e, sim.map.resolved_terrain.as_ref())),
             AirMovePhase::Ascending
         );
     }
@@ -567,7 +571,7 @@ pub(crate) mod tests {
             e.locomotor
                 .as_ref()
                 .unwrap()
-                .air_phase(current_fly_height(e, sim.resolved_terrain.as_ref())),
+                .air_phase(current_fly_height(e, sim.map.resolved_terrain.as_ref())),
             AirMovePhase::Landed
         );
     }
@@ -578,14 +582,14 @@ pub(crate) mod tests {
         let mut entity = GameEntity::test_default(1, "ORCA", "Americans", 10, 10);
         entity.locomotor = Some(make_fly_loco());
         sim.substrate.entities.insert(entity);
-        sim.interner = crate::sim::intern::test_interner();
+        *sim.interner = crate::sim::intern::test_interner();
 
         let ok = crate::sim::world::Simulation::move_air_coordinate(
             &mut sim.interner,
             &sim.session,
             &mut sim.substrate,
             &mut sim.sound_events,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             1,
             crate::sim::movement::target_cell_coord(10, 10, None),
             None,

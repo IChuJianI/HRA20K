@@ -10,58 +10,82 @@
 //! and answers a balance with each one's team (`wol::balance_teams`).
 
 use super::*;
+use crate::app::frontend::state::FrontendState;
+use crate::app::maps::Maps;
 use crate::app::match_runtime::session::{MatchSession, SeatPick};
+use crate::app::match_runtime::state::MatchState;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::shell_network_setup::NetworkSetupProtocol;
 use crate::skirmish_launch::{
     LaunchStartPosition, LaunchTeam, NETWORK_PLAYER_SLOT_COUNT, SkirmishLaunchSession,
 };
+use crate::util::config::GameConfig;
 
 /// The host sets the room's Teams, Off or a count, and the options carry it.
-pub(super) fn set_teams(state: &mut AppState, teams: Option<u8>) -> anyhow::Result<()> {
-    state.match_state.session.set_network_teams(teams)?;
-    actions::queue(state, NetworkSetupRequest::PublishOptions);
+pub(super) fn set_teams(
+    protocol: &mut Option<NetworkSetupProtocol>,
+    session: &mut MatchSession,
+    teams: Option<u8>,
+) -> anyhow::Result<()> {
+    session.set_network_teams(teams)?;
+    actions::queue(protocol, NetworkSetupRequest::PublishOptions);
     Ok(())
 }
 
 /// Only a lobby known to predate watching may need a room rule omitted.
-pub(crate) fn lobby_refused_option(state: &mut AppState) -> Option<&'static str> {
-    let lobby_watches = crate::app::shell_wol::lobby_watches(state);
+pub(crate) fn lobby_refused_option(
+    frontend: &mut FrontendState,
+    session: &mut MatchSession,
+) -> Option<&'static str> {
+    let lobby_watches = frontend
+        .wol
+        .as_ref()
+        .and_then(|visit| visit.lobby_watches());
     if lobby_watches == Some(false)
-        && super::maps::generated_selection(&state.match_state.session)
-        && state
-            .frontend
-            .multiplayer_shell_runtime
-            .start_staging()
-            .count
+        && super::maps::generated_selection(session)
+        && frontend.multiplayer_shell_runtime.start_staging().count
             > crate::map::preview::NATIVE_START_STAGING_SLOTS as i32
     {
         return Some("VERA:BigRandomMapNotTaken");
     }
-    let line = refused_room_rule(&mut state.match_state.session, lobby_watches)?;
-    actions::queue(state, NetworkSetupRequest::PublishOptions);
+    let line = refused_room_rule(session, lobby_watches)?;
+    actions::queue(
+        &mut frontend.network_setup_protocol,
+        NetworkSetupRequest::PublishOptions,
+    );
     Some(line)
 }
 
-/// A lobby from before the room's Building Production Queue refuses options
-/// that carry it, whether or not it lists matches: the host turns the queue
-/// off and sends its options again. `None` when the refused options did not
-/// carry it, so the refusal stands.
-pub(crate) fn lobby_refused_building_queue(state: &mut AppState) -> Option<&'static str> {
-    let line = refused_building_queue(&mut state.match_state.session)?;
-    actions::queue(state, NetworkSetupRequest::PublishOptions);
+/// A lobby from before the room's newest options, No Harvester Auto-Attack
+/// and the Building Production Queue, refuses options that carry them,
+/// whether or not it lists matches: the host turns the newest it sends off,
+/// No Harvester Auto-Attack first, and sends its options again. `None` when
+/// the refused options carried neither, so the refusal stands.
+pub(crate) fn lobby_refused_newest_option(
+    protocol: &mut Option<NetworkSetupProtocol>,
+    session: &mut MatchSession,
+) -> Option<&'static str> {
+    let line = refused_newest_option(session)?;
+    actions::queue(protocol, NetworkSetupRequest::PublishOptions);
     Some(line)
 }
 
-fn refused_building_queue(session: &mut MatchSession) -> Option<&'static str> {
+fn refused_newest_option(session: &mut MatchSession) -> Option<&'static str> {
     if !session.host() {
         return None;
     }
     let mut options = session.network_setup()?.options.clone();
-    if !options.host_rules.building_production_queue {
+    let line = if options.no_harvester_auto_attack {
+        options.no_harvester_auto_attack = false;
+        "VERA:NoHarvesterAutoAttackNotTaken"
+    } else if options.host_rules.building_production_queue {
+        options.host_rules.building_production_queue = false;
+        "VERA:BuildingQueueNotTaken"
+    } else {
         return None;
-    }
-    options.host_rules.building_production_queue = false;
+    };
     session.set_network_options(options).ok()?;
-    Some("VERA:BuildingQueueNotTaken")
+    Some(line)
 }
 
 fn refused_room_rule(
@@ -95,8 +119,8 @@ fn refused_room_rule(
 
 /// The host's Balance Teams in Quick Team Setup, online: `/balance` in the
 /// room's chat, as if typed.
-pub(super) fn balance(state: &mut AppState) {
-    actions::queue(state, NetworkSetupRequest::Balance);
+pub(super) fn balance(protocol: &mut Option<NetworkSetupProtocol>) {
+    actions::queue(protocol, NetworkSetupRequest::Balance);
 }
 
 /// Team Starts in a room with Teams set: each player's start by team, on
@@ -106,20 +130,25 @@ pub(super) fn balance(state: &mut AppState) {
 /// item gives everyone one. Where the room seats more players than the
 /// map has starts, a team's people share its bases ([`shared_bases`]) and
 /// everyone gets one. Returns whether it gave any out.
-pub(super) fn team_starts(state: &mut AppState, keep_picks: bool) -> anyhow::Result<bool> {
-    if state.match_state.session.network_teams().is_none() {
+pub(super) fn team_starts(
+    game_config: Option<&GameConfig>,
+    frontend: &FrontendState,
+    maps: &Maps,
+    session: &mut MatchSession,
+    process_assets: &mut ProcessAssets,
+    keep_picks: bool,
+) -> anyhow::Result<bool> {
+    if session.network_teams().is_none() {
         return Ok(false);
     }
-    let Some(map) = view::local_map_index(state) else {
+    let Some(map) = view::local_map_index(frontend, maps, session) else {
         return Ok(false);
     };
-    let starts = App::map_start_cells(state, map);
+    let starts = App::map_start_cells(frontend, maps, map);
     if starts.len() < 2 {
         return Ok(false);
     }
-    let launch = state
-        .match_state
-        .session
+    let launch = session
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("no setup"))?;
     let all = seats(launch);
@@ -132,7 +161,7 @@ pub(super) fn team_starts(state: &mut AppState, keep_picks: bool) -> anyhow::Res
                 held == start && (other != team || team == LaunchTeam::None)
             })
     });
-    let keep_picks = keep_picks && !(mixed && state.match_state.session.network_shares_bases());
+    let keep_picks = keep_picks && !(mixed && session.network_shares_bases());
     // A pick Team Starts cannot place stays out of its seating.
     let seats: Vec<(u8, LaunchTeam, LaunchStartPosition)> = all
         .into_iter()
@@ -157,14 +186,13 @@ pub(super) fn team_starts(state: &mut AppState, keep_picks: bool) -> anyhow::Res
         .iter()
         .map(|&(_, team, _)| team.shell_value())
         .collect();
-    let session = &state.match_state.session;
     let bases = starts
         .len()
         .min(session.network_setup_capacity().unwrap_or(0).max(0) as usize);
     let shared = (session.network_shares_bases() && seats.len() > bases)
         .then(|| shared_bases(&teams, bases))
         .flatten();
-    let drive = App::map_drive_distances(state, map, &starts);
+    let drive = App::map_drive_distances(game_config, maps.catalog(), process_assets, map, &starts);
     let given = if let Some((base_of, base_teams)) = shared {
         let free = vec![None; base_teams.len()];
         let given = crate::ui::skirmish_shell::starts_by_team(
@@ -186,7 +214,7 @@ pub(super) fn team_starts(state: &mut AppState, keep_picks: bool) -> anyhow::Res
             (row, SeatPick::Start(start))
         })
         .collect();
-    state.match_state.session.set_network_seat_picks(&picks)?;
+    session.set_network_seat_picks(&picks)?;
     Ok(true)
 }
 
@@ -310,16 +338,21 @@ pub(super) fn seats(launch: &SkirmishLaunchSession) -> Vec<(u8, LaunchTeam, Laun
 /// team ([`crate::ui::team_tools::colors_by_team`]), from the room's colour
 /// list and the loaded rules' `[Colors]`. Players can still change theirs.
 /// Returns whether it gave any out.
-pub(super) fn team_colors(state: &mut AppState) -> anyhow::Result<bool> {
-    let Some(count) = state.match_state.session.network_teams() else {
+pub(super) fn team_colors(
+    match_state: &mut MatchState,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+) -> anyhow::Result<bool> {
+    let Some(count) = match_state.session.network_teams() else {
         return Ok(false);
     };
-    let Some(rules) = state.rules() else {
+    let Some(rules) =
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime)
+    else {
         return Ok(false);
     };
     let listed = crate::ui::team_tools::listed_hues(rules);
-    let launch = state
-        .match_state
+    let launch = match_state
         .session
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("no setup"))?;
@@ -342,7 +375,7 @@ pub(super) fn team_colors(state: &mut AppState) -> anyhow::Result<bool> {
     if picks.is_empty() {
         return Ok(false);
     }
-    state.match_state.session.set_network_seat_picks(&picks)?;
+    match_state.session.set_network_seat_picks(&picks)?;
     Ok(true)
 }
 
@@ -350,29 +383,38 @@ pub(super) fn team_colors(state: &mut AppState) -> anyhow::Result<bool> {
 mod tests {
     use super::*;
 
-    /// Any lobby that refuses options carrying the building queue may be
-    /// from before it, so the host drops the queue and keeps its other rules;
-    /// a refusal of options without it stands.
+    /// Any lobby that refuses options carrying the room's newest options may
+    /// be from before them, so the host drops No Harvester Auto-Attack, then
+    /// the building queue, and keeps its other rules; a refusal of options
+    /// without them stands.
     #[test]
-    fn a_refused_building_queue_is_dropped_and_the_other_rules_kept() {
+    fn refused_newest_options_are_dropped_newest_first_and_the_other_rules_kept() {
         use crate::app::match_runtime::session::NetworkReturnContext;
         let rooms = crate::test_fixture::json("tests/fixtures/lobby/options.json");
         let mut launch: SkirmishLaunchSession =
             serde_json::from_value(rooms["rooms"]["generated_map_for_thirty"]["launch"].clone())
                 .unwrap();
+        launch.options.no_harvester_auto_attack = true;
         launch.options.host_rules.building_production_queue = true;
         launch.options.host_rules.superweapon_limit = 7;
         let mut room = MatchSession::default();
         room.enter_network(NetworkReturnContext::Wol);
         room.accept_network_setup(launch, true, None, true).unwrap();
         assert_eq!(
-            refused_building_queue(&mut room),
+            refused_newest_option(&mut room),
+            Some("VERA:NoHarvesterAutoAttackNotTaken")
+        );
+        let options = &room.network_setup().unwrap().options;
+        assert!(!options.no_harvester_auto_attack);
+        assert!(options.host_rules.building_production_queue);
+        assert_eq!(
+            refused_newest_option(&mut room),
             Some("VERA:BuildingQueueNotTaken")
         );
         let rules = &room.network_setup().unwrap().options.host_rules;
         assert!(!rules.building_production_queue);
         assert_eq!(rules.superweapon_limit, 7);
-        assert_eq!(refused_building_queue(&mut room), None);
+        assert_eq!(refused_newest_option(&mut room), None);
     }
 
     #[test]

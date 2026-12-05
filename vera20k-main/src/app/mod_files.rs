@@ -6,7 +6,7 @@
 //! so players start a match only with the same files. And a mod can carry
 //! the list as `mod-files.txt`, written by its maker, so a player's game can
 //! say whether their copy is the mod as it was made: the Mods page's Check
-//! Files ([`start`], `app::shell_mods`; docs/modding.md).
+//! Files ([`start`], `app::shell_mods`; docs/en/modding.md).
 //!
 //! The list in the folder is a claim, never proof: the pre-match check always
 //! reads the files themselves.
@@ -32,13 +32,16 @@ const FILES_DEPTH: usize = 6;
 /// Files in a mod's folder itself that players need not share, by
 /// [`name_key`]: `mod.ini`, the mod's account of itself; `veraui.ini`, which
 /// lays out the sidebar and only changes what a player sees
-/// (docs/interface-layout.md); and the list, which only says what the others
+/// (docs/en/interface-layout.md); and the list, which only says what the others
 /// are.
 const UNCOMPARED: [&str; 3] = [
     "MOD.INI",
     crate::ui::match_layout::FILE_NAME,
     "MOD-FILES.TXT",
 ];
+/// The folder in a mod's folder itself that holds an HD art pack, by
+/// [`name_key`]: neither compared nor listed (`collect_files`).
+const HD_ART_FOLDER: &str = "HD_ART";
 /// `name`, a file in a mod's folder itself, is one that players need not
 /// share ([`UNCOMPARED`]).
 pub(crate) fn uncompared(name: &str) -> bool {
@@ -179,14 +182,32 @@ impl FileList {
     /// play together. Only what can be read as a file counts: a link to
     /// nothing, a pipe or a device is none of the mod's files.
     pub(crate) fn digest(&self) -> [u8; 32] {
+        self.digest_entries(|_| true).0
+    }
+
+    pub(crate) fn outside_room_inis(
+        &self,
+        shared: &std::collections::BTreeSet<String>,
+    ) -> Option<[u8; 32]> {
+        let (digest, any) = self.digest_entries(|key| !shared.contains(key));
+        any.then_some(digest)
+    }
+
+    fn digest_entries(&self, include: impl Fn(&str) -> bool) -> ([u8; 32], bool) {
         let mut all = crate::util::sha256::Sha256::new();
         all.update(b"VERA20k mod files v1\0");
-        for entry in self.entries.iter().filter(|entry| !only_shown(&entry.key)) {
+        let mut any = false;
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| !only_shown(&entry.key) && include(&entry.key))
+        {
+            any = true;
             all.update(&(entry.key.len() as u64).to_le_bytes());
             all.update(entry.key.as_bytes());
             all.update(&entry.digest);
         }
-        all.finalize()
+        (all.finalize(), any)
     }
 
     /// The start of [`FileList::digest`] in a form two players can read to
@@ -386,6 +407,12 @@ fn collect_files(
             continue;
         };
         if kind.is_dir() {
+            // An HD art pack (`render::hd_art`, docs/en/hd-art.md): tens of
+            // thousands of pictures only the screen draws, which players need
+            // not share and the check need not read.
+            if prefix.1.is_empty() && key == HD_ART_FOLDER {
+                continue;
+            }
             if depth > 0 {
                 let below = (format!("{spelled}/"), format!("{key}/"));
                 collect_files(&path, (&below.0, &below.1), depth - 1, files)?;
@@ -559,6 +586,21 @@ mod tests {
     }
 
     #[test]
+    fn host_inis_replace_only_the_mod_files_the_room_supplies() {
+        let (root, write) = folder("room-rules");
+        let shared = ["RULESMD.INI".to_string()].into_iter().collect();
+        write("One/rulesmd.ini", b"host rules");
+        write("Two/RULESMD.INI", b"guest rules");
+        let remaining = |dir: &str| checked(&root.join(dir)).found.outside_room_inis(&shared);
+        assert_eq!(remaining("One"), None);
+        write("One/tank.vxl", b"host model");
+        assert_ne!(remaining("One"), remaining("Two"));
+        write("Two/tank.vxl", b"host model");
+        assert_eq!(remaining("One"), remaining("Two"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_mods_files_digest_follows_what_the_files_hold_not_their_spelling_or_the_mods_name() {
         let (root, write) = folder("digest");
         write("One/rulesmd.ini", b"[General]\n");
@@ -626,6 +668,33 @@ mod tests {
             assert_ne!(found("One").digest(), found("Two").digest(), "{path}");
             std::fs::remove_file(root.join(path)).unwrap();
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An HD art pack in a mod's folder is neither compared nor listed:
+    /// players with and without it play together, and its pictures are not
+    /// read before a match.
+    #[test]
+    fn an_hd_art_pack_is_neither_compared_nor_listed() {
+        let (root, write) = folder("hd-art");
+        write(
+            "One/rulesmd.ini",
+            b"[General]
+",
+        );
+        write(
+            "Two/rulesmd.ini",
+            b"[General]
+",
+        );
+        write("Two/hd_art/pack/0123456789abcdef.png", b"picture");
+        write("Two/HD_ART/pack/terrain/fedcba9876543210.png", b"picture");
+        let found = |folder: &str| checked(&root.join(folder)).found;
+        assert_eq!(found("One").digest(), found("Two").digest());
+        assert_eq!((found("One").len(), found("Two").len()), (1, 1));
+        // A folder of that name below the mod's own still counts.
+        write("Two/Art/hd_art/tank.vxl", b"model");
+        assert_ne!(found("One").digest(), found("Two").digest());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -15,6 +15,30 @@ use super::{
 /// Global gameplay constants from `[General]` that affect vision, gap generators, etc.
 #[derive(Debug, Clone)]
 pub struct GeneralRules {
+    /// VERA's explicit NPatch master switch, `[General] NPatch=`: `Some(true)`
+    /// turns every NPatch path on even when no NPatch-only key is present;
+    /// `Some(false)` keeps them off even when one is. `None` leaves the
+    /// per-game decision to [`NPatchInputs`](crate::rules::npatch_switch::NPatchInputs).
+    /// A plain read, not an `npatch_read`: the key selects the extension, so
+    /// its mere presence must not turn it on.
+    pub npatch_enabled: Option<bool>,
+    /// VERA's explicit Ares master switch, `[General] Ares=`: `Some(true)`
+    /// plays every Ares path with its default values even when no Ares-only
+    /// key is present; `Some(false)` keeps them off. `None` leaves the
+    /// per-game decision to [`AresInputs`](crate::rules::ares_switch::AresInputs).
+    /// A plain read, not an `ares_read`: the key selects the extension, so its
+    /// mere presence must not turn it on. A mounted `ares.mix` still plays
+    /// Ares: its INIs are already read the Ares way.
+    pub ares_enabled: Option<bool>,
+    /// VERA's explicit Kratos master switch, `[General] Kratos=`; the same
+    /// three answers as [`Self::ares_enabled`], decided by
+    /// [`KratosInputs`](crate::rules::kratos_switch::KratosInputs).
+    pub kratos_enabled: Option<bool>,
+    /// VERA's explicit Phobos master switch, `[General] Phobos=`; the same
+    /// three answers, decided by
+    /// [`PhobosInputs`](crate::rules::phobos_switch::PhobosInputs). The Phobos
+    /// pieces still behind the `phobos` build feature stay unbuilt here.
+    pub phobos_enabled: Option<bool>,
     /// `[General] MaxWaypointPathLength`, Rules+90. Constructor665725
     /// writes15; ReadGeneral671DB2..671DCC passes the prior signed value to
     /// ReadInteger5276D0 and stores it unchanged, without a clamp.
@@ -35,7 +59,7 @@ pub struct GeneralRules {
     /// ReceiveDamage starts each Techno's radar combat flash with it.
     pub radar_combat_flash_time: i32,
     /// `[General] CraterLevel=`, which gamemd does not read: Firestorm's
-    /// meteor craters (`docs/terrain-deformation.md`). Firestorm 2.0 0x5C4600
+    /// meteor craters (`docs/en/terrain-deformation.md`). Firestorm 2.0 0x5C4600
     /// gives Rules `+0x2B8` 4 and 0x5C9A39 reads it with `INIClass::Get_Int`
     /// (0x4DD0C0, gamemd's ReadInteger) without a clamp. Retail sets 1. It
     /// acts only while `[CombatDamage] TerrainDeformation=` is on.
@@ -247,7 +271,9 @@ pub struct GeneralRules {
     /// ReadAI672AE0). Constructor666E09/666E1A stores the literal double
     /// 0.016; each reached AI pass retains its prior value as the default.
     /// Team Script16 uses the signed global frame modulo ftol(value*900),
-    /// without a clamp or a per-team timer. Source: Steam gamemd,
+    /// without a clamp or a per-team timer; with batched target scans each
+    /// team scans at its own phase of that period, a sim-scale deviation
+    /// (`team_action_patrol_waypoint`). Source: Steam gamemd,
     /// tools/team_recruit_oracle.py --patrol.
     pub patrol_scan_minutes: NativeF64Bits,
     /// `[General] AITriggerSuccessWeightDelta=` (`Rules+0xC0`, ReadDouble at
@@ -355,18 +381,29 @@ pub struct GeneralRules {
     /// VERA: `[JumpjetControls] SmoothFacing=` (default no). When set, a
     /// Jumpjet's body no longer snaps to its locomotor's stale heading on
     /// take-off and turns at its ROT for an Unload
-    /// ([docs/jumpjet-smooth-facing.md]).
+    /// ([docs/en/jumpjet-smooth-facing.md]).
     pub jumpjet_smooth_facing: bool,
     /// VERA: `[JumpjetControls] LandNearby=` (default 0, at most 8). A
     /// Jumpjet refused its landing cell lands on the nearest clear cell
     /// within this many cells instead of hovering
-    /// ([docs/jumpjet-land-nearby.md]).
+    /// ([docs/en/jumpjet-land-nearby.md]).
     pub jumpjet_land_nearby: i32,
     /// VERA: `[General] AINearestEnemy=` (default no). When set, a computer
     /// house picks the nearest enemy base instead of the first house in the
     /// array, and equal anger goes to the nearer house
-    /// ([docs/ai-nearest-enemy.md]).
+    /// ([docs/en/ai-nearest-enemy.md]).
     pub ai_nearest_enemy: bool,
+    /// VERA: `[General] AIMassTeamPhase=` (default no). When set, the native
+    /// `TeamDelays + 175 * HouseIndex` team-creation phase reuses the eight
+    /// retail seat phases (`175 * (index % 8)`) instead of stacking one per
+    /// house, so a hundred-house mass game does not make the last seats wait
+    /// half an hour for their first team ([docs/en/ai-mass-team-phase.md]).
+    pub ai_mass_team_phase: bool,
+    /// VERA: `[General] VeraAI=` (default yes). A skirmish or network
+    /// match's computer players play VERA AI unless it is off; the Options
+    /// page's Original AI and a mod's own rules turn it off in the scenario
+    /// root ([docs/en/vera-ai.md]).
+    pub vera_ai: bool,
     /// `[General] HoverHeight=`, Rules+0x5CC: the Hover altitude controller's
     /// cruise height in leptons (0x00513D20). Constructor 120 (0x00665E2B).
     pub hover_height: i32,
@@ -626,13 +663,11 @@ pub struct GeneralRules {
     /// `Valueable<ColorStruct>` (constructor `255,0,0`, `src/Ext/Rules/Body.h`):
     /// the RGB an airstrike beam and its target dot draw. A TechnoType's own
     /// `AirstrikeLineColor` overrides it (`Simulation::airstrike_line_color`).
-    #[cfg(feature = "phobos")]
     pub airstrike_line_color: [u8; 3],
     /// Phobos `[AudioVisual] AirstrikeLineZAdjust=`, `RulesExt`'s
     /// `Valueable<int>` (constructor 0): added to the smaller of the beam's two
     /// end depths, which `TechnoClass_DrawAirstrikeFlare_LineColor`
     /// (`0x007058F6`) then gives the whole beam.
-    #[cfg(feature = "phobos")]
     pub airstrike_line_z_adjust: i32,
     /// AudioVisual66B832..66B857, Rules+18A8; constructor6678B0=0.
     pub iron_curtain_color: i32,
@@ -795,7 +830,7 @@ pub struct GeneralRules {
     /// entirely when the count is zero and otherwise plays
     /// `items[rand % count]` at the strike coordinate.
     pub lightning_sounds: Vec<String>,
-    /// The Firestorm ice chain's keys (docs/ts-ice.md).
+    /// The Firestorm ice chain's keys (docs/en/ts-ice.md).
     pub ice: crate::rules::ice_rules::IceRules,
     /// Displayed-credits tick cues from `[AudioVisual] CreditTicks=` (stock
     /// `CreditUp,CreditDown`), the `Rules+0x6D0` sound list (count `+0x6DC`).
@@ -857,6 +892,10 @@ pub struct GeneralRules {
     /// the AnimType lookup at `0x0066A587..0x0066A5B1` over the constructor's
     /// null (`0x00665A10`). Retail leaves it unset.
     pub dig_anim: Option<String>,
+    /// Tiberian Sun Firestorm's `[AudioVisual] WebbedInfantry=` (Rules
+    /// `+0xF68`), the AnimType whose shapes a webbed infantryman's Struggle
+    /// frames come from (`docs/en/ts-webs.md`). gamemd has no such key.
+    pub webbed_infantry: Option<String>,
     /// `[General] NukeTakeOff=` (stock `NUKETO`), the AnimType at `Rules+0x98`
     /// (ReadString then the AnimType lookup, `0x0066D829..0x0066D850`;
     /// constructor null at `0x00665735`). `BuildingClass::Mission_Missile`
@@ -1036,6 +1075,8 @@ pub struct GeneralRules {
     /// building's Unlimbo succeeds. GlobalSoundReferences retains its fixed
     /// Voc binding; constructor666009 starts at -1.
     pub building_slam: Option<String>,
+    /// RA2 `[AudioVisual] BuildingDrop`, played at a locally owned deploying vehicle.
+    pub(crate) building_drop: Option<String>,
     /// Sidebar tab click sound from [AudioVisual] GUITabSound (retail
     /// `MenuTab`; `Rules+0x190`, read at `0x00669402..0x0066942C`).
     /// `SidebarClass::Action 0x006A7780` plays it (`VocClass::PlayAt
@@ -1311,6 +1352,10 @@ pub struct GeneralRules {
     /// computer house's yard deploy runs
     /// `HouseClass::MoveGroundForcesToBase @ 0x0050C920` (`0x00739926`).
     pub gather_when_mcv_deploy: bool,
+    /// Phobos `[General] ArtImageSwap=` (default false): a TechnoType's own
+    /// ART section `Image=` names its visual SHP/VXL files without changing
+    /// the ART keys read from that section.
+    pub art_image_swap: bool,
     /// Phobos `[AudioVisual] TimerBlinkColorScheme=`: the runtime ColorScheme
     /// a finished superweapon timer blinks in, `[Colors]` entry `R / 2`, or -1
     /// for `none`. Constructor 5, the third `[Colors]` entry the game uses.
@@ -1598,11 +1643,12 @@ pub struct GeneralRules {
     /// respond to an unforced scatter.
     pub player_scatter: bool,
     /// `PlayerReturnFire=` from `[CombatDamage]` (`Rules+0x17EC`, read at
-    /// `0x0066CEBD`). When set, a human's objects retaliate on every mission;
-    /// unset (the constructor's value and stock `rulesmd.ini:899`), they do so
-    /// only on Guard, Area Guard or Patrol (`ShouldRetaliate 0x007089F7`),
-    /// and a human's building hit by a non-Aircraft source turns its `+0x388`
-    /// at random instead of taking the source (`0x00442A1B`).
+    /// `0x0066CEBD`). When set, the current mission does not restrict a
+    /// player's return fire. With the stock default of `no`, retail admits
+    /// Guard, Area Guard and Patrol (`ShouldRetaliate 0x007089F7`). VERA
+    /// also lets units on attack-move respond to a neutral attacker. A
+    /// player's building hit by a non-Aircraft source retains the random
+    /// `+0x388` turn with the default setting (`0x00442A1B`).
     pub player_return_fire: bool,
     /// `Scatter=` from `[IQ]` — the house IQ level at or above which an
     /// occupant answers an *unforced* cell scatter. Stock `rulesmd.ini:3164`
@@ -1667,6 +1713,11 @@ pub struct GeneralRules {
     /// Manhattan distance in cells a scattered cloud keeps from every cloud
     /// present.
     pub lightning_separation: i32,
+    /// VERA `[General] LightningStormMaxConcurrent=` (default 1, clamped to
+    /// `1..=20`): how many storms may rage or count down at once. The retail
+    /// game keeps one set of storm globals, so `1` is the original behavior;
+    /// a higher value lets a mod run several at once.
+    pub lightning_storm_max_concurrent: i32,
     /// [General] LightningWarhead (+17B4), constructor null.
     /// Retained factory binding from General671053; empty string means null.
     pub lightning_warhead: String,
@@ -1850,6 +1901,10 @@ impl Default for GeneralRules {
                 f64::from_bits(DEFAULT_AMBIENT_CHANGE_STEP.bits()),
             );
         Self {
+            npatch_enabled: None,
+            ares_enabled: None,
+            kratos_enabled: None,
+            phobos_enabled: None,
             max_waypoint_path_length: 15,
             talk_bubble_time: 300,
             flash_frame_time: 7,
@@ -1930,6 +1985,8 @@ impl Default for GeneralRules {
             jumpjet_smooth_facing: false,
             jumpjet_land_nearby: 0,
             ai_nearest_enemy: false,
+            ai_mass_team_phase: false,
+            vera_ai: true,
             // Rules constructor 0x00665E2B..0x00665E81.
             hover_height: 120,
             hover_bob: NativeF64Bits::from_bits(0x403e_0000_0000_0000),
@@ -2027,9 +2084,7 @@ impl Default for GeneralRules {
             idle_action_frequency: f64::from_bits(0x3fb5_3f7c_ed91_6873),
             force_shield_color: 0,
             laser_target_color: 0,
-            #[cfg(feature = "phobos")]
             airstrike_line_color: [255, 0, 0],
-            #[cfg(feature = "phobos")]
             airstrike_line_z_adjust: 0,
             iron_curtain_color: 0,
             berserk_color: 0,
@@ -2070,6 +2125,7 @@ impl Default for GeneralRules {
             lightning_print_text: true,
             dig_sound: None,
             dig_anim: None,
+            webbed_infantry: None,
             nuke_take_off: String::new(),
             ai_super_defense_probability: Vec::new(),
             ai_super_defense_distance: 10,
@@ -2107,6 +2163,7 @@ impl Default for GeneralRules {
             ore_twinkle_chance: 50,
             gui_build_sound: None,
             building_slam: None,
+            building_drop: None,
             gui_tab_sound: None,
             incoming_message_sound: None,
             message_char_typed_sound: None,
@@ -2171,6 +2228,7 @@ impl Default for GeneralRules {
             ai_fire_sale_delay: 0,
             ai_all_to_hunt: true,
             gather_when_mcv_deploy: true,
+            art_image_swap: false,
             #[cfg(feature = "phobos")]
             timer_blink_color_scheme: 5,
             harvester_too_far_distance: 5,
@@ -2276,6 +2334,7 @@ impl Default for GeneralRules {
             lightning_scatter_delay: 10,
             lightning_cell_spread: 10,
             lightning_separation: 3,
+            lightning_storm_max_concurrent: 1,
             lightning_warhead: String::new(),
             weather_con_bolt_explosion: String::new(),
             weapon_nullify_anim: String::new(),
@@ -2547,6 +2606,29 @@ impl GeneralRules {
         let ai_nearest_enemy = ini
             .section("General")
             .is_some_and(|s| s.read_bool("AINearestEnemy", false));
+        // VERA key; absent keeps the original's 175-frames-per-house phase.
+        let ai_mass_team_phase = ini
+            .section("General")
+            .is_some_and(|s| s.read_bool("AIMassTeamPhase", false));
+        // VERA key; absent plays VERA AI.
+        let vera_ai = ini
+            .section("General")
+            .is_none_or(|s| s.read_bool("VeraAI", true));
+        // VERA key; absent keeps the per-key NPatch detection.
+        let npatch_enabled = ini
+            .section("General")
+            .and_then(|section| section.read_bool_value("NPatch"));
+        // VERA keys; absent keeps each extension's per-key detection. Plain
+        // reads, so writing one alone never turns its extension on.
+        let ares_enabled = ini
+            .section("General")
+            .and_then(|section| section.read_bool_value("Ares"));
+        let kratos_enabled = ini
+            .section("General")
+            .and_then(|section| section.read_bool_value("Kratos"));
+        let phobos_enabled = ini
+            .section("General")
+            .and_then(|section| section.read_bool_value("Phobos"));
         // AI IQ thresholds live in their own [IQ] read.
         let iq = ini.section_or_empty("IQ");
         // gamemd-derived: `RulesClass__ReadIQ @ 0x00674240` reads signed
@@ -2620,11 +2702,10 @@ impl GeneralRules {
         let extra_aircraft_light = defaults.extra_aircraft_light;
         // Phobos `RulesExt` reads these `[AudioVisual]` keys independently of
         // RulesClass's `[General]` gate.
-        #[cfg(feature = "phobos")]
-        let airstrike_line_color =
-            audio_visual.read_phobos_color("AirstrikeLineColor", defaults.airstrike_line_color);
-        #[cfg(feature = "phobos")]
-        let airstrike_line_z_adjust = crate::rules::ares_switch::not_ares_read(|| {
+        let airstrike_line_color = phobos_read(|| {
+            audio_visual.read_phobos_color("AirstrikeLineColor", defaults.airstrike_line_color)
+        });
+        let airstrike_line_z_adjust = phobos_read(|| {
             audio_visual.read_ares_int("AirstrikeLineZAdjust", defaults.airstrike_line_z_adjust)
         });
         let mut ice = defaults.ice.clone();
@@ -2643,6 +2724,8 @@ impl GeneralRules {
                 jumpjet_smooth_facing,
                 jumpjet_land_nearby,
                 ai_nearest_enemy,
+                ai_mass_team_phase,
+                vera_ai,
                 condition_yellow: condition_yellow_native,
                 condition_red: condition_red_native,
                 path_delay,
@@ -2662,9 +2745,7 @@ impl GeneralRules {
                 extra_unit_light,
                 extra_infantry_light,
                 extra_aircraft_light,
-                #[cfg(feature = "phobos")]
                 airstrike_line_color,
-                #[cfg(feature = "phobos")]
                 airstrike_line_z_adjust,
                 ..defaults
             };
@@ -2755,23 +2836,25 @@ impl GeneralRules {
             curley_shuffle: general.read_bool("CurleyShuffle", defaults.curley_shuffle),
             // ext173 reads it with the current byte as default into
             // `Rules+0x641` (`0xC2D132..0xC2D151`, `ReadBooleanByte 0x5295F0`).
-            enable_ai_build_limitation: crate::rules::NPATCH_ENABLED
-                && general.read_bool(
+            enable_ai_build_limitation: crate::rules::npatch_switch::npatch_read(|| {
+                general.read_bool(
                     "EnableAIBuildLimitation",
                     defaults.enable_ai_build_limitation,
-                ),
+                )
+            }),
             // NPSE reads it with the current field as default into Rules+0x2D
             // (C30303..C3031A); the constructor's 66569B store leaves 0. NPExt
             // ext173 reads its name of the same global switch into Rules+0x640
             // (reader C2BDDA..C2BDE7, gate C2D482), so an absent or unparsable
             // NPSE value falls through to that name.
-            disable_parallel_ai_queues: crate::rules::NPATCH_ENABLED
-                && general.read_bool(
+            disable_parallel_ai_queues: crate::rules::npatch_switch::npatch_read(|| {
+                general.read_bool(
                     "DisableParallelAIQueues",
                     general
                         .read_bool_value("DisableAIParallelProduction")
                         .unwrap_or(defaults.disable_parallel_ai_queues),
-                ),
+                )
+            }),
             repair_rate_minutes: general.read_double("RepairRate", defaults.repair_rate_minutes),
             // `RulesClass+0x30/+0x34/+0x38/+0x3C`, read by the General reader at
             // `0x0066D530`. ReadInt66E6F3/70D/727/740 retains each current
@@ -2871,6 +2954,12 @@ impl GeneralRules {
             jumpjet_smooth_facing,
             jumpjet_land_nearby,
             ai_nearest_enemy,
+            ai_mass_team_phase,
+            vera_ai,
+            npatch_enabled,
+            ares_enabled,
+            kratos_enabled,
+            phobos_enabled,
             // ReadGeneral 0x0066EDC5..0x0066EE83 reads these into their
             // fields with the current value as default (%-aware ReadDouble).
             hover_height: general.read_int("HoverHeight", defaults.hover_height),
@@ -3011,6 +3100,7 @@ impl GeneralRules {
             // Published by the Rules processor's `Dig` pointer
             // (`rules_type_references`).
             dig_anim: None,
+            webbed_infantry: None,
             nuke_take_off: defaults.nuke_take_off.clone(),
             ai_super_defense_probability: general
                 .read_int_list("AISuperDefenseProbability")
@@ -3081,6 +3171,7 @@ impl GeneralRules {
             // The process projection supplies retained fixed Voc bindings.
             gui_build_sound: None,
             building_slam: None,
+            building_drop: None,
             gui_tab_sound: None,
             // The fixed sound registry binds these readers below, including
             // current-ID retention through the actual Rules pass history.
@@ -3180,6 +3271,7 @@ impl GeneralRules {
             ai_fire_sale_delay: phobos_read(|| general.read_int("AIFireSaleDelay", 0)),
             ai_all_to_hunt: phobos_read(|| general.read_bool("AIAllToHunt", true)),
             gather_when_mcv_deploy: phobos_read(|| general.read_bool("GatherWhenMCVDeploy", true)),
+            art_image_swap: phobos_read(|| general.read_bool("ArtImageSwap", false)),
             harvester_too_far_distance: general.read_int("HarvesterTooFarDistance", 5),
             approach_target_reset_multiplier: general.read_int("ApproachTargetResetMultiplier", 1),
             chrono_harv_too_far_distance: general.read_int("ChronoHarvTooFarDistance", 50),
@@ -3345,6 +3437,14 @@ impl GeneralRules {
                 .read_int("LightningCellSpread", defaults.lightning_cell_spread),
             lightning_separation: general
                 .read_int("LightningSeparation", defaults.lightning_separation),
+            // VERA option: an out-of-range value is clamped rather than
+            // refused, so a mod's typo cannot disable or unbound the storm.
+            lightning_storm_max_concurrent: general
+                .read_int(
+                    "LightningStormMaxConcurrent",
+                    defaults.lightning_storm_max_concurrent,
+                )
+                .clamp(1, 20),
             // The sole ordered AV reader supplies these after projection.
             #[cfg(feature = "phobos")]
             timer_blink_color_scheme: defaults.timer_blink_color_scheme,
@@ -3398,9 +3498,7 @@ impl GeneralRules {
             chrono_beam_color: defaults.chrono_beam_color,
             force_shield_color: defaults.force_shield_color,
             laser_target_color: defaults.laser_target_color,
-            #[cfg(feature = "phobos")]
             airstrike_line_color,
-            #[cfg(feature = "phobos")]
             airstrike_line_z_adjust,
             iron_curtain_color: defaults.iron_curtain_color,
             berserk_color: defaults.berserk_color,
