@@ -12,6 +12,15 @@ use crate::render::model_draw::ModelFrame;
 use crate::render::unit_pose_cache::VxlPoseFrameCache;
 use crate::ui::game_screen::GameScreen;
 
+/// The internal quality factor of a combat match's composition at every zoom
+/// and shape: the match frame draws at half its pixels, a quarter of the
+/// fragment cost, and the zoom pass magnifies the composition into the
+/// window. Chosen so the default HD-art wheel (2.0) maps to whole camera
+/// zooms {1, 2, 4}, keeping the terrain GroundShift; text and cursor stay at
+/// the window's pixels (`window_ui`), and captures force 1.0
+/// (`App::sync_zoom_pass`).
+pub(crate) const MATCH_COMPOSITION_QUALITY: f32 = 0.5;
+
 pub(crate) struct RendererState {
     pub(crate) gpu: GpuContext,
     pub(crate) batch_renderer: BatchRenderer,
@@ -31,10 +40,14 @@ pub(crate) struct RendererState {
     /// Encoded-byte RGB565 presentation boundary for stock shell/loading surfaces.
     pub(crate) shell_surface_presenter: crate::render::shell_surface_present::ShellSurfacePresenter,
     /// The match zoom pass, present only while the match frame is not the
-    /// whole window at its own pixels: the Options zoom above 100% or the 4:3
-    /// shape's bars (`App::sync_zoom_pass`). Captures zoom only when their
-    /// profile asks (`CapturePresentation`).
+    /// whole window at its own pixels: the Options zoom above 100%, the 4:3
+    /// shape's bars, or the internal quality factor below (`App::sync_zoom_pass`).
+    /// Captures zoom only when their profile asks (`CapturePresentation`).
     pub(crate) upscale_pass: Option<crate::render::upscale_pass::UpscalePass>,
+    /// Composition pixels per frame pixel while a match frame draws
+    /// (`frame_scale`): the internal quality factor, set by
+    /// `App::sync_zoom_pass`. 1 at every transition, capture and shell.
+    match_quality: f32,
     /// The sidebar's own surface, made by the first match frame and following
     /// the frame and the Sidebar size (`render_game`).
     pub(crate) sidebar_surface: Option<crate::app::presentation::sidebar_surface::SidebarSurface>,
@@ -346,6 +359,7 @@ impl RendererState {
             },
             shell_surface_presenter,
             upscale_pass: None,
+            match_quality: 1.0,
             sidebar_surface: None,
             in_game_shell_surface: None,
             status_screen_fill,
@@ -442,19 +456,30 @@ impl RendererState {
         self.match_zoom_pass(screen).map(|pass| pass.geometry())
     }
 
-    /// Composition pixels per frame pixel of a match frame: 1 at every zoom.
-    /// The composition is the frame at the frame's own pixels (the source
-    /// size), and the zoom pass magnifies it into the window
-    /// (`UpscalePass::present`), as the original draws its frame.
-    pub(crate) fn frame_scale(&self, _screen: &GameScreen) -> f32 {
-        1.0
+    /// Composition pixels per frame pixel of a match frame: the internal
+    /// quality factor while a match frame draws through the zoom pass
+    /// (`MATCH_COMPOSITION_QUALITY`), 1 for the menus, loading, the shells
+    /// and every pass-less frame. The zoom pass then scales the composition
+    /// into the window's frame rect (`UpscalePass::present`).
+    pub(crate) fn frame_scale(&self, screen: &GameScreen) -> f32 {
+        if *screen == GameScreen::InGame && self.upscale_pass.is_some() {
+            self.match_quality
+        } else {
+            1.0
+        }
     }
 
-    /// The match composition's size: the frame itself at its own pixels
-    /// (`render_size`), whatever the Options zoom shows it at; the zoom pass
-    /// scales it into the window's frame rect.
+    /// The internal quality factor's setter: `App::sync_zoom_pass` owns it,
+    /// so captures, transitions and shells draw at the window's pixels.
+    pub(crate) fn set_match_quality(&mut self, quality: f32) {
+        self.match_quality = quality;
+    }
+
+    /// The match composition's size: the frame at its own pixels scaled by
+    /// the quality factor (`frame_scale`); the zoom pass scales it into the
+    /// window's frame rect.
     pub(crate) fn composition_size(&self, screen: &GameScreen) -> (u32, u32) {
-        self.render_size(screen)
+        scale_dimensions(self.render_size(screen), self.frame_scale(screen))
     }
 
     /// A rect of the match frame, `(x, y, width, height)` in frame pixels, in
@@ -505,6 +530,13 @@ impl RendererState {
             source.size(),
         );
     }
+}
+
+/// `dimensions` at `scale` pixels per pixel, each side rounded and at least
+/// one, as the composition and its targets size themselves.
+pub(crate) fn scale_dimensions((width, height): (u32, u32), scale: f32) -> (u32, u32) {
+    let side = |v: u32| ((v as f32 * scale).round() as u32).max(1);
+    (side(width), side(height))
 }
 
 /// [`RendererState::frame_to_composition`] at `scale` composition pixels per

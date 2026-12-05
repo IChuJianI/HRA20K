@@ -198,11 +198,19 @@ impl ShellSurfacePresenter {
         &self,
         cache: &super::screenshot::PresentedFrameCache,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         frame: (u32, u32),
         upscale: Option<&super::upscale_pass::UpscalePass>,
     ) -> Result<bool> {
-        cache.encode_previous_composition(device, encoder, &self.source_texture, frame, upscale)
+        cache.encode_previous_composition(
+            device,
+            queue,
+            encoder,
+            &self.source_texture,
+            frame,
+            upscale,
+        )
     }
 
     /// Recreate only surface-sized resources after a swapchain resize.

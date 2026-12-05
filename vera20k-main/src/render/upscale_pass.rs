@@ -3,9 +3,9 @@
 //! A match lays out its frame (battlefield, sidebar, messages, cursor) in
 //! frame pixels: the window size divided by the Options zoom, in the window's
 //! shape or the original 4:3 (`ZoomGeometry`). The battlefield and the frame's
-//! interface are drawn at the frame's own pixels into a composition that is
-//! the frame's source size: the world camera's zoom is the wheel zoom, and
-//! the UI camera draws frame pixels 1:1
+//! interface are drawn at the frame's pixels scaled by the internal quality
+//! factor into the composition: the world camera's zoom is the wheel zoom
+//! times the factor, and the UI camera draws composition pixels 1:1
 //! (`BatchRenderer::update_match_camera`). This pass holds that composition's
 //! depth ([`UpscalePass::depth_view`]) and scales the finished composition
 //! into the window's frame rect, centred between black bars
@@ -31,17 +31,19 @@ use crate::ui::main_menu_dialogs::options::ZoomGeometry;
 pub struct UpscalePass {
     /// The shells' frame, at frame pixels, scaled into the window.
     surface: ScaledSurface,
-    /// Depth for the match composition, the frame at its own pixels.
+    /// Depth for the match composition, the frame at its pixels times the
+    /// internal quality factor.
     // Kept with its view for GPU resource ownership.
     _composition_depth_texture: wgpu::Texture,
     composition_depth: wgpu::TextureView,
+    composition: (u32, u32),
     geometry: ZoomGeometry,
 }
 
 impl UpscalePass {
     /// Create a pass for `geometry`'s frame in the window it was computed
-    /// for.
-    pub fn new(gpu: &GpuContext, geometry: ZoomGeometry) -> Self {
+    /// for, with the match composition at `composition` pixels.
+    pub fn new(gpu: &GpuContext, geometry: ZoomGeometry, composition: (u32, u32)) -> Self {
         let surface = ScaledSurface::new(
             gpu.device(),
             "Zoom",
@@ -49,15 +51,13 @@ impl UpscalePass {
             (geometry.src_width, geometry.src_height),
             None,
         );
-        let (_composition_depth_texture, composition_depth) = create_depth_target(
-            gpu.device(),
-            "Match composition",
-            (geometry.src_width, geometry.src_height),
-        );
+        let (_composition_depth_texture, composition_depth) =
+            create_depth_target(gpu.device(), "Match composition", composition);
         let pass = Self {
             surface,
             _composition_depth_texture,
             composition_depth,
+            composition,
             geometry,
         };
         pass.place(gpu);
@@ -68,23 +68,28 @@ impl UpscalePass {
         self.geometry
     }
 
-    /// Follow a new window size or zoom.
-    pub fn set_geometry(&mut self, gpu: &GpuContext, geometry: ZoomGeometry) {
-        if geometry == self.geometry {
+    /// Follow a new window size, zoom or quality factor.
+    pub fn set_geometry(
+        &mut self,
+        gpu: &GpuContext,
+        geometry: ZoomGeometry,
+        composition: (u32, u32),
+    ) {
+        if geometry == self.geometry && composition == self.composition {
             return;
         }
-        self.surface
-            .resize(gpu.device(), (geometry.src_width, geometry.src_height));
         if (geometry.src_width, geometry.src_height)
             != (self.geometry.src_width, self.geometry.src_height)
         {
-            (self._composition_depth_texture, self.composition_depth) = create_depth_target(
-                gpu.device(),
-                "Match composition",
-                (geometry.src_width, geometry.src_height),
-            );
+            self.surface
+                .resize(gpu.device(), (geometry.src_width, geometry.src_height));
+        }
+        if composition != self.composition {
+            (self._composition_depth_texture, self.composition_depth) =
+                create_depth_target(gpu.device(), "Match composition", composition);
         }
         self.geometry = geometry;
+        self.composition = composition;
         self.place(gpu);
     }
 
@@ -93,7 +98,8 @@ impl UpscalePass {
         self.surface.color_texture()
     }
 
-    /// Depth for the match composition: the frame at its own pixels.
+    /// Depth for the match composition: the frame at its pixels times the
+    /// quality factor.
     pub fn depth_view(&self) -> &wgpu::TextureView {
         &self.composition_depth
     }
@@ -111,53 +117,89 @@ impl UpscalePass {
     /// Zoom the shells' source texture into `target_view`, a window-sized
     /// target.
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target_view: &wgpu::TextureView) {
-        self.draw_from(encoder, target_view, None);
-    }
-
-    /// Zoom a retained frame-pixel `source` (a match frame's or an
-    /// active-game shell's cursor-free composition) the same way. Used only
-    /// for a requested screenshot or a modal over it; ordinary frames keep
-    /// the persistent bind group.
-    pub(crate) fn draw_texture(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::Texture,
-        target_view: &wgpu::TextureView,
-    ) {
-        let bind_group = self.surface.bind_group_for(device, source);
-        self.draw_from(encoder, target_view, Some(&bind_group));
-    }
-
-    /// Put `source`, a match composition at the frame's pixels, into the
-    /// window-sized `destination` at the frame's origin, scaled by the zoom,
-    /// with black outside it.
-    pub(crate) fn present(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-    ) {
-        self.draw_texture(
-            device,
-            encoder,
-            source,
-            &destination.create_view(&Default::default()),
-        );
-    }
-
-    fn draw_from(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target_view: &wgpu::TextureView,
-        source: Option<&wgpu::BindGroup>,
-    ) {
         // The window outside the frame is black.
         let mut pass = clear_pass(encoder, target_view, "Zoom Pass");
         let (x, y) = self.geometry.origin;
         let (width, height) = self.geometry.frame_size();
-        self.surface.draw(&mut pass, source, [x, y, width, height]);
+        self.surface.draw(&mut pass, None, [x, y, width, height]);
+    }
+
+    /// Put `source`, a match composition (frame pixels times the quality
+    /// factor), into the window-sized `destination` at the frame's origin,
+    /// scaled by the zoom, with black outside it.
+    pub(crate) fn present(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Texture,
+        destination: &wgpu::Texture,
+    ) {
+        let (x, y) = self.geometry.origin;
+        let size = self.geometry.frame_size();
+        self.draw_source(
+            device,
+            queue,
+            encoder,
+            source,
+            &destination.create_view(&Default::default()),
+            (x, y),
+            size,
+        );
+    }
+
+    /// Put `source` into the top-left `corner` of `destination`, as a
+    /// retained cursor-free composition restored under a shell painting that
+    /// corner of the frame.
+    pub(crate) fn present_corner(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Texture,
+        destination: &wgpu::Texture,
+        corner: (u32, u32),
+    ) {
+        self.draw_source(
+            device,
+            queue,
+            encoder,
+            source,
+            &destination.create_view(&Default::default()),
+            (0, 0),
+            corner,
+        );
+    }
+
+    /// Draw `source` over `size` at `origin` of `target_view`, with black
+    /// outside it. The placement follows the source's actual size, so a
+    /// composition below the frame's pixels lands in the same frame rect.
+    fn draw_source(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        (x, y): (u32, u32),
+        (width, height): (u32, u32),
+    ) {
+        let (source_width, source_height) = (source.width().max(1), source.height().max(1));
+        let scale = width as f32 / source_width as f32;
+        let sharp = width % source_width == 0
+            && height % source_height == 0
+            && width / source_width == height / source_height;
+        let bind_group = self.surface.bind_group_placed(
+            device,
+            queue,
+            source,
+            (x as f32, y as f32),
+            scale,
+            sharp,
+        );
+        let mut pass = clear_pass(encoder, target_view, "Zoom Pass");
+        self.surface
+            .draw(&mut pass, Some(&bind_group), [x, y, width, height]);
     }
 
     fn place(&self, gpu: &GpuContext) {

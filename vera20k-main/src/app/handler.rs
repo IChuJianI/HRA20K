@@ -221,25 +221,37 @@ impl App {
 
     /// Keep the zoom pass matching the window and the Options choices: a
     /// source target of the window size over the zoom, in the window's
-    /// shape or the original 4:3, or none when that is the whole window. The
-    /// match reads its size through `render_width`/`render_height`, so a
-    /// resize mid-match re-projects the battlefield and sidebar the same way.
-    /// A sealed capture never zooms or takes bars.
+    /// shape or the original 4:3, always with the internal quality factor's
+    /// composition the pass magnifies into the window. The match reads its
+    /// size through `render_width`/`render_height`, so a resize mid-match
+    /// re-projects the battlefield and sidebar the same way. A sealed
+    /// capture draws at the window's own pixels and never zooms or takes
+    /// bars.
     pub(crate) fn sync_zoom_pass(
         platform: &PlatformState,
         renderer: &mut RendererState,
         profile: &RetailOptionsProfile,
     ) {
+        use crate::app::renderer_state::{scale_dimensions, MATCH_COMPOSITION_QUALITY};
         let (width, height) = (renderer.gpu.config().width, renderer.gpu.config().height);
         let geometry = Self::match_zoom_geometry(platform, &renderer.gpu, profile);
-        if geometry.is_whole_window(width, height) {
+        let quality = if platform.capture.choices().is_some() {
+            1.0
+        } else {
+            MATCH_COMPOSITION_QUALITY
+        };
+        renderer.set_match_quality(quality);
+        let composition =
+            scale_dimensions((geometry.src_width, geometry.src_height), quality);
+        if geometry.is_whole_window(width, height) && quality >= 1.0 {
             renderer.upscale_pass = None;
         } else if let Some(pass) = renderer.upscale_pass.as_mut() {
-            pass.set_geometry(&renderer.gpu, geometry);
+            pass.set_geometry(&renderer.gpu, geometry, composition);
         } else {
             renderer.upscale_pass = Some(crate::render::upscale_pass::UpscalePass::new(
                 &renderer.gpu,
                 geometry,
+                composition,
             ));
         }
     }

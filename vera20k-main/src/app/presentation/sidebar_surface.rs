@@ -19,8 +19,9 @@
 //! (`SidebarFrame::in_window`): each sidebar pixel a block of whole window
 //! pixels. Their cameras stay in sidebar pixels, so every draw lands where
 //! it did and covers its pixels' blocks. The match composition is at the
-//! window's pixels too (`docs/en/zoom-one-pass.md`), so the copy puts them
-//! there at full size, and the UI drawn after it goes over them.
+//! frame's pixels times the internal quality factor (`frame_scale`), so the
+//! copy lands scaled by the factor over the composition
+//! (`docs/en/zoom-one-pass.md`), and the UI drawn after it goes over it.
 //!
 //! The column's text always draws at the window's pixels: in the surface
 //! where its pixels are the window's, over the copy where they are not
@@ -63,6 +64,10 @@ pub(crate) struct SidebarSurface {
     written_ui: Option<CameraUniform>,
     /// What the surfaces were last drawn from ([`Self::redraw_for`]).
     drawn: Option<(SidebarPicture, SidebarFrame, CameraUniform)>,
+    /// Composition pixels per frame pixel ([`RendererState::frame_scale`]):
+    /// where the copies land in the match composition, and whether the
+    /// column's text draws in the window instead of the surface.
+    composition_scale: f32,
 }
 
 /// Every instance stream the sidebar's surfaces draw (`draw_passes`).
@@ -177,9 +182,19 @@ impl SidebarSurface {
             text_camera,
             written_ui: None,
             drawn: None,
+            composition_scale: 1.0,
         };
         surface.place(queue);
         surface
+    }
+
+    /// Follow the match composition's quality factor (`frame_scale`).
+    pub(crate) fn set_composition_scale(&mut self, queue: &wgpu::Queue, scale: f32) {
+        if scale == self.composition_scale {
+            return;
+        }
+        self.composition_scale = scale;
+        self.place(queue);
     }
 
     /// Follow a new frame size or Sidebar size.
@@ -270,14 +285,21 @@ impl SidebarSurface {
         })
     }
 
-    /// Place both copies in the match composition, at the window's pixels:
-    /// each surface pixel covers [`SidebarFrame::window_copy_scale`]
-    /// composition pixels. Without a match zoom that is the frame's copy.
+    /// Place both copies in the match composition: each surface pixel covers
+    /// its window pixels times the composition's pixels per window pixel
+    /// ([`Self::composition_scale`]), at the layout corner scaled the same
+    /// way. At the frame's own pixels that is the frame's copy.
     fn place(&self, queue: &wgpu::Queue) {
         let frame = self.frame;
-        let (scale, sharp) = (frame.window_copy_scale(), frame.window_copy_is_sharp());
+        let composition = self.composition_scale;
+        // Window pixels per frame pixel; the copy keeps the window's pixels
+        // per surface pixel (its sharpness) and the composition scales that
+        // by `composition / window`.
         let window = window_scale(frame);
-        let at = |(x, y): (f32, f32)| (x * window, y * window);
+        let scale = frame.window_copy_scale() * composition / window;
+        let sharp = scale >= 1.0 && (scale - scale.round()).abs() < 1e-3;
+        // The layout corner in frame pixels, in the composition's pixels.
+        let at = |(x, y): (f32, f32)| (x * composition, y * composition);
         self.column
             .surface
             .place(queue, at(frame.side_origin()), scale, sharp);
@@ -671,18 +693,23 @@ pub(crate) fn column_text(
         ),
         [input.camera_x, input.camera_y],
         crate::app::presentation::window_ui::battlefield_raster(renderer, screen, match_state),
+        renderer.frame_scale(screen),
     )
 }
 
-/// [`column_text`] for `frame`, the UI camera at `camera`, and `window`, the
-/// battlefield's window raster this frame.
+/// [`column_text`] for `frame`, the UI camera at `camera`, `window`, the
+/// battlefield's window raster this frame, and `composition_scale`, the
+/// composition's pixels per frame pixel.
 fn place_column_text(
     frame: SidebarFrame,
     [camera_x, camera_y]: [f32; 2],
     window: Option<TextRaster>,
+    composition_scale: f32,
 ) -> ColumnText {
     let camera = [camera_x + frame.layout_left(), camera_y];
-    if frame.draws_window_pixels() {
+    // Text in the surface would be resampled with the composition when that
+    // is below the frame's pixels, so it goes to the window then.
+    if frame.draws_window_pixels() && composition_scale >= 1.0 {
         let scale = frame.draw_scale();
         return ColumnText::Surface((scale > 1.0).then_some(TextRaster {
             scale,
@@ -871,7 +898,7 @@ mod tests {
         // Large unzoomed at 1080p copies 1:1, so the surface holds the text
         // at its 1.5x pixels.
         let large = SidebarFrame::new(1920, 1080, 150).in_window(100, true);
-        let ColumnText::Surface(Some(raster)) = place_column_text(large, camera, None) else {
+        let ColumnText::Surface(Some(raster)) = place_column_text(large, camera, None, 1.0) else {
             panic!("Large's 1:1 copy keeps its text in the surface");
         };
         assert_eq!(raster.scale, 1.5);
@@ -885,7 +912,8 @@ mod tests {
             camera,
         };
         let normal = SidebarFrame::new(1280, 720, 100).in_window(150, false);
-        let ColumnText::Window(raster) = place_column_text(normal, camera, Some(window)) else {
+        let ColumnText::Window(raster) = place_column_text(normal, camera, Some(window), 1.0)
+        else {
             panic!("a 150% zoom keeps the text in the surface");
         };
         let corner = [camera[0] + normal.layout_left(), camera[1] + 2.0];
@@ -899,12 +927,12 @@ mod tests {
             camera: [64.0 + 792.0, 32.0],
         };
         assert_eq!(
-            place_column_text(xl, camera, None),
+            place_column_text(xl, camera, None, 1.0),
             ColumnText::Surface(Some(surface))
         );
         let native = SidebarFrame::native(800, 600);
         assert_eq!(
-            place_column_text(native, camera, Some(window)),
+            place_column_text(native, camera, Some(window), 1.0),
             ColumnText::Surface(None)
         );
     }

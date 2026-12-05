@@ -284,6 +284,7 @@ impl PresentedFrameCache {
         requested: bool,
         copy: bool,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         client_format: wgpu::TextureFormat,
         client_width: u32,
@@ -312,10 +313,12 @@ impl PresentedFrameCache {
             .expect("client screenshot target was just ensured");
         state.encode_previous_composition(
             device,
+            queue,
             encoder,
             &target,
             (client_width, client_height),
             upscale,
+            false,
         )?;
         Ok(Some(PreviousComposition {
             texture: target,
@@ -343,6 +346,7 @@ impl PresentedFrameCache {
     pub(crate) fn encode_previous_composition(
         &self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         destination: &wgpu::Texture,
         frame: (u32, u32),
@@ -351,28 +355,33 @@ impl PresentedFrameCache {
         self.retain_presented(device, encoder);
         self.state.borrow().encode_previous_composition(
             device,
+            queue,
             encoder,
             destination,
             frame,
             upscale,
+            true,
         )
     }
 }
 
 impl PresentedFrameCacheState {
-    /// The retained composition is a match frame's or an active-game shell's,
-    /// both at frame pixels. Into a `frame` the cache's own size it is
-    /// copied. Into the whole client it goes through the zoom pass, scaled
-    /// into the window's frame rect between the bars
-    /// (`UpscalePass::present`); a frame-pixel corner (a shell painting over
-    /// the match) takes the first copy.
+    /// The retained composition is a match frame's at composition pixels (the
+    /// frame times the internal quality factor, or the frame itself). Into a
+    /// `frame` the cache's own size it is copied. Into the whole client it
+    /// goes through the zoom pass, scaled into the window's frame rect
+    /// between the bars (`UpscalePass::present`); with `corner` it fills the
+    /// destination's top-left `frame` corner instead, as a shell painting
+    /// over the match restores it (`UpscalePass::present_corner`).
     fn encode_previous_composition(
         &self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         destination: &wgpu::Texture,
         frame: (u32, u32),
         upscale: Option<&crate::render::upscale_pass::UpscalePass>,
+        corner: bool,
     ) -> Result<bool> {
         let Some(source) = self.slots.presented() else {
             return Ok(false);
@@ -393,24 +402,19 @@ impl PresentedFrameCacheState {
         }
         let upscale =
             upscale.context("cursor-free source differs from the frame without a zoom pass")?;
-        let frame_source = (upscale.src_width(), upscale.src_height());
-        ensure!(
-            (self.width, self.height) == frame_source,
-            "cursor-free cache is {}x{}, zoom source is {}x{}",
-            self.width,
-            self.height,
-            frame_source.0,
-            frame_source.1
-        );
-        ensure!(
-            frame == (destination.width(), destination.height()),
-            "cursor-free cache is {}x{}, the frame is {}x{}",
-            self.width,
-            self.height,
-            frame.0,
-            frame.1
-        );
-        upscale.present(device, encoder, source, destination);
+        if corner {
+            upscale.present_corner(device, queue, encoder, source, destination, frame);
+        } else {
+            ensure!(
+                frame == (destination.width(), destination.height()),
+                "cursor-free cache is {}x{}, the frame is {}x{}",
+                self.width,
+                self.height,
+                frame.0,
+                frame.1
+            );
+            upscale.present(device, queue, encoder, source, destination);
+        }
         Ok(true)
     }
 
@@ -608,7 +612,14 @@ mod tests {
         cache.stage_pre_cursor_composition(&gpu.device, &mut encoder, &source, format, 2, 2, 2, 2);
         assert!(
             !cache
-                .encode_previous_composition(&gpu.device, &mut encoder, &destination, (2, 2), None)
+                .encode_previous_composition(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &destination,
+                    (2, 2),
+                    None
+                )
                 .unwrap()
         );
         // Stand in for the later cursor draw: it changes the live source only
@@ -644,7 +655,14 @@ mod tests {
         cache.stage_pre_cursor_composition(&gpu.device, &mut encoder, &source, format, 2, 2, 2, 2);
         assert!(
             cache
-                .encode_previous_composition(&gpu.device, &mut encoder, &destination, (2, 2), None)
+                .encode_previous_composition(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &destination,
+                    (2, 2),
+                    None
+                )
                 .unwrap()
         );
         let read = gpu.read(&mut encoder, &destination);
@@ -653,7 +671,14 @@ mod tests {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         assert!(
             cache
-                .encode_previous_composition(&gpu.device, &mut encoder, &destination, (2, 2), None)
+                .encode_previous_composition(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &destination,
+                    (2, 2),
+                    None
+                )
                 .unwrap()
         );
         let read = gpu.read(&mut encoder, &destination);

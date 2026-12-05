@@ -2587,10 +2587,11 @@ impl App {
                 #[cfg(not(feature = "video"))]
                 let (hide_ui, hide_cursor) = (false, false);
                 let game_output = if let Some(up) = state.renderer.upscale_pass.as_ref() {
-                    // The frame at its own pixels: the game draws its
-                    // composition there with the composition's depth, which
-                    // the zoom pass then magnifies into the window's frame
-                    // rect between the bars.
+                    // The frame at its pixels times the quality factor: the
+                    // game draws its composition there with the
+                    // composition's depth, which the zoom pass then
+                    // magnifies into the window's frame rect between the
+                    // bars.
                     let game_depth = up.depth_view().clone();
                     state.renderer.depth_target.begin_zoomed_frame(game_depth);
                     let result = render::render_game(state, &mut encoder, times, cadence);
@@ -2599,6 +2600,7 @@ impl App {
                     let renderer = &state.renderer;
                     renderer.upscale_pass.as_ref().unwrap().present(
                         renderer.gpu.device(),
+                        renderer.gpu.queue(),
                         &mut encoder,
                         renderer.game_frame_texture(),
                         &output.texture,
@@ -2933,6 +2935,7 @@ impl App {
                 retail_screenshot_current_frame,
                 window_text,
                 state.renderer.gpu.device(),
+                state.renderer.gpu.queue(),
                 &mut encoder,
                 state.renderer.gpu.config().format,
                 state.renderer.gpu.config().width,

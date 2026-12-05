@@ -225,14 +225,21 @@ impl ScaledSurface {
         &self.depth_view
     }
 
-    /// The copy's bind group for another `source` of the same size, at the
-    /// same placement.
-    pub(crate) fn bind_group_for(
+    /// The copy's bind group for another `source`, at a placement of its own:
+    /// one whose scale follows the source's actual size, as the match
+    /// composition's does ([`super::upscale_pass::UpscalePass::present`]).
+    pub(crate) fn bind_group_placed(
         &self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         source: &wgpu::Texture,
+        origin: (f32, f32),
+        scale: f32,
+        sharp: bool,
     ) -> wgpu::BindGroup {
-        create_bind_group(device, self.label, &self.bgl, source, &self.params_buffer)
+        let params = create_placement_buffer(device, self.label);
+        write_placement(queue, &params, origin, scale, sharp);
+        create_bind_group(device, self.label, &self.bgl, source, &params)
     }
 
     /// Draw the copy into `pass` over `scissor` (x, y, width, height) of its

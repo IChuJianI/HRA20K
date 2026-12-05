@@ -459,7 +459,8 @@ pub(super) fn dispatch_draw_passes(
     // ordinary sidebar now uses the resolved stock side archive, real source
     // canvas heights, and one pixel per source pixel in every theme.
     //
-    // The battlefield's rect is in the composition's pixels: the frame's own.
+    // The battlefield's rect is in the composition's pixels: the frame's at
+    // the quality factor.
     let [tac_x, tac_y, tac_w, tac_h] = renderer.frame_to_composition(
         &frontend.screen,
         crate::app::input::camera::tactical_viewport_px(

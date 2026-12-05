@@ -412,6 +412,7 @@ mod tests {
                 true,
                 false,
                 &gpu.device,
+                &gpu.queue,
                 &mut capture_encoder,
                 FORMAT,
                 WIDTH,

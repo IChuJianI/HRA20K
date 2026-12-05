@@ -567,3 +567,31 @@ Left: an HD entry handed out stays valid only until its page is evicted;
 every draw takes entries each frame, so nothing should keep one across
 frames (none does today). Decoding a late frame of a long animation reads
 all frames before it (APNG compositing), once per job.
+
+## Status: frame composition and the quality factor
+
+The composition no longer tracks the window: `RendererState::composition_size`
+is the frame at its own pixels scaled by an internal quality factor
+(`MATCH_COMPOSITION_QUALITY`, `frame_scale` = the factor while a match frame
+draws through the zoom pass, 1 for menus, shells, loading and captures).
+`UpscalePass::present` places the finished composition in the window's frame
+rect by its actual size, so a factor below 1 trades sharpness for fragment
+work (cost scales with the factor squared) without changing framing: the
+world extent stays `frame / wheel zoom`, the world camera's zoom is the wheel
+zoom times the factor, the UI camera draws frame pixels at the factor
+(`update_match_camera`), and GroundShift's whole-zoom check sees wheel
+2 x 0.5 = 1.
+
+- Text stays crisp: the sidebar column's text and the match's window text
+  route to `window_ui` at window pixels while the factor is below 1
+  (`SidebarSurface::place_column_text`), and the software cursor is drawn
+  after the magnified composition, as before.
+- The sidebar's surfaces copy at `copy scale x factor` over the composition
+  (`SidebarSurface::place` with `composition_scale`).
+- The retained composition follows the factor: the screenshot cache holds
+  the composition-sized frame; a shell painting over it restores it at the
+  corner (`UpscalePass::present_corner`), a client restore presents it into
+  the client at the frame rect.
+- Automated captures draw at factor 1 (`App::sync_zoom_pass`), so their
+  screenshots and map captures keep the full-resolution frame. A retail
+  screenshot reads the retained composition as presented, factor included.

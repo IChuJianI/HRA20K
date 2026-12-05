@@ -74,6 +74,7 @@ pub(crate) fn render_saved_game_loading<R>(
         .restore_cursor_free_composition(
             &renderer.retail_screenshot_frame_cache,
             renderer.gpu.device(),
+            renderer.gpu.queue(),
             encoder,
             frame,
             renderer.upscale_pass.as_ref(),

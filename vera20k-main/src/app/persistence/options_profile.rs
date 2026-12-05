@@ -2335,9 +2335,12 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         assert!(load.retained_profile.full_screen);
         // The first release saved the whole factor.
         assert_eq!(load.retained_profile.zoom, Zoom::Percent(200));
-        // A half step older builds saved snaps to the nearest whole hundred.
-        let snapped = load_snapshot(&RetailStartupOptions::default(), b"[VERA]\nZoom=250\n");
+        // A half step older builds saved snaps to the nearest half hundred.
+        let snapped = load_snapshot(&RetailStartupOptions::default(), b"[VERA]\nZoom=280\n");
         assert_eq!(snapped.retained_profile.zoom, Zoom::Percent(300));
+        // A step's own value stays as it is.
+        let kept = load_snapshot(&RetailStartupOptions::default(), b"[VERA]\nZoom=250\n");
+        assert_eq!(kept.retained_profile.zoom, Zoom::Percent(250));
         assert!(load.retained_profile.original_shape);
         assert_eq!(load.retained_profile.sidebar, SidebarSize::Large);
         assert!(!load.retained_profile.yr_original_style);

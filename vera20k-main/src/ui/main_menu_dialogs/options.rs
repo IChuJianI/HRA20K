@@ -334,14 +334,22 @@ impl Zoom {
             .collect()
     }
 
-    /// The largest step that still shows gamemd's smallest mode, 640x480.
+    /// The frame's narrowest width: gamemd's smallest mode's (`640x480`).
+    const MIN_WIDTH: u32 = 640;
+
+    /// The frame's shortest height: gamemd's smallest mode's (`640x480`).
+    const MIN_HEIGHT: u32 = 480;
+
+    /// The largest step whose frame keeps [`Self::MIN_WIDTH`] x
+    /// [`Self::MIN_HEIGHT`].
     fn largest_percent(width: u32, height: u32) -> u32 {
-        let fits = (width * 100 / 640).min(height * 100 / 480);
+        let fits = (width * 100 / Self::MIN_WIDTH).min(height * 100 / Self::MIN_HEIGHT);
         (fits / Self::STEP * Self::STEP).max(100)
     }
 
     /// The zoom in effect for a window of `width` x `height`, in percent. A
-    /// fixed choice gives way only where it would cut the view below 640x480.
+    /// fixed choice gives way only where its frame would fall below
+    /// [`Self::MIN_WIDTH`] x [`Self::MIN_HEIGHT`].
     pub(crate) fn percent(self, width: u32, height: u32) -> u32 {
         match self {
             Self::Auto => (width / 800).min(height / 600).max(1) * 100,

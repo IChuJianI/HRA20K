@@ -433,12 +433,13 @@ pub(crate) fn render_game(
     // Publish the final view once: world instances, CPU A admission and GPU
     // palette sampling must use this frame's clamped camera and zoom.
     //
-    // The composition is the frame at its own pixels: the world camera's
-    // zoom is the wheel zoom, and the UI camera draws frame pixels 1:1, so
-    // every draw lands where the original puts it and the zoom pass
-    // magnifies the finished composition into the window. World pixels stay
-    // `frame / z`: what the instances, the A plane, the Z rows and the
-    // stores below count in.
+    // The composition is the frame at its own pixels times the internal
+    // quality factor: the world camera's zoom is the wheel zoom times the
+    // factor, and the UI camera draws frame pixels at the factor, so every
+    // draw lands where the original puts it and the zoom pass magnifies the
+    // finished composition into the window. World pixels stay `frame / z`:
+    // what the instances, the A plane, the Z rows and the stores below count
+    // in.
     let frame_scale = state.renderer.frame_scale(&state.frontend.screen);
     let (target_width, target_height) = state.renderer.composition_size(&state.frontend.screen);
     state.renderer.batch_renderer.update_match_camera(
@@ -848,6 +849,7 @@ pub(crate) fn render_game(
             sidebar_frame,
         )
     });
+    surface.set_composition_scale(gpu.queue(), frame_scale);
     surface.write_cameras(gpu.queue(), renderer.batch_renderer.ui_camera_uniform());
     surface.prepare_packed(gpu.device(), &renderer.terrain_draw_renderer);
     state.renderer.terrain_draw_renderer.prepare(
