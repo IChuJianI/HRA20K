@@ -580,7 +580,8 @@ work (cost scales with the factor squared) without changing framing: the
 world extent stays `frame / wheel zoom`, the world camera's zoom is the wheel
 zoom times the factor, the UI camera draws frame pixels at the factor
 (`update_match_camera`), and GroundShift's whole-zoom check sees wheel
-2 x 0.5 = 1.
+2 x 0.75 = 1.5, rejecting the shift: a pan redraws the battlefield at the
+composition's own resolution (under half the frame's fragment cost).
 
 - Text stays crisp: the sidebar column's text and the match's window text
   route to `window_ui` at window pixels while the factor is below 1

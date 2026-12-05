@@ -13,13 +13,14 @@ use crate::render::unit_pose_cache::VxlPoseFrameCache;
 use crate::ui::game_screen::GameScreen;
 
 /// The internal quality factor of a combat match's composition at every zoom
-/// and shape: the match frame draws at half its pixels, a quarter of the
-/// fragment cost, and the zoom pass magnifies the composition into the
-/// window. Chosen so the default HD-art wheel (2.0) maps to whole camera
-/// zooms {1, 2, 4}, keeping the terrain GroundShift; text and cursor stay at
-/// the window's pixels (`window_ui`), and captures force 1.0
+/// and shape: the match frame draws at three quarters of its pixels, under
+/// half the fragment cost, and the zoom pass magnifies the composition into
+/// the window. The factor is fractional, so the terrain GroundShift's
+/// whole-zoom test rejects pans and the battlefield redraws at the
+/// composition's own (cheap) resolution; text and cursor stay at the
+/// window's pixels (`window_ui`), and captures force 1.0
 /// (`App::sync_zoom_pass`).
-pub(crate) const MATCH_COMPOSITION_QUALITY: f32 = 0.5;
+pub(crate) const MATCH_COMPOSITION_QUALITY: f32 = 0.75;
 
 pub(crate) struct RendererState {
     pub(crate) gpu: GpuContext,
