@@ -2335,6 +2335,9 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         assert!(load.retained_profile.full_screen);
         // The first release saved the whole factor.
         assert_eq!(load.retained_profile.zoom, Zoom::Percent(200));
+        // A half step older builds saved snaps to the nearest whole hundred.
+        let snapped = load_snapshot(&RetailStartupOptions::default(), b"[VERA]\nZoom=250\n");
+        assert_eq!(snapped.retained_profile.zoom, Zoom::Percent(300));
         assert!(load.retained_profile.original_shape);
         assert_eq!(load.retained_profile.sidebar, SidebarSize::Large);
         assert!(!load.retained_profile.yr_original_style);
@@ -2357,7 +2360,7 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
 
         let profile = RetailOptionsProfile {
             full_screen: true,
-            zoom: Zoom::Percent(150),
+            zoom: Zoom::Percent(200),
             original_shape: true,
             sidebar: SidebarSize::ExtraLarge,
             sidebar_columns: SidebarColumns::Four,
@@ -2374,13 +2377,13 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
                 .unwrap();
         assert!(
             output.contains(
-                "[VERA]\r\nFullScreen=yes\r\nZoom=150\r\nOriginalShape=yes\r\nSidebar=200\r\nSidebarColumns=4\r\nYROriginalStyle=yes\r\nSkipIntro=yes\r\nShiftQueue=yes\r\nShiftQueueCount=7\r\nSoloSkirmish=yes\r\n"
+                "[VERA]\r\nFullScreen=yes\r\nZoom=200\r\nOriginalShape=yes\r\nSidebar=200\r\nSidebarColumns=4\r\nYROriginalStyle=yes\r\nSkipIntro=yes\r\nShiftQueue=yes\r\nShiftQueueCount=7\r\nSoloSkirmish=yes\r\n"
             ),
             "{output}"
         );
         let reread = load_snapshot(&RetailStartupOptions::default(), output.as_bytes());
         assert!(reread.retained_profile.full_screen);
-        assert_eq!(reread.retained_profile.zoom, Zoom::Percent(150));
+        assert_eq!(reread.retained_profile.zoom, Zoom::Percent(200));
         assert!(reread.retained_profile.original_shape);
         assert_eq!(reread.retained_profile.sidebar, SidebarSize::ExtraLarge);
         assert_eq!(
