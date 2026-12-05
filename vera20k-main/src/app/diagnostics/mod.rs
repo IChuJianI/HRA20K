@@ -9,6 +9,7 @@ pub(crate) mod perf_recorder;
 pub(crate) mod performance_overlay;
 #[cfg(feature = "video")]
 pub(crate) mod replay_video;
+pub(crate) mod render_counters;
 pub(crate) mod shell_capture;
 pub(crate) mod state;
 pub(crate) mod tactical_capture;

@@ -3,6 +3,7 @@
 //! `PerformanceOverlay` lays the rows out and draws them.
 
 use crate::app::diagnostics::core_load::{self, CoreLoadSampler};
+use crate::app::diagnostics::render_counters;
 use crate::app::diagnostics::state::RenderTimingMeter;
 use crate::app::diagnostics::thread_load::{ThreadLoadSampler, ThreadLoads};
 use crate::app::match_runtime::frame_pacer::LoopCounts;
@@ -116,6 +117,8 @@ pub(super) struct Shown {
     pub(super) loop_rates: Option<LoopRates>,
     /// The GPU's mean time on each of VERA's frames, in milliseconds.
     pub(super) gpu_ms: Option<f32>,
+    /// The render's layer steps over the window, and the last frame's gauges.
+    pub(super) render_counts: Option<render_counters::Snapshot>,
 }
 
 /// The open window. Reset while the panel is hidden, so showing it measures
@@ -128,6 +131,8 @@ pub(super) struct PanelStats {
     loop_baseline: Option<LoopCounts>,
     cores: CoreLoadSampler,
     threads: ThreadLoadSampler,
+    /// The render counters at the last window's close.
+    render_counts: Option<render_counters::Snapshot>,
     pub(super) shown: Shown,
 }
 
@@ -167,6 +172,11 @@ impl PanelStats {
             .zip(self.loop_baseline)
             .and_then(|(sample, before)| sample.loop_counts.since(before));
         self.loop_baseline = sample.map(|sample| sample.loop_counts);
+        let counts_now = render_counters::snapshot();
+        let render_counts = match self.render_counts.replace(counts_now) {
+            Some(before) => before.since(counts_now),
+            None => render_counters::Snapshot::gauges(counts_now),
+        };
         self.shown = Shown {
             frame_ms,
             tps,
@@ -179,6 +189,7 @@ impl PanelStats {
                 .zip(loop_counts)
                 .and_then(|(wall, counts)| loop_rates(wall, counts)),
             gpu_ms,
+            render_counts: Some(render_counts),
         };
     }
 }
@@ -329,6 +340,27 @@ pub(super) fn rows(shown: &Shown, thread_rows: bool) -> Vec<Vec<Part>> {
             Part::Bars(vec![load]),
             Part::Text(format!("   {percent}{DOT}{time}"), GREEN),
         ]);
+    }
+    // The render's layer steps over the window: full ground draws, shifts,
+    // restores and ground copies, then the shroud's recompositions, the
+    // camera's zoom, the picture's size, and the last frame's counts.
+    if let Some(counts) = shown.render_counts {
+        rows.push(vec![Part::Text(
+            format!(
+                "D{} S{} R{} K{} fog{} z{:.2} T{}x{} C{} G{}",
+                counts.draws,
+                counts.shifts,
+                counts.restores,
+                counts.keeps,
+                counts.fog,
+                counts.zoom,
+                counts.tactical[0],
+                counts.tactical[1],
+                counts.cell_bodies,
+                counts.ground_quads,
+            ),
+            GREEN,
+        )]);
     }
     rows
 }
