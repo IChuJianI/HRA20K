@@ -578,10 +578,11 @@ draws through the zoom pass, 1 for menus, shells, loading and captures).
 rect by its actual size, so a factor below 1 trades sharpness for fragment
 work (cost scales with the factor squared) without changing framing: the
 world extent stays `frame / wheel zoom`, the world camera's zoom is the wheel
-zoom times the factor, the UI camera draws frame pixels at the factor
-(`update_match_camera`), and GroundShift's whole-zoom check sees wheel
-2 x 0.75 = 1.5, rejecting the shift: a pan redraws the battlefield at the
-composition's own resolution (under half the frame's fragment cost).
+zoom times the factor, and the UI camera draws frame pixels at the factor
+(`update_match_camera`). The factor is currently 1, so the match frame draws
+at its own pixels and GroundShift's whole-zoom check sees the wheel zoom
+unchanged (2 x 1 = 2); any fractional factor rejects the shift, redrawing
+pans at the composition's own (cheaper) resolution.
 
 - Text stays crisp: the sidebar column's text and the match's window text
   route to `window_ui` at window pixels while the factor is below 1
