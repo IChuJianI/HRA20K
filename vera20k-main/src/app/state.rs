@@ -288,8 +288,8 @@ pub(crate) fn ra2_dir<'a>(
 }
 
 /// The sidebar's place and size in the match frame (`ui::sidebar::frame`),
-/// drawn at the window's pixels when the match zooms. `spec` is the side's
-/// layout (`MatchPresentationState::sidebar_layout_spec`).
+/// drawn at the frame's own pixels: the zoom pass magnifies it with the frame.
+/// `spec` is the side's layout (`MatchPresentationState::sidebar_layout_spec`).
 pub(crate) fn sidebar_frame(
     platform: &PlatformState,
     settings: &crate::app::persistence::options_profile::RetailOptionsProfile,
@@ -297,9 +297,6 @@ pub(crate) fn sidebar_frame(
     screen: &crate::ui::game_screen::GameScreen,
     spec: &crate::ui::sidebar::SidebarChromeLayoutSpec,
 ) -> crate::ui::sidebar::SidebarFrame {
-    let zoom = renderer
-        .match_zoom_pass(screen)
-        .map_or(100, |pass| pass.geometry().percent);
     let capture = platform.capture.choices();
     let (width, height) = renderer.render_size(screen);
     // Touch HUD computes `sidebar_percent` continuously from screen geometry
@@ -317,7 +314,7 @@ pub(crate) fn sidebar_frame(
     )))]
     let touch_hud = false;
     let frame = sidebar_frame_for(platform, settings, spec, width, height).in_window(
-        zoom,
+        100,
         touch_hud || settings.draws_hd_radar(capture) || settings.draws_smooth_sidebar(capture),
     );
     // VERA's HD sidebar draws Normal at 2 and Large at 3 and halves them: its

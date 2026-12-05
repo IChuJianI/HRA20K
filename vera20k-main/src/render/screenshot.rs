@@ -360,14 +360,12 @@ impl PresentedFrameCache {
 }
 
 impl PresentedFrameCacheState {
-    /// The retained composition is a match frame at the window's pixels (the
-    /// frame's rect there, `docs/en/zoom-one-pass.md`) or an active-game shell's
-    /// at frame pixels. Into a `frame` the cache's own size it is copied.
-    /// Into the whole client it goes through the zoom pass: a match
-    /// composition between the bars (`UpscalePass::present`), a shell's
-    /// scaled (`UpscalePass::draw_texture`). Into a frame-pixel corner (a
-    /// shell painting over the match) a match composition is taken back to
-    /// frame pixels (`UpscalePass::shrink`).
+    /// The retained composition is a match frame's or an active-game shell's,
+    /// both at frame pixels. Into a `frame` the cache's own size it is
+    /// copied. Into the whole client it goes through the zoom pass, scaled
+    /// into the window's frame rect between the bars
+    /// (`UpscalePass::present`); a frame-pixel corner (a shell painting over
+    /// the match) takes the first copy.
     fn encode_previous_composition(
         &self,
         device: &wgpu::Device,
@@ -395,39 +393,24 @@ impl PresentedFrameCacheState {
         }
         let upscale =
             upscale.context("cursor-free source differs from the frame without a zoom pass")?;
-        let geometry = upscale.geometry();
-        let composition = geometry.frame_size();
-        let shell = (upscale.src_width(), upscale.src_height());
-        if frame == (destination.width(), destination.height()) {
-            if (self.width, self.height) == composition {
-                upscale.present(encoder, source, destination);
-            } else {
-                ensure!(
-                    (self.width, self.height) == shell,
-                    "cursor-free cache is {}x{}, zoom source is {}x{}",
-                    self.width,
-                    self.height,
-                    shell.0,
-                    shell.1
-                );
-                upscale.draw_texture(
-                    device,
-                    encoder,
-                    source,
-                    &destination.create_view(&Default::default()),
-                );
-            }
-        } else {
-            ensure!(
-                frame == shell && (self.width, self.height) == composition,
-                "cursor-free cache is {}x{}, the frame is {}x{}",
-                self.width,
-                self.height,
-                frame.0,
-                frame.1
-            );
-            upscale.shrink(device, encoder, source, destination);
-        }
+        let frame_source = (upscale.src_width(), upscale.src_height());
+        ensure!(
+            (self.width, self.height) == frame_source,
+            "cursor-free cache is {}x{}, zoom source is {}x{}",
+            self.width,
+            self.height,
+            frame_source.0,
+            frame_source.1
+        );
+        ensure!(
+            frame == (destination.width(), destination.height()),
+            "cursor-free cache is {}x{}, the frame is {}x{}",
+            self.width,
+            self.height,
+            frame.0,
+            frame.1
+        );
+        upscale.present(device, encoder, source, destination);
         Ok(true)
     }
 

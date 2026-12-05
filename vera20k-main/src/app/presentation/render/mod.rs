@@ -433,14 +433,12 @@ pub(crate) fn render_game(
     // Publish the final view once: world instances, CPU A admission and GPU
     // palette sampling must use this frame's clamped camera and zoom.
     //
-    // One camera draws the battlefield at the window's pixels at every zoom
-    // (`docs/en/zoom-one-pass.md`): the composition is the frame's rect in the
-    // window, the world camera's zoom is the wheel zoom times the Options
-    // scale `frame_scale`, and the UI camera scales the frame's pixels by
-    // `frame_scale`. World pixels stay `frame / z`: what the instances, the
-    // A plane, the Z rows and the stores below count in. Without an Options
-    // zoom (`frame_scale` 1) the composition is the frame and, at wheel zoom
-    // 1, every draw is the original's.
+    // The composition is the frame at its own pixels: the world camera's
+    // zoom is the wheel zoom, and the UI camera draws frame pixels 1:1, so
+    // every draw lands where the original puts it and the zoom pass
+    // magnifies the finished composition into the window. World pixels stay
+    // `frame / z`: what the instances, the A plane, the Z rows and the
+    // stores below count in.
     let frame_scale = state.renderer.frame_scale(&state.frontend.screen);
     let (target_width, target_height) = state.renderer.composition_size(&state.frontend.screen);
     state.renderer.batch_renderer.update_match_camera(

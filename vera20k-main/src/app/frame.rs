@@ -2527,8 +2527,8 @@ impl App {
                 );
                 //53B460 copies the already-composed surface, before this
                 //frame's world replaces it. The effect owns the retained copy.
-                //The composition is at the window's pixels
-                //(`docs/en/zoom-one-pass.md`), and so is the battlefield's rect.
+                //The composition is at the frame's pixels, and so is the
+                //battlefield's rect.
                 let chrono_tactical = state.renderer.frame_to_composition(
                     &state.frontend.screen,
                     crate::app::input::camera::tactical_viewport_px(
@@ -2587,10 +2587,10 @@ impl App {
                 #[cfg(not(feature = "video"))]
                 let (hide_ui, hide_cursor) = (false, false);
                 let game_output = if let Some(up) = state.renderer.upscale_pass.as_ref() {
-                    // The frame's rect in the window: the game draws its
-                    // composition at the window's pixels with that rect's
-                    // depth (`docs/en/zoom-one-pass.md`), which the zoom pass
-                    // then puts between the bars.
+                    // The frame at its own pixels: the game draws its
+                    // composition there with the composition's depth, which
+                    // the zoom pass then magnifies into the window's frame
+                    // rect between the bars.
                     let game_depth = up.depth_view().clone();
                     state.renderer.depth_target.begin_zoomed_frame(game_depth);
                     let result = render::render_game(state, &mut encoder, times, cadence);
@@ -2598,6 +2598,7 @@ impl App {
                     let render_output = result?;
                     let renderer = &state.renderer;
                     renderer.upscale_pass.as_ref().unwrap().present(
+                        renderer.gpu.device(),
                         &mut encoder,
                         renderer.game_frame_texture(),
                         &output.texture,
