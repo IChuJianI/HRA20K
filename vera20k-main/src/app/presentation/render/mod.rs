@@ -379,7 +379,16 @@ pub(crate) fn render_game(
     let zooms_in = state.match_state.input.zoom_level
         * state.renderer.frame_scale(&state.frontend.screen)
         > 1.0;
-    let hd_voxels = state.renderer.hd_art_zoom.note_camera_zoom(zooms_in);
+    // Port: only an HD art session makes the 2x voxel pictures. Upstream
+    // latches them once the camera has zoomed in during the run, but on a
+    // large window the Options zoom alone (Auto is min(w/800, h/600), above
+    // 100% past 1600x1200) keeps `zooms_in` true for every match, so with HD
+    // art off the latch rasterized every moving unit's pose on the CPU and
+    // doubled every atlas picture for nothing — the 1.0.14 battle burn.
+    let hd_voxels = state
+        .renderer
+        .hd_art_zoom
+        .note_camera_zoom(zooms_in && hd_art_on);
     if let Some(atlas) = state.match_state.match_presentation.unit_atlas.as_mut() {
         atlas.set_hd_voxels(hd_voxels);
     }
@@ -410,7 +419,7 @@ pub(crate) fn render_game(
         > 1.0;
     let hd = crate::render::unit_pose_cache::HdSwitches {
         voxels: hd_voxels,
-        poses: zooms_in,
+        poses: zooms_in && hd_art_on,
     };
     state.renderer.unit_frame.set_hd_switches(hd);
     crate::app::input::camera::clamp_camera_to_playable_area(
