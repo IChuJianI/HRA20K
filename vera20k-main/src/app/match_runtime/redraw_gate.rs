@@ -100,29 +100,6 @@ fn screen_picture_interval(
 /// its draw.
 const MENU_INTERVAL: Duration = Duration::from_millis(30);
 
-/// The battlefield cadence on the HarmonyOS 2in1 port: two refreshes of a
-/// 60 Hz panel, about 30 draws a second. A Mobile-class GPU draws the full
-/// 3K frame in well over half a refresh, so the default 62 Hz cadence keeps
-/// it near saturation through a whole match (~85% busy in the performance
-/// panel); halving the cadence halves that. Nothing of the match is lost:
-/// Main_Ticks step at 15–30 Hz, so every tick's composite still draws — only
-/// the interpolated repeats between ticks are sampled less. Panning, edge
-/// scrolling included, keeps the same cadence: a real match scrolls most of
-/// the time, and the refresh-rate path it used to take was exactly what kept
-/// the GPU saturated. Enabling "high refresh battlefield"
-/// (`high_refresh_rate_in_battle`) opts back into full rate.
-const MOBILE_BATTLE_PICTURE_INTERVAL: Duration = Duration::from_millis(33);
-
-/// [`MOBILE_BATTLE_PICTURE_INTERVAL`] applied to a battlefield draw limit on
-/// a mobile-class GPU, without raising one that is already longer.
-fn battlefield_picture_interval(interval: Duration, high_refresh: bool, mobile: bool) -> Duration {
-    if mobile && !high_refresh {
-        interval.max(MOBILE_BATTLE_PICTURE_INTERVAL)
-    } else {
-        interval
-    }
-}
-
 /// The wall clock a pass's picture is judged by. It is read once, before the
 /// probe check and the draw: a deadline that passes during the draw then
 /// costs one extra draw instead of leaving a stale picture.
@@ -318,16 +295,11 @@ pub(crate) fn draw_limits<R>(
     );
     let picture_interval = if page == ScreenPage::Battlefield && !platform.capture.running() {
         let scrolling = crate::app::input::camera::scrolling(&match_state.input);
-        let interval = screen_picture_interval(
+        screen_picture_interval(
             settings,
             scrolling,
             platform.frame_pacer.draw_work(),
             || platform.window.current_monitor()?.refresh_rate_millihertz(),
-        );
-        battlefield_picture_interval(
-            interval,
-            settings.high_refresh_rate_in_battle(),
-            cfg!(target_env = "ohos"),
         )
     } else {
         PICTURE_INTERVAL
@@ -960,25 +932,6 @@ mod tests {
         assert_eq!(
             screen_picture_interval(&profile, true, Duration::ZERO, || None),
             PICTURE_INTERVAL
-        );
-    }
-
-    /// The mobile cadence slows a running battlefield to ~30 draws a second,
-    /// panning included, keeps the high-refresh option at full rate, and
-    /// never shortens a longer interval.
-    #[test]
-    fn the_mobile_cadence_halves_a_battlefield_panning_included() {
-        let mobile =
-            |high_refresh| battlefield_picture_interval(PICTURE_INTERVAL, high_refresh, true);
-        assert_eq!(mobile(false), MOBILE_BATTLE_PICTURE_INTERVAL);
-        assert_eq!(mobile(true), PICTURE_INTERVAL);
-        assert_eq!(
-            battlefield_picture_interval(PICTURE_INTERVAL, false, false),
-            PICTURE_INTERVAL
-        );
-        assert_eq!(
-            battlefield_picture_interval(MENU_INTERVAL, false, true),
-            MENU_INTERVAL
         );
     }
 
