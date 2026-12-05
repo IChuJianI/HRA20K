@@ -302,11 +302,12 @@ impl LauncherButton {
 
 /// VERA's battle zoom: the Options combo that took the place of gamemd's
 /// resolution list (`0x005601A0..0x00560270`). The window keeps the size the
-/// player gives it; the match draws the battlefield at the window's pixels
-/// with its camera scaled by the zoom. Only a whole multiple of 100% keeps
-/// the world's pixels on whole target blocks, which the terrain shift (the
-/// kept ground reused while the view pans) needs, so the choices are whole
-/// hundreds. The menus fit the window on their own.
+/// player gives it; the match draws its frame at the window's pixels over the
+/// zoom, and the zoom pass magnifies the frame into the window, so a choice
+/// sizes the frame — its sharpness and its cost. The camera's zoom stays the
+/// wheel's alone (the frame is the composition), so the terrain shift (the
+/// kept ground reused while the view pans) is out of the choice's reach and
+/// any step may be offered. The menus fit the window on their own.
 /// Saved as `[VERA] Zoom` in VERA.INI, a section gamemd never reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Zoom {
@@ -318,10 +319,8 @@ pub(crate) enum Zoom {
 }
 
 impl Zoom {
-    /// The gap between the fixed choices: a whole hundred, so the match's
-    /// camera zoom is a whole number and the kept-ground shift survives a
-    /// pan.
-    pub(crate) const STEP: u32 = 100;
+    /// The gap between the fixed choices, as VERA's own list: half hundreds.
+    pub(crate) const STEP: u32 = 50;
 
     /// The combo's rows for a window of `width` x `height`, top to bottom:
     /// Auto, then every step from 100% to the largest this window allows.
@@ -359,8 +358,7 @@ impl Zoom {
     }
 
     /// 1 to 3 are the whole factors the first release saved. Any other
-    /// percent snaps to the nearest whole hundred, the only zooms whose
-    /// blocks keep the pan shift; values out of range read as Auto.
+    /// percent snaps to the nearest step; values out of range read as Auto.
     pub(crate) fn from_ini_value(value: i32) -> Self {
         match u32::try_from(value) {
             Ok(factor @ 1..=3) => Self::Percent(factor * 100),
