@@ -10,6 +10,13 @@ pub(crate) static TERRAIN_SHIFTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TERRAIN_RESTORES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GROUND_KEEPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SHROUD_REBUILDS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SHIFT_REJ_GROUP: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SHIFT_REJ_CAMERA: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SHIFT_REJ_TRACKS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SHIFT_REJ_PLANE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SHIFT_REJ_QUADS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static EQUAL_DRAWS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static EQUAL_SHIFTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LAST_ZOOM_BITS: AtomicU32 = AtomicU32::new(0);
 pub(crate) static LAST_TACTICAL: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 pub(crate) static LAST_CELL_BODIES: AtomicU32 = AtomicU32::new(0);
@@ -23,6 +30,18 @@ pub(crate) struct Snapshot {
     pub(crate) restores: u64,
     pub(crate) keeps: u64,
     pub(crate) fog: u64,
+    /// Why a layer reuse was refused: the inputs' bindings/sizes changed, the
+    /// camera's move or zoom is not shiftable, the A plane lost track of the
+    /// camera, the plane's cells changed, or the ground's quads changed.
+    pub(crate) rej_group: u64,
+    pub(crate) rej_camera: u64,
+    pub(crate) rej_tracks: u64,
+    pub(crate) rej_plane: u64,
+    pub(crate) rej_quads: u64,
+    /// Frames whose inputs matched the last drawn layer with no kept copy:
+    /// redrawn in full, or restored through the shift path.
+    pub(crate) equal_draws: u64,
+    pub(crate) equal_shifts: u64,
     /// The camera's zoom (wheel zoom times the Options scale).
     pub(crate) zoom: f32,
     /// The tactical rect's width and height: the picture's resolution.
@@ -40,6 +59,13 @@ impl Snapshot {
             restores: now.restores.wrapping_sub(self.restores),
             keeps: now.keeps.wrapping_sub(self.keeps),
             fog: now.fog.wrapping_sub(self.fog),
+            rej_group: now.rej_group.wrapping_sub(self.rej_group),
+            rej_camera: now.rej_camera.wrapping_sub(self.rej_camera),
+            rej_tracks: now.rej_tracks.wrapping_sub(self.rej_tracks),
+            rej_plane: now.rej_plane.wrapping_sub(self.rej_plane),
+            rej_quads: now.rej_quads.wrapping_sub(self.rej_quads),
+            equal_draws: now.equal_draws.wrapping_sub(self.equal_draws),
+            equal_shifts: now.equal_shifts.wrapping_sub(self.equal_shifts),
             ..now
         }
     }
@@ -52,6 +78,13 @@ impl Snapshot {
             restores: 0,
             keeps: 0,
             fog: 0,
+            rej_group: 0,
+            rej_camera: 0,
+            rej_tracks: 0,
+            rej_plane: 0,
+            rej_quads: 0,
+            equal_draws: 0,
+            equal_shifts: 0,
             ..now
         }
     }
@@ -76,6 +109,13 @@ pub(crate) fn snapshot() -> Snapshot {
         restores: TERRAIN_RESTORES.load(Ordering::Relaxed),
         keeps: GROUND_KEEPS.load(Ordering::Relaxed),
         fog: SHROUD_REBUILDS.load(Ordering::Relaxed),
+        rej_group: SHIFT_REJ_GROUP.load(Ordering::Relaxed),
+        rej_camera: SHIFT_REJ_CAMERA.load(Ordering::Relaxed),
+        rej_tracks: SHIFT_REJ_TRACKS.load(Ordering::Relaxed),
+        rej_plane: SHIFT_REJ_PLANE.load(Ordering::Relaxed),
+        rej_quads: SHIFT_REJ_QUADS.load(Ordering::Relaxed),
+        equal_draws: EQUAL_DRAWS.load(Ordering::Relaxed),
+        equal_shifts: EQUAL_SHIFTS.load(Ordering::Relaxed),
         zoom: f32::from_bits(LAST_ZOOM_BITS.load(Ordering::Relaxed)),
         tactical: [
             LAST_TACTICAL[0].load(Ordering::Relaxed),

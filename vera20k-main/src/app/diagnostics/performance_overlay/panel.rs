@@ -361,6 +361,22 @@ pub(super) fn rows(shown: &Shown, thread_rows: bool) -> Vec<Vec<Part>> {
             ),
             GREEN,
         )]);
+        // Why a shift was refused: the bindings, the camera's move, the A
+        // plane's rounding, its cells, or the ground's quads; and how the
+        // frames that changed nothing split between shifts and full draws.
+        rows.push(vec![Part::Text(
+            format!(
+                "x g{} c{} t{} p{} q{} ed{} es{}",
+                counts.rej_group,
+                counts.rej_camera,
+                counts.rej_tracks,
+                counts.rej_plane,
+                counts.rej_quads,
+                counts.equal_draws,
+                counts.equal_shifts,
+            ),
+            GREEN,
+        )]);
     }
     rows
 }

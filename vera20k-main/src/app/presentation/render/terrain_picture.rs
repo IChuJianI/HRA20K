@@ -318,6 +318,7 @@ impl KeptGround {
     /// ([`GroundShift::for_cameras`]), and everything drawn on the pixels the
     /// copy still shows is what it was.
     fn shift_for(&self, inputs: &TerrainInputs, ground: GroundFrame<'_>) -> Option<GroundShift> {
+        use crate::app::diagnostics::render_counters as counts_mod;
         if inputs.camera_group != self.camera_group
             || inputs.tactical != self.tactical
             || inputs.atlases != self.atlases
@@ -325,9 +326,14 @@ impl KeptGround {
             || !fits(&self.textures[0], &inputs.targets[0])
             || !fits(&self.textures[1], &inputs.targets[1])
         {
+            counts_mod::bump(&counts_mod::SHIFT_REJ_GROUP);
             return None;
         }
-        let shift = GroundShift::for_cameras(inputs.tactical, &self.camera, &inputs.camera)?;
+        let Some(shift) = GroundShift::for_cameras(inputs.tactical, &self.camera, &inputs.camera)
+        else {
+            counts_mod::bump(&counts_mod::SHIFT_REJ_CAMERA);
+            return None;
+        };
         let camera = inputs.camera.camera_pos;
         let area = shift.world_area(camera);
         // A plane rounded apart from the camera addresses one pixel over at
@@ -335,17 +341,36 @@ impl KeptGround {
         let tracks = |origin: [i32; 2], camera: [f32; 2]| origin.map(|v| v as f32) == camera;
         let plane_same = match (&self.a_plane, ground.a_plane) {
             (Some(kept), Some(plane)) => {
-                tracks(kept.origin(), self.camera.camera_pos)
+                if tracks(kept.origin(), self.camera.camera_pos)
                     && tracks(plane.world_origin(), camera)
-                    && plane.shows_kept(kept, area)
+                {
+                    if plane.shows_kept(kept, area) {
+                        true
+                    } else {
+                        counts_mod::bump(&counts_mod::SHIFT_REJ_PLANE);
+                        false
+                    }
+                } else {
+                    counts_mod::bump(&counts_mod::SHIFT_REJ_TRACKS);
+                    false
+                }
             }
             (None, None) => true,
-            _ => false,
+            _ => {
+                counts_mod::bump(&counts_mod::SHIFT_REJ_PLANE);
+                false
+            }
         };
-        (plane_same
-            && same_quads_over(area, &self.terrain, ground.terrain)
-            && same_quads_over(area, &self.smudge, ground.smudge))
-        .then_some(shift)
+        if !plane_same {
+            return None;
+        }
+        if !same_quads_over(area, &self.terrain, ground.terrain)
+            || !same_quads_over(area, &self.smudge, ground.smudge)
+        {
+            counts_mod::bump(&counts_mod::SHIFT_REJ_QUADS);
+            return None;
+        }
+        Some(shift)
     }
 }
 
@@ -399,15 +424,27 @@ impl TerrainPicture {
             };
         }
         if self.drawn.as_ref() == Some(&inputs) && self.drawn_draws.matches(draws) {
-            return if self.valid {
+            if self.valid {
                 counts_mod::bump(&counts_mod::TERRAIN_RESTORES);
-                TerrainStep::Restore
-            } else {
-                counts_mod::bump(&counts_mod::TERRAIN_DRAWS);
-                TerrainStep::Draw {
-                    keep_ground: true,
-                    keep_whole: true,
-                }
+                return TerrainStep::Restore;
+            }
+            // A frame that changed nothing over a moved ground still shows
+            // what the kept copy shows at a zero shift.
+            if let Some(shift) = self
+                .ground
+                .as_ref()
+                .and_then(|kept| kept.shift_for(&inputs, ground))
+            {
+                counts_mod::bump(&counts_mod::EQUAL_SHIFTS);
+                counts_mod::bump(&counts_mod::TERRAIN_SHIFTS);
+                self.frames_since_keep = self.frames_since_keep.saturating_add(1);
+                return TerrainStep::Shift(shift);
+            }
+            counts_mod::bump(&counts_mod::EQUAL_DRAWS);
+            counts_mod::bump(&counts_mod::TERRAIN_DRAWS);
+            return TerrainStep::Draw {
+                keep_ground: true,
+                keep_whole: true,
             };
         }
         self.valid = false;
