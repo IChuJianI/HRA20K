@@ -318,7 +318,6 @@ impl KeptGround {
     /// ([`GroundShift::for_cameras`]), and everything drawn on the pixels the
     /// copy still shows is what it was.
     fn shift_for(&self, inputs: &TerrainInputs, ground: GroundFrame<'_>) -> Option<GroundShift> {
-        use crate::app::diagnostics::render_counters as counts_mod;
         if inputs.camera_group != self.camera_group
             || inputs.tactical != self.tactical
             || inputs.atlases != self.atlases
@@ -326,12 +325,10 @@ impl KeptGround {
             || !fits(&self.textures[0], &inputs.targets[0])
             || !fits(&self.textures[1], &inputs.targets[1])
         {
-            counts_mod::bump(&counts_mod::SHIFT_REJ_GROUP);
             return None;
         }
         let Some(shift) = GroundShift::for_cameras(inputs.tactical, &self.camera, &inputs.camera)
         else {
-            counts_mod::bump(&counts_mod::SHIFT_REJ_CAMERA);
             return None;
         };
         let camera = inputs.camera.camera_pos;
@@ -344,22 +341,13 @@ impl KeptGround {
                 if tracks(kept.origin(), self.camera.camera_pos)
                     && tracks(plane.world_origin(), camera)
                 {
-                    if plane.shows_kept(kept, area) {
-                        true
-                    } else {
-                        counts_mod::bump(&counts_mod::SHIFT_REJ_PLANE);
-                        false
-                    }
+                    plane.shows_kept(kept, area)
                 } else {
-                    counts_mod::bump(&counts_mod::SHIFT_REJ_TRACKS);
                     false
                 }
             }
             (None, None) => true,
-            _ => {
-                counts_mod::bump(&counts_mod::SHIFT_REJ_PLANE);
-                false
-            }
+            _ => false,
         };
         if !plane_same {
             return None;
@@ -367,7 +355,6 @@ impl KeptGround {
         if !same_quads_over(area, &self.terrain, ground.terrain)
             || !same_quads_over(area, &self.smudge, ground.smudge)
         {
-            counts_mod::bump(&counts_mod::SHIFT_REJ_QUADS);
             return None;
         }
         Some(shift)
@@ -400,22 +387,12 @@ impl TerrainPicture {
         draws: TerrainDraws<'_>,
         ground: GroundFrame<'_>,
     ) -> TerrainStep {
-        use crate::app::diagnostics::render_counters as counts_mod;
-        counts_mod::store_f32(&counts_mod::LAST_ZOOM_BITS, inputs.camera.zoom);
-        counts_mod::store_u32(&counts_mod::LAST_TACTICAL[0], inputs.tactical[2]);
-        counts_mod::store_u32(&counts_mod::LAST_TACTICAL[1], inputs.tactical[3]);
-        counts_mod::store_u32(&counts_mod::LAST_CELL_BODIES, draws.cell_bodies.len() as u32);
-        counts_mod::store_u32(
-            &counts_mod::LAST_GROUND_QUADS,
-            (ground.terrain.len() + ground.smudge.len()) as u32,
-        );
         let copyable = !crate::render::gpu::webgl_fallback(device)
             && inputs
                 .targets
                 .iter()
                 .all(|target| target.usage().contains(COPIES));
         if !copyable {
-            counts_mod::bump(&counts_mod::TERRAIN_DRAWS);
             self.valid = false;
             self.drawn = None;
             return TerrainStep::Draw {
@@ -425,7 +402,6 @@ impl TerrainPicture {
         }
         if self.drawn.as_ref() == Some(&inputs) && self.drawn_draws.matches(draws) {
             if self.valid {
-                counts_mod::bump(&counts_mod::TERRAIN_RESTORES);
                 return TerrainStep::Restore;
             }
             // A frame that changed nothing over a moved ground still shows
@@ -435,13 +411,9 @@ impl TerrainPicture {
                 .as_ref()
                 .and_then(|kept| kept.shift_for(&inputs, ground))
             {
-                counts_mod::bump(&counts_mod::EQUAL_SHIFTS);
-                counts_mod::bump(&counts_mod::TERRAIN_SHIFTS);
                 self.frames_since_keep = self.frames_since_keep.saturating_add(1);
                 return TerrainStep::Shift(shift);
             }
-            counts_mod::bump(&counts_mod::EQUAL_DRAWS);
-            counts_mod::bump(&counts_mod::TERRAIN_DRAWS);
             return TerrainStep::Draw {
                 keep_ground: true,
                 keep_whole: true,
@@ -456,17 +428,11 @@ impl TerrainPicture {
         self.drawn = Some(inputs);
         self.drawn_draws.record(draws);
         match shift {
-            Some(shift) => {
-                counts_mod::bump(&counts_mod::TERRAIN_SHIFTS);
-                TerrainStep::Shift(shift)
-            }
-            None => {
-                counts_mod::bump(&counts_mod::TERRAIN_DRAWS);
-                TerrainStep::Draw {
-                    keep_ground: self.frames_since_keep >= GROUND_KEEP_INTERVAL,
-                    keep_whole: false,
-                }
-            }
+            Some(shift) => TerrainStep::Shift(shift),
+            None => TerrainStep::Draw {
+                keep_ground: self.frames_since_keep >= GROUND_KEEP_INTERVAL,
+                keep_whole: false,
+            },
         }
     }
 
@@ -477,9 +443,6 @@ impl TerrainPicture {
         encoder: &mut wgpu::CommandEncoder,
         ground: GroundFrame<'_>,
     ) {
-        crate::app::diagnostics::render_counters::bump(
-            &crate::app::diagnostics::render_counters::GROUND_KEEPS,
-        );
         let inputs = self
             .drawn
             .as_ref()

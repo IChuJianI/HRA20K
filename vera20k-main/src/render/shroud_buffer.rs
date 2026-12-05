@@ -1312,9 +1312,6 @@ impl ShroudBuffer {
             return false;
         }
         self.next_blits = std::mem::replace(&mut self.drawn_blits, blits);
-        crate::app::diagnostics::render_counters::bump(
-            &crate::app::diagnostics::render_counters::SHROUD_REBUILDS,
-        );
         // Debug: compose on an own submission and save the plane as a
         // grayscale PNG when RA2_DUMP_SHROUD names a path. Diagnostic only —
         // no gamemd counterpart.
