@@ -4,6 +4,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { window } from '@kit.ArkUI';
 import { GameImport, prepareGameFiles } from '../components/GameImport';
+import { runFileOp, FileOpResult } from '../components/FileOps';
 
 @Entry
 @Component
@@ -25,6 +26,10 @@ struct Index {
   private focusRetryB: number = -1;
   private exiting: boolean = false;
   private filesDir: string = '';
+  // The Options Advanced section's request file, and whether a picker is
+  // already running for the last one.
+  private fileOpPath: string = '';
+  private fileOpBusy: boolean = false;
 
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext();
@@ -36,10 +41,13 @@ struct Index {
     }
     if (context) {
       this.filesDir = context.getApplicationContext().filesDir;
+      this.fileOpPath = this.filesDir + '/vera20k.fileop';
       this.publishSystemLocale(this.filesDir);
       this.clearFile(this.filesDir + '/vera20k.pastezone');
       this.clearFile(this.filesDir + '/vera20k.pastecode');
       this.clearFile(this.filesDir + '/vera20k.pastecode.tmp');
+      this.clearFile(this.fileOpPath);
+      this.clearFile(this.fileOpPath + '.tmp');
       this.publishWindowId(this.filesDir);
       this.watchSignals(this.filesDir);
     }
@@ -277,6 +285,7 @@ struct Index {
         return;
       }
       this.pollPasteZone();
+      this.pollFileOperation();
       // The status listener is the fast path; this catches a status the
       // platform changed without notifying.
       const mainWindow = this.mainWindow;
@@ -329,6 +338,48 @@ struct Index {
     this.pasteW = values[2];
     this.pasteH = values[3];
     this.pasteVisible = true;
+  }
+
+  // The Options Advanced section: the engine writes a request file whose
+  // first line names the operation, and this page runs the system picker.
+  // The file is claimed before the picker opens, so a second press queues
+  // the next request instead of stacking dialogs.
+  private pollFileOperation(): void {
+    if (this.fileOpBusy || this.fileOpPath.length === 0) {
+      return;
+    }
+    let text = '';
+    try {
+      text = fileIo.readTextSync(this.fileOpPath);
+    } catch {
+      return;
+    }
+    this.clearFile(this.fileOpPath);
+    const lines = text.split('\n');
+    const op = lines.length > 0 ? lines[0].trim() : '';
+    if (op.length === 0) {
+      return;
+    }
+    const arg = lines.length > 1 ? lines[1].trim() : '';
+    const context = this.getUIContext().getHostContext();
+    if (!context) {
+      return;
+    }
+    this.fileOpBusy = true;
+    runFileOp(context, this.filesDir, op, arg).then((result: FileOpResult) => {
+      this.fileOpBusy = false;
+      if (result.message.length > 0) {
+        try {
+          this.getUIContext().getPromptAction().showToast({
+            message: result.message,
+            duration: result.ok ? 3000 : 5000
+          });
+        } catch {
+        }
+      }
+    }).catch(() => {
+      this.fileOpBusy = false;
+    });
   }
 
   // The native watcher replays the press on the Paste row once this file

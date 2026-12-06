@@ -671,6 +671,7 @@ impl App {
                 strings,
                 audio.launcher_audio_available(),
                 settings,
+                &persistence.repository,
             );
         }
         if next == InGameMenuState::AbortConfirm {

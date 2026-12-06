@@ -942,6 +942,9 @@ impl OptionsDialogState {
             LauncherButton::InGameBack => "GUI:Back",
             LauncherButton::CheckForUpdates => "VERA:CheckForUpdates",
             LauncherButton::EditLayout => "VERA:LayoutEdit",
+            LauncherButton::ImportSave => "VERA:ImportSave",
+            LauncherButton::ImportAudio => "VERA:ImportAudio",
+            LauncherButton::ImportMovie => "VERA:ImportMovie",
             LauncherButton::SetWindowSize => {
                 let (width, height) = self.launch_window_size;
                 return Cow::Owned(format!("{width}x{height}"));
@@ -1106,6 +1109,22 @@ impl OptionsDialogState {
                 list.face = self.audio_output_label(self.audio_output(), true);
                 list
             }
+            // A pick of a save's row asks the host to write it out. The face
+            // names the action rather than a choice, so no row lights.
+            LauncherComboId::ExportSave => LauncherList {
+                rows: self
+                    .export_saves()
+                    .iter()
+                    .map(|save| save.label.clone())
+                    .collect(),
+                shown: None,
+                face: tr("VERA:ExportSave").to_owned(),
+                picks: self
+                    .export_saves()
+                    .iter()
+                    .map(|save| E::ExportSaveSelected(save.file.clone()))
+                    .collect(),
+            },
         }
     }
 
@@ -1150,6 +1169,9 @@ impl OptionsDialogState {
             // Its help starts with "in a match", so the greyed button
             // says why as well.
             LauncherButton::EditLayout => "VERA:EditLayoutHelp",
+            LauncherButton::ImportSave => "VERA:ImportSaveHelp",
+            LauncherButton::ImportAudio => "VERA:ImportAudioHelp",
+            LauncherButton::ImportMovie => "VERA:ImportMovieHelp",
             LauncherButton::Exit(LauncherParentResult::Mods) => {
                 crate::ui::mods_shell::BUTTON_HELP_KEY
             }
@@ -1256,7 +1278,11 @@ impl OptionsDialogState {
                         // enough to clear the footer. Extra installed languages
                         // can use the window above the panel as well.
                         Some(body) => node.with(Prop::PopupBottom, Value::Int(body.y + body.h)),
-                        None if combo == LauncherComboId::AudioOutput => {
+                        None if matches!(
+                            combo,
+                            LauncherComboId::AudioOutput | LauncherComboId::ExportSave
+                        ) =>
+                        {
                             match audio_output_popup(rect, layout, rows) {
                                 Some(popup) => node.with(Prop::PopupRect, Value::Rect(popup)),
                                 None => node,
@@ -1406,6 +1432,9 @@ impl OptionsDialogState {
             LauncherButton::InGameBack => return self.select_category(Category::GameControls),
             LauncherButton::CheckForUpdates => return self.request_update_check(),
             LauncherButton::EditLayout => LauncherOptionsEvent::EditLayoutRequested,
+            LauncherButton::ImportSave => LauncherOptionsEvent::ImportSaveRequested,
+            LauncherButton::ImportAudio => LauncherOptionsEvent::ImportAudioRequested,
+            LauncherButton::ImportMovie => LauncherOptionsEvent::ImportMovieRequested,
             LauncherButton::SetWindowSize => LauncherOptionsEvent::SetWindowSizeRequested,
             LauncherButton::InGameKeyboard => LauncherOptionsEvent::InGameKeyboardRequested,
             LauncherButton::InGameSound => LauncherOptionsEvent::InGameSoundRequested,

@@ -221,6 +221,47 @@ pub(super) fn controls(
                 right,
                 lower + 34 + vera_checks.len() as i32 * 24,
             );
+            // HRA20K's own: imports of the game's loose files, which the
+            // player otherwise can't reach inside the app's sandbox. The
+            // section starts under the HD art list and ends above the
+            // footer strip.
+            #[cfg(target_env = "ohos")]
+            {
+                let advanced = 406;
+                row(
+                    Control::Label(PageLabel::Localized("VERA:AdvancedHeading")),
+                    RectPx::new(x, advanced, 240, 17),
+                );
+                row(
+                    Control::Label(PageLabel::Localized("VERA:SaveSettingsGroup")),
+                    RectPx::new(x, advanced + 25, 240, 17),
+                );
+                row(
+                    Control::Button(LauncherButton::ImportSave),
+                    RectPx::new(x, advanced + 49, 110, 24),
+                );
+                // The face names the action; its rows are the saves.
+                row(
+                    Control::Setting(Setting::List(Combo::ExportSave)),
+                    RectPx::new(x + 118, advanced + 49, OPTIONS_COMBO_W, COMBO_FACE_H),
+                );
+                row(
+                    Control::Label(PageLabel::Localized("VERA:AudioAssetsGroup")),
+                    RectPx::new(x, advanced + 81, 180, 17),
+                );
+                row(
+                    Control::Button(LauncherButton::ImportAudio),
+                    RectPx::new(x, advanced + 105, 110, 24),
+                );
+                row(
+                    Control::Label(PageLabel::Localized("VERA:MovieAssetsGroup")),
+                    RectPx::new(right, advanced + 81, 180, 17),
+                );
+                row(
+                    Control::Button(LauncherButton::ImportMovie),
+                    RectPx::new(right, advanced + 105, 110, 24),
+                );
+            }
         }
         _ => unreachable!(),
     }
