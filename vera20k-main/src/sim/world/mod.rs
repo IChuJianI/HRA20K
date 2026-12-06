@@ -90,7 +90,7 @@ pub(crate) use type_tech_levels::TypeTechLevels;
 mod unit_follows_tests;
 #[cfg(all(test, tests_sim_world_t_z))]
 mod unit_unlimbo_tests;
-pub(crate) use sinking::{LivingSinkTrigger, SinkingState};
+pub(crate) use sinking::{LivingSinkTrigger, SinkingState, begin_ice_sinking};
 pub mod edge_cell;
 mod gap_generator;
 pub(crate) use gap_generator::GapGeneratorRuntime;
@@ -663,12 +663,14 @@ pub(crate) use house_defeat::flag_house_to_lose;
 pub(crate) use house_defeat::flag_house_to_win;
 pub(crate) use house_defeat::house_kind;
 pub(crate) use house_defeat::house_type_is_civilian;
+pub(crate) use house_defeat::last_civilian_side_house;
 pub(crate) use house_defeat::local_player_defeated;
 pub(crate) use house_defeat::network_ai_alone;
 pub(crate) use house_defeat::request_player_outcome;
 #[cfg(test)]
 pub(crate) use house_defeat::techno_original_owner;
 pub(crate) use ice::explosion_ice;
+pub(crate) use ice::unit_arrival_ice_start;
 pub(crate) use infantry_death::leave_dead_body;
 pub(crate) use lifecycle::ObjectPlacementScope;
 pub(crate) use lifecycle::base_reservation_house_index;
@@ -760,6 +762,8 @@ pub use sim_events::TriggerSoundTarget;
 pub(crate) use sim_frame_upkeep::announce_super_weapon_building_complete;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use sim_frame_upkeep::install_fixture_path_grid;
+pub(crate) use sim_house_ownership::begin_house_removed_from_game;
+pub(crate) use sim_house_ownership::finish_house_removed_from_game;
 pub(crate) use sim_house_ownership::grant_house_self_heal;
 pub(crate) use sim_house_ownership::house_added_to_game;
 pub(crate) use sim_house_ownership::house_by_country_index;

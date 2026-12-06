@@ -1046,8 +1046,9 @@ pub struct ScenarioSession {
     harvester_immune: bool,
     /// Scenario+11E0: a computer slot has a team. Cleared at `0x00683A3A`;
     /// `Create_Houses` sets it for a computer slot whose team (`+0x60`) is
-    /// not -1 (`0x006881F5..0x00688209`). Computer_Paranoid is its only
-    /// reader (`0x0050166D`).
+    /// not -1 (`0x006881F5..0x00688209`). Computer_Paranoid reads it
+    /// (`0x0050166D`), and VERA's RA2 Mode enemy search, which then passes
+    /// the computer's allies (`house_strategy::pick_enemy`).
     computer_slot_has_team: bool,
     /// `[0xB779C4]`: OnGameStart's copy of the WOL channel's tournament
     /// value `+0x14`, or 2 in a clan room (`0x007A7D0E..0x007A7D49`). Its
@@ -1523,6 +1524,11 @@ impl ScenarioSession {
 
     pub const fn game_mode(&self) -> ScenarioGameMode {
         self.game_mode
+    }
+    /// GameMode 4's exact legacy gate for Make_Ally's live tail, kept at the
+    /// session boundary instead of a second raw-mode read in its caller.
+    pub(crate) const fn is_wol_game_mode(&self) -> bool {
+        matches!(self.game_mode, ScenarioGameMode::Wol)
     }
     pub const fn execution_topology(&self) -> ExecutionTopology {
         self.game_mode.execution_topology()

@@ -300,6 +300,7 @@ pub(crate) fn create_color_target(
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let encoded_view_formats = [format.remove_srgb_suffix()];
     let texture = device.create_texture(&wgpu::TextureDescriptor {
+        texture_binding_view_dimension: None,
         label: Some(&format!("{label} Color RT")),
         size: wgpu::Extent3d {
             width: width.max(1),
@@ -316,7 +317,7 @@ pub(crate) fn create_color_target(
             | wgpu::TextureUsages::COPY_DST,
         // Destination-dependent native drawing snapshots encoded channel
         // bytes through the compatible linear view, before RGB565 packing.
-        view_formats: if format.is_srgb() {
+        view_formats: if format.has_srgb_suffix() {
             super::webgl::view_formats(device, &encoded_view_formats)
         } else {
             &[]
@@ -332,6 +333,7 @@ pub(crate) fn create_depth_target(
     (width, height): (u32, u32),
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
+        texture_binding_view_dimension: None,
         label: Some(&format!("{label} Depth RT")),
         size: wgpu::Extent3d {
             width: width.max(1),
@@ -446,7 +448,7 @@ fn write_frame_params(
     rect: [u32; 4],
     frame: RoundedFrame,
 ) {
-    let channel = if format.is_srgb() {
+    let channel = if format.has_srgb_suffix() {
         srgb_channel_to_linear
     } else {
         |c: u8| f32::from(c) / 255.0
