@@ -17,7 +17,7 @@ const GAME_DIR_NAME: string = 'Game';
 const TEMP_DIR_NAME: string = 'fileop';
 const EXPORT_ZIP_NAME: string = 'VERA20K-saves.zip';
 const SAVE_SUFFIXES: Array<string> = ['.sav', '.bin'];
-const AUDIO_SUFFIXES: Array<string> = ['.opus'];
+const AUDIO_SUFFIXES: Array<string> = ['.aud', '.wav', '.opus'];
 const MOVIE_SUFFIXES: Array<string> = ['.bik'];
 
 export interface FileOpResult {
@@ -336,7 +336,7 @@ async function importFolderInto(
   const found: Array<string> = [];
   collectFiles(root, suffixes, found);
   if (found.length === 0) {
-    return { ok: false, message: '所选文件夹里没有找到 ' + suffixes[0] + ' 文件' };
+    return { ok: false, message: '所选文件夹里没有找到 ' + suffixes.join(' / ') + ' 文件' };
   }
   const target = gameDir(filesDir);
   ensureDir(target);
