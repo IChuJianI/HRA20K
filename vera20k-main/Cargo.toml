@@ -445,3 +445,8 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# HarmonyOS port: vendored wgpu-hal carries the Maleoon (hvgr) workaround for
+# zero-binding descriptor set layouts; see third_party/wgpu-hal.
+[patch.crates-io]
+wgpu-hal = { path = "third_party/wgpu-hal" }
