@@ -181,12 +181,12 @@ pub(crate) fn dispatch_launcher_preview_event(
         // The in-game menu opens these dialogs, and starts the layout edit
         // mode, itself (`app::input::pause_menu`).
         E::InGameKeyboardRequested | E::InGameSoundRequested | E::EditLayoutRequested => {}
-        // The Advanced section: the host owns the pickers and writes the
-        // picked file where the game reads it.
-        E::ImportSaveRequested => request_host_file_operation("save-in", ""),
-        E::ImportAudioRequested => request_host_file_operation("audio-in", ""),
-        E::ImportMovieRequested => request_host_file_operation("movie-in", ""),
-        E::ExportSaveSelected(file) => request_host_file_operation("save-out", &file),
+        // The Advanced page: the host owns the pickers and writes what it
+        // packs or copies where the game reads it.
+        E::ImportSaveRequested => request_host_file_operation("save-in"),
+        E::ImportAudioRequested => request_host_file_operation("audio-in"),
+        E::ImportMovieRequested => request_host_file_operation("movie-in"),
+        E::ExportSaveRequested => request_host_file_operation("save-out"),
         // Retail's three boxes apply with the accepted pack and publish
         // nothing. The custom end-game stages are read when a match ends, so
         // a match on screen keeps what it started with; the clip layer reads
@@ -231,64 +231,24 @@ pub(crate) fn dispatch_launcher_preview_event(
     );
 }
 
-/// One of the Advanced section's host file operations: a first line naming
-/// it, then the file it concerns when it has one, written to
+/// One of the Advanced page's host file operations, written to
 /// `vera20k.fileop` in the app's data folder for the platform shell to pick
 /// up. The shell clears the file as it takes it, and a shell that doesn't
 /// poll for it simply never sees a request.
-fn request_host_file_operation(op: &str, file: &str) {
+fn request_host_file_operation(op: &str) {
     #[cfg(target_env = "ohos")]
     {
         let Some(dir) = crate::util::platform_dir::get() else {
             return;
         };
-        let mut request = String::from(op);
-        if !file.is_empty() {
-            request.push('\n');
-            request.push_str(file);
-        }
         let path = dir.join("vera20k.fileop");
         let temp = dir.join("vera20k.fileop.tmp");
-        if crate::util::file_system::write(&temp, request.as_bytes()).is_ok() {
+        if crate::util::file_system::write(&temp, op.as_bytes()).is_ok() {
             let _ = crate::util::file_system::rename(&temp, &path);
         }
     }
     #[cfg(not(target_env = "ohos"))]
-    let _ = (op, file);
-}
-
-/// The Advanced section's Export Save list: the saves the Load page can read,
-/// newest write first, capped so the list's popup stays clear of the dialog's
-/// top edge.
-pub(crate) fn export_save_choices(
-    repository: &crate::app::persistence::SaveRepository,
-) -> Vec<crate::ui::main_menu_dialogs::options::ExportSaveChoice> {
-    use crate::ui::main_menu_dialogs::options::ExportSaveChoice;
-    const MAX_ROWS: usize = 16;
-    let mut entries = repository.browser_entries();
-    entries.sort_by(|left, right| right.1.cmp(&left.1));
-    entries
-        .into_iter()
-        .take(MAX_ROWS)
-        .map(|(entry, _)| {
-            let file = entry
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let description = entry.header.description.trim();
-            let label = if description.is_empty() {
-                entry
-                    .path
-                    .file_stem()
-                    .map(|stem| stem.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| file.clone())
-            } else {
-                description.to_owned()
-            };
-            ExportSaveChoice { file, label }
-        })
-        .collect()
+    let _ = op;
 }
 
 /// A VERA box's change beyond the profile value it stores.
@@ -543,7 +503,6 @@ pub(crate) fn dispatch_launcher_parent_result(
                     process_assets,
                     strings,
                     audio,
-                    persistence,
                     settings,
                 );
             }

@@ -340,7 +340,7 @@ struct Index {
     this.pasteVisible = true;
   }
 
-  // The Options Advanced section: the engine writes a request file whose
+  // The Options Advanced page: the engine writes a request file whose
   // first line names the operation, and this page runs the system picker.
   // The file is claimed before the picker opens, so a second press queues
   // the next request instead of stacking dialogs.
@@ -360,13 +360,12 @@ struct Index {
     if (op.length === 0) {
       return;
     }
-    const arg = lines.length > 1 ? lines[1].trim() : '';
     const context = this.getUIContext().getHostContext();
     if (!context) {
       return;
     }
     this.fileOpBusy = true;
-    runFileOp(context, this.filesDir, op, arg).then((result: FileOpResult) => {
+    runFileOp(context, this.filesDir, op).then((result: FileOpResult) => {
       this.fileOpBusy = false;
       if (result.message.length > 0) {
         try {

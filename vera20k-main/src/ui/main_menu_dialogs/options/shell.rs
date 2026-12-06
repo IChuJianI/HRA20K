@@ -222,8 +222,10 @@ pub(crate) const OPTIONS_PAGE: MenuPageSpec = MenuPageSpec {
 /// through the older column.
 pub(crate) fn launcher_slide_column(category: Category) -> Option<(u32, bool)> {
     match category {
-        Category::LauncherMain => Some((4, HAS_MODS)),
-        Category::Enhancements | Category::Experimental | Category::Extensions => Some((0, false)),
+        Category::LauncherMain => Some((5, HAS_MODS)),
+        Category::Enhancements | Category::Experimental | Category::Extensions | Category::Advanced => {
+            Some((0, false))
+        }
         _ => None,
     }
 }
@@ -396,10 +398,10 @@ impl LauncherOptionsLayout {
 
     /// VERA's wide launcher page (`[VERA] WideMainMenu=`): the right panel at
     /// the window's right edge and the main page's settings in three columns
-    /// beside it. Enhancements, Experimental and Extensions keep their rows
-    /// where the 4:3 page has them, the middle of that space, so only the
-    /// panel moves. All four pages go wide together. None in a window that
-    /// cannot hold the columns, and for a page the launcher does not show.
+    /// beside it. Enhancements, Experimental, Extensions and Advanced keep
+    /// their rows where the 4:3 page has them, the middle of that space, so
+    /// only the panel moves. All five pages go wide together. None in a window
+    /// that cannot hold the columns, and for a page the launcher does not show.
     pub(crate) fn wide(width: i32, height: i32, category: Category) -> Option<Self> {
         launcher_slide_column(category)?;
         let scale = crate::ui::shell::geom::shell_scale(width, height).anchored_right();
@@ -945,6 +947,7 @@ impl OptionsDialogState {
             LauncherButton::ImportSave => "VERA:ImportSave",
             LauncherButton::ImportAudio => "VERA:ImportAudio",
             LauncherButton::ImportMovie => "VERA:ImportMovie",
+            LauncherButton::ExportSave => "VERA:ExportSave",
             LauncherButton::SetWindowSize => {
                 let (width, height) = self.launch_window_size;
                 return Cow::Owned(format!("{width}x{height}"));
@@ -1109,22 +1112,6 @@ impl OptionsDialogState {
                 list.face = self.audio_output_label(self.audio_output(), true);
                 list
             }
-            // A pick of a save's row asks the host to write it out. The face
-            // names the action rather than a choice, so no row lights.
-            LauncherComboId::ExportSave => LauncherList {
-                rows: self
-                    .export_saves()
-                    .iter()
-                    .map(|save| save.label.clone())
-                    .collect(),
-                shown: None,
-                face: tr("VERA:ExportSave").to_owned(),
-                picks: self
-                    .export_saves()
-                    .iter()
-                    .map(|save| E::ExportSaveSelected(save.file.clone()))
-                    .collect(),
-            },
         }
     }
 
@@ -1172,6 +1159,7 @@ impl OptionsDialogState {
             LauncherButton::ImportSave => "VERA:ImportSaveHelp",
             LauncherButton::ImportAudio => "VERA:ImportAudioHelp",
             LauncherButton::ImportMovie => "VERA:ImportMovieHelp",
+            LauncherButton::ExportSave => "VERA:ExportSaveHelp",
             LauncherButton::Exit(LauncherParentResult::Mods) => {
                 crate::ui::mods_shell::BUTTON_HELP_KEY
             }
@@ -1278,11 +1266,7 @@ impl OptionsDialogState {
                         // enough to clear the footer. Extra installed languages
                         // can use the window above the panel as well.
                         Some(body) => node.with(Prop::PopupBottom, Value::Int(body.y + body.h)),
-                        None if matches!(
-                            combo,
-                            LauncherComboId::AudioOutput | LauncherComboId::ExportSave
-                        ) =>
-                        {
+                        None if matches!(combo, LauncherComboId::AudioOutput) => {
                             match audio_output_popup(rect, layout, rows) {
                                 Some(popup) => node.with(Prop::PopupRect, Value::Rect(popup)),
                                 None => node,
@@ -1435,6 +1419,7 @@ impl OptionsDialogState {
             LauncherButton::ImportSave => LauncherOptionsEvent::ImportSaveRequested,
             LauncherButton::ImportAudio => LauncherOptionsEvent::ImportAudioRequested,
             LauncherButton::ImportMovie => LauncherOptionsEvent::ImportMovieRequested,
+            LauncherButton::ExportSave => LauncherOptionsEvent::ExportSaveRequested,
             LauncherButton::SetWindowSize => LauncherOptionsEvent::SetWindowSizeRequested,
             LauncherButton::InGameKeyboard => LauncherOptionsEvent::InGameKeyboardRequested,
             LauncherButton::InGameSound => LauncherOptionsEvent::InGameSoundRequested,

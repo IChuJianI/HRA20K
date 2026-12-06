@@ -1,18 +1,24 @@
-// The Options Advanced section's imports and exports.
+// The Options Advanced page's imports and exports.
 //
-// The engine writes a request to `vera20k.fileop` in the app's data folder:
-// its first line names the operation, its second line the file an export
-// concerns. This module takes the request, runs the system picker, and moves
-// the bytes; a returned message is what the page toasts.
+// The engine writes a request to `vera20k.fileop` in the app's data folder,
+// its first line naming the operation. This module takes the request, runs
+// the system picker, and moves the bytes; a returned message is what the
+// page toasts. Saves travel as one zip archive; audio and movies arrive as
+// picked folders whose files are recognised by extension.
 
 import { common } from '@kit.AbilityKit';
 import { fileIo, fileUri, picker, WriteOptions } from '@kit.CoreFileKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, zlib } from '@kit.BasicServicesKit';
 
 const COPY_CHUNK_BYTES: number = 1024 * 1024;
 const DOWNLOAD_URI: string = 'file://docs/storage/Users/currentUser/Download';
 const SAVES_DIR_NAME: string = 'saves';
 const GAME_DIR_NAME: string = 'Game';
+const TEMP_DIR_NAME: string = 'fileop';
+const EXPORT_ZIP_NAME: string = 'VERA20K-saves.zip';
+const SAVE_SUFFIXES: Array<string> = ['.sav', '.bin'];
+const AUDIO_SUFFIXES: Array<string> = ['.opus'];
+const MOVIE_SUFFIXES: Array<string> = ['.bik'];
 
 export interface FileOpResult {
   ok: boolean;
@@ -37,6 +43,19 @@ function displayName(uri: string): string {
     return decodeURIComponent(name);
   } catch {
     return name;
+  }
+}
+
+/// The sandbox path behind a picked document URI. False when the URI has
+/// none; folder enumeration needs the path, not the grant.
+function documentPath(uri: string): string {
+  if (!uri.startsWith('file://')) {
+    return uri;
+  }
+  try {
+    return new fileUri.FileUri(uri).path;
+  } catch {
+    return '';
   }
 }
 
@@ -87,6 +106,46 @@ function ensureDir(dir: string): void {
   }
 }
 
+function removeQuietly(path: string): void {
+  try {
+    if (fileIo.accessSync(path)) {
+      fileIo.rmdirSync(path);
+    }
+  } catch {
+  }
+}
+
+/// Every file under `root` whose lower-cased name ends with one of
+/// `suffixes`, appended to `found` in listing order.
+function collectFiles(root: string, suffixes: Array<string>, found: Array<string>): void {
+  let names: Array<string> = [];
+  try {
+    names = fileIo.listFileSync(root);
+  } catch {
+    return;
+  }
+  for (let i = 0; i < names.length; i++) {
+    const path = joinPath(root, names[i]);
+    let isDir = false;
+    try {
+      isDir = fileIo.statSync(path).isDirectory();
+    } catch {
+      continue;
+    }
+    if (isDir) {
+      collectFiles(path, suffixes, found);
+      continue;
+    }
+    const lower = names[i].toLowerCase();
+    for (let j = 0; j < suffixes.length; j++) {
+      if (lower.endsWith(suffixes[j])) {
+        found.push(path);
+        break;
+      }
+    }
+  }
+}
+
 async function pickOneFile(
   context: common.Context,
   description: string,
@@ -102,10 +161,20 @@ async function pickOneFile(
   return uris.length > 0 ? uris[0] : '';
 }
 
+async function pickFolder(context: common.Context): Promise<string> {
+  const documentPicker = new picker.DocumentViewPicker(context);
+  const options = new picker.DocumentSelectOptions();
+  options.maxSelectNumber = 1;
+  options.selectMode = picker.DocumentSelectMode.FOLDER;
+  options.defaultFilePathUri = DOWNLOAD_URI;
+  const uris = await documentPicker.select(options);
+  return uris.length > 0 ? uris[0] : '';
+}
+
 /// Reads through the granted URI first; its plain path is the fallback for
 /// files reached without a document grant.
 async function copyFile(source: string, target: string): Promise<number> {
-  const candidates: string[] = [];
+  const candidates: Array<string> = [];
   if (source.startsWith('file://')) {
     candidates.push(source);
     try {
@@ -157,73 +226,142 @@ async function copyThrough(source: string, target: string): Promise<number> {
   }
 }
 
-/// Picks one file and copies it to `folder` under its own name.
-async function importInto(
+/// Copies every file `collectFiles` finds under `root` into `folder` under
+/// its own name; returns how many moved.
+async function copyFound(
+  files: Array<string>,
+  folder: string
+): Promise<number> {
+  let copied: number = 0;
+  for (let i = 0; i < files.length; i++) {
+    await copyFile(files[i], joinPath(folder, baseName(files[i])));
+    copied += 1;
+  }
+  return copied;
+}
+
+/// Picks a zip archive of saves, unpacks it in the app's scratch folder and
+/// copies every .sav/.bin inside it into the save folder.
+async function importSaveArchive(
   context: common.Context,
-  description: string,
-  suffixFilter: string,
-  folder: string,
-  unchangedHint: string
+  filesDir: string
 ): Promise<FileOpResult> {
-  const uri = await pickOneFile(context, description, suffixFilter);
+  const uri = await pickOneFile(context, '存档压缩包', '.zip,.ZIP');
   if (uri.length === 0) {
     return { ok: true, message: '' };
   }
-  const name = displayName(uri);
-  if (name.length === 0) {
-    return { ok: false, message: '无法读取所选文件的名称' };
+  const scratch = joinPath(filesDir, TEMP_DIR_NAME);
+  ensureDir(scratch);
+  const zipCopy = joinPath(scratch, 'import.zip');
+  const unzipDir = joinPath(scratch, 'unzip');
+  removeQuietly(zipCopy);
+  removeQuietly(unzipDir);
+  ensureDir(unzipDir);
+  try {
+    await copyFile(uri, zipCopy);
+    const options: zlib.Options = {};
+    await zlib.decompressFile(zipCopy, unzipDir, options);
+    const found: Array<string> = [];
+    collectFiles(unzipDir, SAVE_SUFFIXES, found);
+    if (found.length === 0) {
+      return { ok: false, message: '压缩包里没有 .sav 或 .bin 存档文件' };
+    }
+    const saves = joinPath(filesDir, SAVES_DIR_NAME);
+    ensureDir(saves);
+    const copied = await copyFound(found, saves);
+    return {
+      ok: true,
+      message: '已导入 ' + copied + ' 个存档（重启后出现在“载入游戏”里）'
+    };
+  } finally {
+    removeQuietly(zipCopy);
+    removeQuietly(unzipDir);
   }
-  ensureDir(folder);
-  await copyFile(uri, joinPath(folder, name));
-  return { ok: true, message: '已导入：' + name + unchangedHint };
 }
 
-async function exportSave(
+/// Packs the save folder into a zip archive and writes it where the player
+/// chooses.
+async function exportSaves(
+  context: common.Context,
+  filesDir: string
+): Promise<FileOpResult> {
+  const saves = joinPath(filesDir, SAVES_DIR_NAME);
+  if (!fileIo.accessSync(saves)) {
+    return { ok: false, message: '还没有存档可以导出' };
+  }
+  const found: Array<string> = [];
+  collectFiles(saves, SAVE_SUFFIXES, found);
+  if (found.length === 0) {
+    return { ok: false, message: '存档文件夹还是空的，没有可以导出的存档' };
+  }
+  const scratch = joinPath(filesDir, TEMP_DIR_NAME);
+  ensureDir(scratch);
+  const zipPath = joinPath(scratch, EXPORT_ZIP_NAME);
+  removeQuietly(zipPath);
+  try {
+    const options: zlib.Options = {};
+    options.level = zlib.CompressLevel.COMPRESS_LEVEL_DEFAULT_COMPRESSION;
+    await zlib.compressFile(saves, zipPath, options);
+    const documentPicker = new picker.DocumentViewPicker(context);
+    const saveOptions = new picker.DocumentSaveOptions();
+    saveOptions.newFileNames = [EXPORT_ZIP_NAME];
+    saveOptions.defaultFilePathUri = DOWNLOAD_URI;
+    const uris = await documentPicker.save(saveOptions);
+    if (uris.length === 0) {
+      return { ok: true, message: '' };
+    }
+    await copyFile(zipPath, uris[0]);
+    return { ok: true, message: '已把 ' + found.length + ' 个存档打包导出为 ' + EXPORT_ZIP_NAME };
+  } finally {
+    removeQuietly(zipPath);
+  }
+}
+
+/// Picks a folder and copies every file inside it with one of `suffixes`
+/// into the game folder.
+async function importFolderInto(
   context: common.Context,
   filesDir: string,
-  file: string
+  suffixes: Array<string>,
+  kind: string
 ): Promise<FileOpResult> {
-  if (file.length === 0 || baseName(file) !== file) {
-    return { ok: false, message: '存档名称无效' };
-  }
-  const source = joinPath(joinPath(filesDir, SAVES_DIR_NAME), file);
-  if (!fileIo.accessSync(source)) {
-    return { ok: false, message: '存档不存在：' + file };
-  }
-  const documentPicker = new picker.DocumentViewPicker(context);
-  const options = new picker.DocumentSaveOptions();
-  options.newFileNames = [file];
-  options.defaultFilePathUri = DOWNLOAD_URI;
-  const uris = await documentPicker.save(options);
-  if (uris.length === 0) {
+  const uri = await pickFolder(context);
+  if (uri.length === 0) {
     return { ok: true, message: '' };
   }
-  await copyFile(source, uris[0]);
-  return { ok: true, message: '已导出：' + file };
+  const root = documentPath(uri);
+  if (root.length === 0) {
+    return { ok: false, message: '无法读取所选文件夹的位置' };
+  }
+  const found: Array<string> = [];
+  collectFiles(root, suffixes, found);
+  if (found.length === 0) {
+    return { ok: false, message: '所选文件夹里没有找到 ' + suffixes[0] + ' 文件' };
+  }
+  const target = gameDir(filesDir);
+  ensureDir(target);
+  const copied = await copyFound(found, target);
+  return { ok: true, message: '已导入 ' + copied + ' 个' + kind + '文件（重启游戏后生效）' };
 }
 
-/// Runs one request: `op` names it, `arg` is the export's file name.
+/// Runs one request, named by its first line.
 export async function runFileOp(
   context: common.Context,
   filesDir: string,
-  op: string,
-  arg: string
+  op: string
 ): Promise<FileOpResult> {
   try {
     if (op === 'save-in') {
-      return await importInto(context, '存档文件', '.bin,.BIN,.sav,.SAV',
-        joinPath(filesDir, SAVES_DIR_NAME), '（重启后出现在“载入游戏”里）');
-    }
-    if (op === 'audio-in') {
-      return await importInto(context, '音频文件', '.opus,.OPUS',
-        gameDir(filesDir), '（重启游戏后生效）');
-    }
-    if (op === 'movie-in') {
-      return await importInto(context, '动画文件', '.bik,.BIK',
-        gameDir(filesDir), '（重启游戏后生效）');
+      return await importSaveArchive(context, filesDir);
     }
     if (op === 'save-out') {
-      return await exportSave(context, filesDir, arg);
+      return await exportSaves(context, filesDir);
+    }
+    if (op === 'audio-in') {
+      return await importFolderInto(context, filesDir, AUDIO_SUFFIXES, '音频');
+    }
+    if (op === 'movie-in') {
+      return await importFolderInto(context, filesDir, MOVIE_SUFFIXES, '动画');
     }
     return { ok: false, message: '未知的文件操作：' + op };
   } catch (error) {

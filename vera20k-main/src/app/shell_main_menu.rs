@@ -1045,9 +1045,8 @@ impl App {
     }
 
     /// Construct a fresh launcher Options primary from the current retained
-    /// profile, the window's full-screen state, live CSF table, frozen
-    /// process-start common audio gate, and the saves the Advanced section
-    /// offers. Nothing is applied here.
+    /// profile, the window's full-screen state, live CSF table and frozen
+    /// process-start common audio gate. Nothing is applied here.
     pub(crate) fn open_launcher_options_dialog(
         platform: &PlatformState,
         renderer: &RendererState,
@@ -1057,7 +1056,6 @@ impl App {
         process_assets: &ProcessAssets,
         strings: &Strings,
         audio: &AppAudioRuntime,
-        persistence: &crate::app::persistence::PersistenceState,
         options_profile: &RetailOptionsProfile,
     ) {
         // State 5 destroys `0xE2` (and its RA2TS static) before Options runs;
@@ -1077,9 +1075,6 @@ impl App {
             audio.launcher_audio_available(),
             options_profile,
         );
-        dialog.set_export_saves(crate::app::persistence::options::launcher::export_save_choices(
-            &persistence.repository,
-        ));
         dialog.select_category(
             frontend
                 .options_reopen_at
@@ -2780,7 +2775,6 @@ impl App {
                 &state.process_assets,
                 &state.strings,
                 &state.audio,
-                &state.persistence,
                 &state.settings,
             ),
             Action::MoviesAndCredits => Self::open_movies_credits_page(

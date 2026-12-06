@@ -714,7 +714,6 @@ pub(crate) fn on_open(
     strings: &Strings,
     launcher_audio_available: bool,
     options_profile: &RetailOptionsProfile,
-    repository: &crate::app::persistence::SaveRepository,
 ) {
     match_state.match_presentation.pause_menu_template = select_template(match_state);
     match_state.match_presentation.internet_pause = InternetPauseControls::open(
@@ -749,9 +748,6 @@ pub(crate) fn on_open(
         options_profile,
     );
     dialog.set_in_game_controls(speed_caption, speed_names, speed_position, sound_label);
-    dialog.set_export_saves(crate::app::persistence::options::launcher::export_save_choices(
-        repository,
-    ));
     dialog.select_category(category);
     let opened = dialog.pack();
     let opened_profile = options_profile.clone();

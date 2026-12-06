@@ -31,6 +31,7 @@ pub(super) fn controls(
             column(CATEGORY_BUTTONS[0], Link(Category::Enhancements));
             column(CATEGORY_BUTTONS[1], Link(Category::Experimental));
             column(CATEGORY_BUTTONS[2], Link(Category::Extensions));
+            column(CATEGORY_BUTTONS[3], Link(Category::Advanced));
             if HAS_MODS {
                 let rail = panel.right_panel;
                 let rect =
@@ -39,7 +40,7 @@ pub(super) fn controls(
             }
             controls.push((Control::Button(Exit(Back)), back));
         }
-        Category::Enhancements | Category::Experimental | Category::Extensions => {
+        Category::Enhancements | Category::Experimental | Category::Extensions | Category::Advanced => {
             controls.push((Control::Button(Link(Category::LauncherMain)), back));
         }
         _ => return None,
@@ -221,47 +222,37 @@ pub(super) fn controls(
                 right,
                 lower + 34 + vera_checks.len() as i32 * 24,
             );
-            // HRA20K's own: imports of the game's loose files, which the
-            // player otherwise can't reach inside the app's sandbox. The
-            // section starts under the HD art list and ends above the
-            // footer strip.
-            #[cfg(target_env = "ohos")]
-            {
-                let advanced = 406;
-                row(
-                    Control::Label(PageLabel::Localized("VERA:AdvancedHeading")),
-                    RectPx::new(x, advanced, 240, 17),
-                );
-                row(
-                    Control::Label(PageLabel::Localized("VERA:SaveSettingsGroup")),
-                    RectPx::new(x, advanced + 25, 240, 17),
-                );
-                row(
-                    Control::Button(LauncherButton::ImportSave),
-                    RectPx::new(x, advanced + 49, 110, 24),
-                );
-                // The face names the action; its rows are the saves.
-                row(
-                    Control::Setting(Setting::List(Combo::ExportSave)),
-                    RectPx::new(x + 118, advanced + 49, OPTIONS_COMBO_W, COMBO_FACE_H),
-                );
-                row(
-                    Control::Label(PageLabel::Localized("VERA:AudioAssetsGroup")),
-                    RectPx::new(x, advanced + 81, 180, 17),
-                );
-                row(
-                    Control::Button(LauncherButton::ImportAudio),
-                    RectPx::new(x, advanced + 105, 110, 24),
-                );
-                row(
-                    Control::Label(PageLabel::Localized("VERA:MovieAssetsGroup")),
-                    RectPx::new(right, advanced + 81, 180, 17),
-                );
-                row(
-                    Control::Button(LauncherButton::ImportMovie),
-                    RectPx::new(right, advanced + 105, 110, 24),
-                );
-            }
+        }
+        Category::Advanced => {
+            heading(&mut row, "VERA:AdvancedHeading", 46);
+            row(
+                Control::Label(PageLabel::Localized("VERA:SaveSettingsGroup")),
+                RectPx::new(x, 74, 240, 17),
+            );
+            row(
+                Control::Button(LauncherButton::ImportSave),
+                RectPx::new(x, 98, 110, 24),
+            );
+            row(
+                Control::Button(LauncherButton::ExportSave),
+                RectPx::new(x + 118, 98, 110, 24),
+            );
+            row(
+                Control::Label(PageLabel::Localized("VERA:AudioAssetsGroup")),
+                RectPx::new(x, 140, 180, 17),
+            );
+            row(
+                Control::Button(LauncherButton::ImportAudio),
+                RectPx::new(x, 164, 110, 24),
+            );
+            row(
+                Control::Label(PageLabel::Localized("VERA:MovieAssetsGroup")),
+                RectPx::new(right, 140, 180, 17),
+            );
+            row(
+                Control::Button(LauncherButton::ImportMovie),
+                RectPx::new(right, 164, 110, 24),
+            );
         }
         _ => unreachable!(),
     }

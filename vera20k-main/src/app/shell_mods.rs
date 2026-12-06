@@ -429,7 +429,6 @@ impl App {
                         &state.process_assets,
                         &state.strings,
                         &state.audio,
-                        &state.persistence,
                         &state.settings,
                     );
                 })

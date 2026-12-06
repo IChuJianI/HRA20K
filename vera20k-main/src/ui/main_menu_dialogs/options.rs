@@ -259,16 +259,6 @@ pub(crate) struct AudioOutputChoice {
     /// names.
     pub(crate) short: String,
 }
-/// A save the Advanced section's Export Save list offers: the file under the
-/// saves folder the host writes out, and the row that names it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ExportSaveChoice {
-    /// The file's name inside the saves folder.
-    pub(crate) file: String,
-    /// The save's own description, or its file name's stem.
-    pub(crate) label: String,
-}
-
 /// A button of the dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LauncherButton {
@@ -293,11 +283,14 @@ pub(crate) enum LauncherButton {
     /// The in-game menu's Sound, which opens gamemd's Sound Controls (`0xB8`)
     /// and its song list.
     InGameSound,
-    /// The Advanced section's imports: the host picks a file and copies it in
-    /// next to the game's own.
+    /// The Advanced page's imports: the host picks a file or folder and
+    /// copies it in next to the game's own.
     ImportSave,
     ImportAudio,
     ImportMovie,
+    /// The Advanced page's export: the host packs the saves folder into a
+    /// zip archive and writes it where the player chooses.
+    ExportSave,
 }
 
 impl LauncherButton {
@@ -314,6 +307,7 @@ impl LauncherButton {
                 | Self::ImportSave
                 | Self::ImportAudio
                 | Self::ImportMovie
+                | Self::ExportSave
         )
     }
 }
@@ -896,9 +890,6 @@ pub(crate) enum LauncherComboId {
     /// The `[VERA] AudioOutput=` list: the system default, or one playback
     /// device; applied at once ([`HAS_AUDIO_OUTPUT`]).
     AudioOutput,
-    /// The Advanced section's list of this install's saves, whose pick asks
-    /// the host to write that save out where the player chooses.
-    ExportSave,
 }
 
 /// The retail captions of [`LAUNCHER_LABEL_SPECS`], read from the string table
@@ -1142,9 +1133,6 @@ impl Setting {
         if self == Self::Slider(LauncherTrackbarId::SidebarColumns) {
             return ("VERA:SidebarColumns", "VERA:SidebarColumnsHelp");
         }
-        if self == Self::List(LauncherComboId::ExportSave) {
-            return ("VERA:ExportSave", "VERA:ExportSaveHelp");
-        }
         ROWS.iter()
             .find(|row| row.setting == self)
             .map_or(("", ""), |row| (row.caption, row.help))
@@ -1381,6 +1369,9 @@ pub enum Category {
     /// VERA's Experimental page, beside Enhancements under the main menu's Options.
     Experimental,
     Extensions,
+    /// VERA's Advanced page, under Extensions: the host imports and exports
+    /// the game's saves, audio and movies.
+    Advanced,
     /// The in-game menu's first page, which its own Game Controls button
     /// shows ([`GAME_CONTROLS`]). No column button.
     GameControls,
@@ -1426,6 +1417,7 @@ impl Category {
             Self::Enhancements => "VERA:Enhancements",
             Self::Experimental => "VERA:Experimental",
             Self::Extensions => "VERA:ExtensionsOptions",
+            Self::Advanced => "VERA:AdvancedHeading",
             Self::GameControls => "GUI:GameControls",
         }
     }
@@ -1443,6 +1435,7 @@ impl Category {
             Self::Enhancements => Some("VERA:EnhancementsHelp"),
             Self::Experimental => Some("VERA:ExperimentalHelp"),
             Self::Extensions => Some("VERA:ExtensionsOptionsHelp"),
+            Self::Advanced => Some("VERA:AdvancedHelp"),
             Self::LauncherMain | Self::GameControls => None,
         }
     }
@@ -1492,14 +1485,14 @@ pub(crate) enum LauncherOptionsEvent {
     /// Edit Layout, which the in-game menu routes the same way: it closes and
     /// the layout edit mode starts.
     EditLayoutRequested,
-    /// The Advanced section's imports: the app asks the host to pick a file
-    /// and copy it in.
+    /// The Advanced page's imports: the app asks the host to pick a file or
+    /// folder and copy it in.
     ImportSaveRequested,
     ImportAudioRequested,
     ImportMovieRequested,
-    /// The Export Save list's pick: the save's file name under the saves
-    /// folder, which the app asks the host to write out.
-    ExportSaveSelected(String),
+    /// The Advanced page's export: the app asks the host to pack the saves
+    /// folder into a zip archive and write it out.
+    ExportSaveRequested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1668,9 +1661,6 @@ pub(crate) struct OptionsDialogState {
     audio_output: String,
     /// When the app reads the devices again ([`Self::audio_outputs_due`]).
     audio_outputs_next_ms: u64,
-    /// The saves the Advanced section's Export Save list offers. Set by
-    /// [`Self::set_export_saves`]; empty until then.
-    export_saves: Vec<ExportSaveChoice>,
     /// The size this launch opened the window at, which the Esc menu's Set
     /// Window Size button names.
     launch_window_size: (u32, u32),
@@ -1749,7 +1739,6 @@ impl OptionsDialogState {
             audio_output_default: None,
             audio_output: String::new(),
             audio_outputs_next_ms: 0,
-            export_saves: Vec::new(),
             launch_window_size: (0, 0),
             game_speed_caption: String::new(),
             game_speed_names: Vec::new(),
@@ -1786,16 +1775,6 @@ impl OptionsDialogState {
         self.audio_outputs = outputs;
         self.audio_output_default = default;
         self.audio_output = saved;
-    }
-
-    /// What the Advanced section's Export Save list offers, newest first.
-    pub(crate) fn set_export_saves(&mut self, saves: Vec<ExportSaveChoice>) {
-        self.export_saves = saves;
-    }
-
-    /// The saves the Export Save list offers, newest first.
-    pub(crate) fn export_saves(&self) -> &[ExportSaveChoice] {
-        &self.export_saves
     }
 
     /// Whether the app should read the playback devices again, once a second

@@ -724,7 +724,6 @@ pub(crate) fn commit_close(
             process_assets,
             strings,
             audio,
-            persistence,
             settings,
         ),
         // State_Machine 0x0048CA0D writes state 5 after A3 returns, where
