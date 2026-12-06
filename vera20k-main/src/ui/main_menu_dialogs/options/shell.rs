@@ -945,8 +945,6 @@ impl OptionsDialogState {
             LauncherButton::CheckForUpdates => "VERA:CheckForUpdates",
             LauncherButton::EditLayout => "VERA:LayoutEdit",
             LauncherButton::ImportSave => "VERA:ImportSave",
-            LauncherButton::ImportAudio => "VERA:ImportAudio",
-            LauncherButton::ImportMovie => "VERA:ImportMovie",
             LauncherButton::ExportSave => "VERA:ExportSave",
             LauncherButton::SetWindowSize => {
                 let (width, height) = self.launch_window_size;
@@ -1157,8 +1155,6 @@ impl OptionsDialogState {
             // says why as well.
             LauncherButton::EditLayout => "VERA:EditLayoutHelp",
             LauncherButton::ImportSave => "VERA:ImportSaveHelp",
-            LauncherButton::ImportAudio => "VERA:ImportAudioHelp",
-            LauncherButton::ImportMovie => "VERA:ImportMovieHelp",
             LauncherButton::ExportSave => "VERA:ExportSaveHelp",
             LauncherButton::Exit(LauncherParentResult::Mods) => {
                 crate::ui::mods_shell::BUTTON_HELP_KEY
@@ -1417,8 +1413,6 @@ impl OptionsDialogState {
             LauncherButton::CheckForUpdates => return self.request_update_check(),
             LauncherButton::EditLayout => LauncherOptionsEvent::EditLayoutRequested,
             LauncherButton::ImportSave => LauncherOptionsEvent::ImportSaveRequested,
-            LauncherButton::ImportAudio => LauncherOptionsEvent::ImportAudioRequested,
-            LauncherButton::ImportMovie => LauncherOptionsEvent::ImportMovieRequested,
             LauncherButton::ExportSave => LauncherOptionsEvent::ExportSaveRequested,
             LauncherButton::SetWindowSize => LauncherOptionsEvent::SetWindowSizeRequested,
             LauncherButton::InGameKeyboard => LauncherOptionsEvent::InGameKeyboardRequested,

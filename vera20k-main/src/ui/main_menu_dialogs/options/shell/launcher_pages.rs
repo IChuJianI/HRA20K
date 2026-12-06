@@ -237,22 +237,6 @@ pub(super) fn controls(
                 Control::Button(LauncherButton::ExportSave),
                 RectPx::new(right, 98, 180, 24),
             );
-            row(
-                Control::Label(PageLabel::Localized("VERA:AudioAssetsGroup")),
-                RectPx::new(x, 140, 180, 17),
-            );
-            row(
-                Control::Button(LauncherButton::ImportAudio),
-                RectPx::new(x, 164, 180, 24),
-            );
-            row(
-                Control::Label(PageLabel::Localized("VERA:MovieAssetsGroup")),
-                RectPx::new(right, 140, 180, 17),
-            );
-            row(
-                Control::Button(LauncherButton::ImportMovie),
-                RectPx::new(right, 164, 180, 24),
-            );
         }
         _ => unreachable!(),
     }

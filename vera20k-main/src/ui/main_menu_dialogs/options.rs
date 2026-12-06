@@ -283,11 +283,9 @@ pub(crate) enum LauncherButton {
     /// The in-game menu's Sound, which opens gamemd's Sound Controls (`0xB8`)
     /// and its song list.
     InGameSound,
-    /// The Advanced page's imports: the host picks a file or folder and
-    /// copies it in next to the game's own.
+    /// The Advanced page's save import: the host picks a zip archive and
+    /// unpacks the saves inside next to the game's own.
     ImportSave,
-    ImportAudio,
-    ImportMovie,
     /// The Advanced page's export: the host packs the saves folder into a
     /// zip archive and writes it where the player chooses.
     ExportSave,
@@ -305,8 +303,6 @@ impl LauncherButton {
                 | Self::InGameKeyboard
                 | Self::InGameSound
                 | Self::ImportSave
-                | Self::ImportAudio
-                | Self::ImportMovie
                 | Self::ExportSave
         )
     }
@@ -1485,11 +1481,9 @@ pub(crate) enum LauncherOptionsEvent {
     /// Edit Layout, which the in-game menu routes the same way: it closes and
     /// the layout edit mode starts.
     EditLayoutRequested,
-    /// The Advanced page's imports: the app asks the host to pick a file or
-    /// folder and copy it in.
+    /// The Advanced page's save import: the app asks the host to pick a zip
+    /// archive and unpack it into the saves folder.
     ImportSaveRequested,
-    ImportAudioRequested,
-    ImportMovieRequested,
     /// The Advanced page's export: the app asks the host to pack the saves
     /// folder into a zip archive and write it out.
     ExportSaveRequested,

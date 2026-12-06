@@ -181,11 +181,9 @@ pub(crate) fn dispatch_launcher_preview_event(
         // The in-game menu opens these dialogs, and starts the layout edit
         // mode, itself (`app::input::pause_menu`).
         E::InGameKeyboardRequested | E::InGameSoundRequested | E::EditLayoutRequested => {}
-        // The Advanced page: the host owns the pickers and writes what it
-        // packs or copies where the game reads it.
+        // The Advanced page: the host owns the picker and writes the archive
+        // it packs or unpacks where the game reads it.
         E::ImportSaveRequested => request_host_file_operation("save-in"),
-        E::ImportAudioRequested => request_host_file_operation("audio-in"),
-        E::ImportMovieRequested => request_host_file_operation("movie-in"),
         E::ExportSaveRequested => request_host_file_operation("save-out"),
         // Retail's three boxes apply with the accepted pack and publish
         // nothing. The custom end-game stages are read when a match ends, so

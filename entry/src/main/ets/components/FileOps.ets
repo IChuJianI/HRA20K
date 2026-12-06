@@ -1,10 +1,13 @@
-// The Options Advanced page's imports and exports.
+// The Options Advanced page's save import and export.
 //
 // The engine writes a request to `vera20k.fileop` in the app's data folder,
 // its first line naming the operation. This module takes the request, runs
 // the system picker, and moves the bytes; a returned message is what the
-// page toasts. Saves travel as one zip archive; audio and movies arrive as
-// picked folders whose files are recognised by extension.
+// page toasts. Saves travel as one zip archive.
+//
+// Import unpacks the picked archive in the app's scratch folder and copies
+// every .sav/.bin inside it into the save folder. Export packs the save
+// folder into a zip archive and writes it where the player chooses.
 
 import { common } from '@kit.AbilityKit';
 import { fileIo, fileUri, picker, WriteOptions } from '@kit.CoreFileKit';
@@ -13,12 +16,9 @@ import { BusinessError, zlib } from '@kit.BasicServicesKit';
 const COPY_CHUNK_BYTES: number = 1024 * 1024;
 const DOWNLOAD_URI: string = 'file://docs/storage/Users/currentUser/Download';
 const SAVES_DIR_NAME: string = 'saves';
-const GAME_DIR_NAME: string = 'Game';
 const TEMP_DIR_NAME: string = 'fileop';
 const EXPORT_ZIP_NAME: string = 'VERA20K-saves.zip';
 const SAVE_SUFFIXES: Array<string> = ['.sav', '.bin'];
-const AUDIO_SUFFIXES: Array<string> = ['.aud', '.wav', '.opus'];
-const MOVIE_SUFFIXES: Array<string> = ['.bik'];
 
 export interface FileOpResult {
   ok: boolean;
@@ -37,67 +37,8 @@ function baseName(name: string): string {
   return slash >= 0 ? name.substring(slash + 1) : name;
 }
 
-function displayName(uri: string): string {
-  const name = baseName(uri);
-  try {
-    return decodeURIComponent(name);
-  } catch {
-    return name;
-  }
-}
-
-/// The sandbox path behind a picked document URI. False when the URI has
-/// none; folder enumeration needs the path, not the grant.
-function documentPath(uri: string): string {
-  if (!uri.startsWith('file://')) {
-    return uri;
-  }
-  try {
-    return new fileUri.FileUri(uri).path;
-  } catch {
-    return '';
-  }
-}
-
 function joinPath(folder: string, name: string): string {
   return folder.endsWith('/') ? folder + name : folder + '/' + name;
-}
-
-/// The game folder config.toml's `[paths] ra2_dir` names, when it is set.
-function configuredGameDir(filesDir: string): string {
-  let text = '';
-  try {
-    text = fileIo.readTextSync(filesDir + '/config.toml');
-  } catch {
-    return '';
-  }
-  const lines = text.split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line.startsWith('ra2_dir')) {
-      continue;
-    }
-    const equals = line.indexOf('=');
-    if (equals < 0) {
-      continue;
-    }
-    let value = line.substring(equals + 1).trim();
-    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-      value = value.substring(1, value.length - 1);
-    }
-    return value;
-  }
-  return '';
-}
-
-/// The folder the game reads loose files from: config.toml's pick, or the
-/// default import folder.
-function gameDir(filesDir: string): string {
-  const configured = configuredGameDir(filesDir);
-  if (configured.length === 0) {
-    return joinPath(filesDir, GAME_DIR_NAME);
-  }
-  return configured.startsWith('/') ? configured : joinPath(filesDir, configured);
 }
 
 function ensureDir(dir: string): void {
@@ -156,16 +97,6 @@ async function pickOneFile(
   options.maxSelectNumber = 1;
   options.selectMode = picker.DocumentSelectMode.FILE;
   options.fileSuffixFilters = [description + '|' + suffixFilter];
-  options.defaultFilePathUri = DOWNLOAD_URI;
-  const uris = await documentPicker.select(options);
-  return uris.length > 0 ? uris[0] : '';
-}
-
-async function pickFolder(context: common.Context): Promise<string> {
-  const documentPicker = new picker.DocumentViewPicker(context);
-  const options = new picker.DocumentSelectOptions();
-  options.maxSelectNumber = 1;
-  options.selectMode = picker.DocumentSelectMode.FOLDER;
   options.defaultFilePathUri = DOWNLOAD_URI;
   const uris = await documentPicker.select(options);
   return uris.length > 0 ? uris[0] : '';
@@ -317,33 +248,6 @@ async function exportSaves(
   }
 }
 
-/// Picks a folder and copies every file inside it with one of `suffixes`
-/// into the game folder.
-async function importFolderInto(
-  context: common.Context,
-  filesDir: string,
-  suffixes: Array<string>,
-  kind: string
-): Promise<FileOpResult> {
-  const uri = await pickFolder(context);
-  if (uri.length === 0) {
-    return { ok: true, message: '' };
-  }
-  const root = documentPath(uri);
-  if (root.length === 0) {
-    return { ok: false, message: '无法读取所选文件夹的位置' };
-  }
-  const found: Array<string> = [];
-  collectFiles(root, suffixes, found);
-  if (found.length === 0) {
-    return { ok: false, message: '所选文件夹里没有找到 ' + suffixes.join(' / ') + ' 文件' };
-  }
-  const target = gameDir(filesDir);
-  ensureDir(target);
-  const copied = await copyFound(found, target);
-  return { ok: true, message: '已导入 ' + copied + ' 个' + kind + '文件（重启游戏后生效）' };
-}
-
 /// Runs one request, named by its first line.
 export async function runFileOp(
   context: common.Context,
@@ -356,12 +260,6 @@ export async function runFileOp(
     }
     if (op === 'save-out') {
       return await exportSaves(context, filesDir);
-    }
-    if (op === 'audio-in') {
-      return await importFolderInto(context, filesDir, AUDIO_SUFFIXES, '音频');
-    }
-    if (op === 'movie-in') {
-      return await importFolderInto(context, filesDir, MOVIE_SUFFIXES, '动画');
     }
     return { ok: false, message: '未知的文件操作：' + op };
   } catch (error) {
