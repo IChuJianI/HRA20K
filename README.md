@@ -61,6 +61,7 @@ HRA20K 以 GNU GPL v3 发布，全文见 [LICENSE](LICENSE)。本仓库即其对
 | VERA20K | 游戏引擎 | GPLv3 及附加条款 | https://github.com/YuriPlanet/vera20k |
 | Ares | 可选 Ares 支持的代码来源 | Ares Contributors 许可 | https://github.com/Ares-Developers/Ares |
 | Phobos | 可选 Phobos 支持的代码来源 | GPLv3 | https://github.com/Phobos-developers/Phobos |
+| Kratos PP | 可选 Kratos 支持的代码来源 | LGPLv3 | https://github.com/ChrisLv-CN/KratosPP |
 | FFmpeg | Bink 视频解码器与 xBR 缩放器 | GPLv3 | https://ffmpeg.org |
 | Noto / GNU Unifont | 界面字体 | SIL OFL 1.1 | https://github.com/notofonts · https://unifoundry.com/unifont/ |
 | Rust（含 LLVM libunwind） | 引擎运行时（静态链入 .so，不含独立二进制） | MIT / Apache-2.0 WITH LLVM-exception | https://www.rust-lang.org · https://llvm.org/LICENSE.txt |

@@ -24,6 +24,14 @@ HRA20K 以 GNU GPL v3 发布，全文见 [LICENSE](LICENSE)。应用内启动画
 - 版权：Phobos Developers
 - 致谢：This product includes software developed by the Phobos Developers.
 
+## Kratos PP
+
+- 来源：https://github.com/ChrisLv-CN/KratosPP
+- 许可证：LGPLv3，全文见 [vera20k-main/LICENSES/KratosPP.txt](vera20k-main/LICENSES/KratosPP.txt)
+- 版权：双杀步枪（ChrisLv_CN）
+- 致谢：This product includes software developed by the Kratos Authors.
+- 说明：可选 Kratos 支持的部分代码移植自 Kratos PP；在 VERA20K 中按 GPLv3 分发（LGPLv3 允许），同时保留其版权与许可声明。
+
 ## FFmpeg（Bink 视频解码器、xBR 缩放器）
 
 - 来源：https://ffmpeg.org
@@ -55,4 +63,5 @@ VERA20K 与 HRA20K 均不包含《红色警戒2：尤里的复仇》的任何游
 - GNU GPL v3：`vera20k-main/LICENSE-GPL`（应用内 `rawfile/licenses/LICENSE-GPL`）
 - VERA20K 附加条款与三方声明：`vera20k-main/LEGAL.md`（应用内 `rawfile/licenses/LEGAL.md`）
 - Ares 许可：`vera20k-main/LICENSES/Ares.txt`（应用内 `rawfile/licenses/Ares.txt`）
+- Kratos PP 许可：`vera20k-main/LICENSES/KratosPP.txt`（应用内 `rawfile/licenses/KratosPP.txt`）
 - 字体 OFL：见上
