@@ -49,6 +49,8 @@
 //! to this exact motion/collision consumer; the complete projectile row
 //! remains open.
 
+pub use crate::sim::projectile_state::{ProjectileCollisionMotion, ProjectileVelocity};
+pub mod coord;
 mod homing;
 pub mod launch;
 pub(crate) mod native_math;
@@ -59,63 +61,12 @@ use crate::map::resolved_terrain::{ResolvedTerrainGrid, SharedCellDummy};
 use crate::sim::anim_class::AnimId;
 use crate::sim::intern::{InternedId, StringInterner};
 use crate::sim::rng::SimRng;
-use crate::sim::touch_log::{TouchLogs, Touched};
+use crate::sim::touch_log::{TouchLog, Touched};
 
 /// The warhead ID the AI's impact compares against (`0x0081AF98`).
 const NUKE_WARHEAD: &str = "NUKE";
 
-/// Lepton-space position for an in-flight projectile.
-///
-/// Cells contain 256 leptons. Keeping the flight state in signed integer
-/// leptons avoids float math and makes the serialized state independent of
-/// render coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct ProjectileCoord {
-    pub x: i32,
-    pub y: i32,
-    pub z: i32,
-}
-
-/// Native Bullet +E8/+F0/+F8 binary64 velocity, in leptons per frame.
-///
-/// Fire 468691 copies all six DWORDs, ordinary AI 467AB2 copies its scratch
-/// doubles back, and Vertical 4672A3 scales this same persistent vector.
-/// Integer coordinates are projections of this authority, never a second state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct ProjectileVelocity {
-    pub x: crate::util::native_x87::NativeF64Bits,
-    pub y: crate::util::native_x87::NativeF64Bits,
-    pub z: crate::util::native_x87::NativeF64Bits,
-}
-
-impl ProjectileVelocity {
-    pub const fn new(x: i32, y: i32, z: i32) -> Self {
-        use crate::util::native_x87::NativeF64Bits;
-        // Every signed i32 is exactly representable as binary64.
-        Self {
-            x: NativeF64Bits::from_bits((x as f64).to_bits()),
-            y: NativeF64Bits::from_bits((y as f64).to_bits()),
-            z: NativeF64Bits::from_bits((z as f64).to_bits()),
-        }
-    }
-
-    pub const fn from_native(components: [crate::util::native_x87::NativeF64Bits; 3]) -> Self {
-        Self {
-            x: components[0],
-            y: components[1],
-            z: components[2],
-        }
-    }
-
-    pub const fn native(self) -> [crate::util::native_x87::NativeF64Bits; 3] {
-        [self.x, self.y, self.z]
-    }
-
-    pub fn integer_projection(self) -> ProjectileCoord {
-        let [x, y, z] = ProjectileCollisionMotion::quantized(self.native());
-        ProjectileCoord::new(x, y, z)
-    }
-}
+pub use crate::sim::projectile::coord::ProjectileCoord;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ProjectileTrajectory {
@@ -195,34 +146,15 @@ impl ProjectileVisualState {
     }
 }
 
-impl ProjectileCoord {
-    pub const fn new(x: i32, y: i32, z: i32) -> Self {
-        Self { x, y, z }
-    }
-
-    /// YRpp's `CoordStruct::DistanceFromSquared`, the distance Phobos
-    /// compares: each component's int difference as a double, then the sum of
-    /// their squares. Phobos is built for SSE2, so Rust's f64 gives the same
-    /// result on every platform.
-    pub(crate) fn distance_from_squared(self, other: Self) -> f64 {
-        let dx = f64::from(self.x.wrapping_sub(other.x));
-        let dy = f64::from(self.y.wrapping_sub(other.y));
-        let dz = f64::from(self.z.wrapping_sub(other.z));
-        dx * dx + dy * dy + dz * dz
-    }
-}
-
-/// CellClass virtual +0x48 @ 0x00486840 of the cell `MapClass::Get_CellClass`
-/// (`0x005657A0`) gives for `(rx, ry)`, through the simulation's lookup
-/// ([`crate::sim::movement::target_cell_coord`]): a cell off the map is the
-/// shared fallback CellClass, which the lookup stamps with the coordinate.
-pub(crate) fn cell_ground_coord(
+/// Resolve the ground coordinate with [`crate::sim::movement::navcom_state::target_cell_coord`].
+/// An off-map lookup stamps the requested coordinate on the shared fallback cell.
+pub fn cell_ground_coord(
     terrain: Option<&ResolvedTerrainGrid>,
     rx: u16,
     ry: u16,
 ) -> ProjectileCoord {
     let cells = terrain.map(crate::map::resolved_terrain::NativeCellQuery::canonical);
-    let point = crate::sim::movement::target_cell_coord(rx, ry, cells.as_ref());
+    let point = crate::sim::movement::navcom_state::target_cell_coord(rx, ry, cells.as_ref());
     ProjectileCoord::new(point.x, point.y, point.z)
 }
 
@@ -230,7 +162,7 @@ pub(crate) fn cell_ground_coord(
 /// gives for `(rx, ry)`, as [`cell_ground_coord`] looks it up. FireAt,
 /// Bullet::Fire and the final impact ladder all read this aim,
 /// independently of walkability.
-pub(crate) fn cell_target_coord(
+pub fn cell_target_coord(
     terrain: Option<&ResolvedTerrainGrid>,
     rx: u16,
     ry: u16,
@@ -241,7 +173,7 @@ pub(crate) fn cell_target_coord(
 
 /// CellClass virtual +0x58 @ 0x00486890 of a cell already looked up.
 /// Its structural bit selects the deck, with the native +416 rise as fallback.
-pub(crate) fn cell_ref_target_coord(
+pub fn cell_ref_target_coord(
     terrain: Option<&ResolvedTerrainGrid>,
     cell: &crate::sim::cell_rect::CellRef<'_>,
 ) -> ProjectileCoord {
@@ -249,14 +181,14 @@ pub(crate) fn cell_ref_target_coord(
     let mut coord = ProjectileCoord::new(ground.x, ground.y, ground.z);
     if is_structural_bridge_cell(cell) {
         coord.z = fixed_deck_z_for_cell_ref(terrain, cell)
-            .unwrap_or_else(|| crate::sim::movement::ground_pose::z_at_height(ground.z, 0, true));
+            .unwrap_or_else(|| crate::sim::sim_geo::z_at_height(ground.z, 0, true));
     }
     coord
 }
 
 /// Resolve a retained real CellClass's deck without making another Map
 /// lookup. The shared Dummy may have the same XY as a real cell.
-pub(crate) fn fixed_deck_z_for_cell_ref(
+pub fn fixed_deck_z_for_cell_ref(
     terrain: Option<&ResolvedTerrainGrid>,
     cell: &crate::sim::cell_rect::CellRef<'_>,
 ) -> Option<i32> {
@@ -265,7 +197,7 @@ pub(crate) fn fixed_deck_z_for_cell_ref(
     };
     let terrain = terrain?;
     let index = terrain.native_fixed_cell_index(cell.rx as i16, cell.ry as i16)?;
-    crate::sim::movement::ground_pose::corrected_deck_z(
+    crate::sim::sim_geo::corrected_deck_z(
         terrain,
         crate::map::cell_index::NativeCellIdentity::Real(index),
     )
@@ -273,7 +205,7 @@ pub(crate) fn fixed_deck_z_for_cell_ref(
 
 /// The shared fallback CellClass's +0x48 coordinate. Read the retained dummy
 /// at the receiver boundary; later map misses can change this same identity.
-pub(crate) fn dummy_cell_ground_coord(dummy: &SharedCellDummy) -> ProjectileCoord {
+pub fn dummy_cell_ground_coord(dummy: &SharedCellDummy) -> ProjectileCoord {
     let point = crate::sim::cell_rect::CellRef::Dummy {
         cell: dummy.clone(),
     }
@@ -284,7 +216,7 @@ pub(crate) fn dummy_cell_ground_coord(dummy: &SharedCellDummy) -> ProjectileCoor
 /// Resolve the current virtual `CellClass::GetTargetCoords` value for the one
 /// shared fallback CellClass. Unlike a stable allocated cell, every later miss
 /// can change the coordinate observed through this retained identity.
-pub(crate) fn dummy_cell_target_coord(dummy: &SharedCellDummy) -> ProjectileCoord {
+pub fn dummy_cell_target_coord(dummy: &SharedCellDummy) -> ProjectileCoord {
     cell_ref_target_coord(
         None,
         &crate::sim::cell_rect::CellRef::Dummy {
@@ -321,7 +253,7 @@ impl ProjectileTarget {
     /// The cell `MapClass::Get_CellClass` (`0x005657A0`) gives for `(rx, ry)`
     /// as a target ([`Self::of_cell`]); the lookup stamps a miss with the
     /// coordinate. A map-less fixture keeps the cell.
-    pub(crate) fn looked_up_cell(terrain: Option<&ResolvedTerrainGrid>, rx: u16, ry: u16) -> Self {
+    pub fn looked_up_cell(terrain: Option<&ResolvedTerrainGrid>, rx: u16, ry: u16) -> Self {
         if terrain.is_none() {
             return Self::Cell { rx, ry };
         }
@@ -334,7 +266,7 @@ impl ProjectileTarget {
 
     /// A looked-up cell as a target: a real cell, or [`Self::DummyCell`] for
     /// the shared fallback CellClass.
-    pub(crate) fn of_cell(cell: &crate::sim::cell_rect::CellRef<'_>) -> Self {
+    pub fn of_cell(cell: &crate::sim::cell_rect::CellRef<'_>) -> Self {
         match cell {
             crate::sim::cell_rect::CellRef::Real(cell) => Self::Cell {
                 rx: cell.rx,
@@ -346,7 +278,7 @@ impl ProjectileTarget {
 
     /// Stable identity of a represented Object pointer. IDs are unique across
     /// stores; retaining the enum kind still controls coordinate dispatch.
-    pub(crate) fn object_id(self) -> Option<u64> {
+    pub fn object_id(self) -> Option<u64> {
         match self {
             Self::Entity(id) | Self::Terrain(id) => Some(id),
             Self::Cell { .. } | Self::None | Self::DummyCell => None,
@@ -403,7 +335,6 @@ pub struct ProjectileCollisionPolicy {
     pub floater: bool,
     /// Phobos `[Projectile] Gravity=` (`BulletTypeExt::GetAdjustedGravity`):
     /// the type's gravity bits, or `None` for the live Rules value.
-    #[cfg(feature = "phobos")]
     #[serde(default)]
     pub gravity: Option<crate::util::native_x87::NativeF64Bits>,
     /// BulletType +2C8, retained as exact binary64 bits for Eq/hash/save.
@@ -431,7 +362,6 @@ impl ProjectileCollisionPolicy {
         explodes_airburst: None,
         inaccurate: false,
         floater: false,
-        #[cfg(feature = "phobos")]
         gravity: None,
         elasticity_bits: 0x3fe8_0000_0000_0000,
         arcing: false,
@@ -447,14 +377,8 @@ impl ProjectileCollisionPolicy {
     }
 
     /// Phobos `[Projectile] Gravity=` bits, or `None` on the stock path.
-    #[cfg(feature = "phobos")]
-    pub(crate) const fn gravity(&self) -> Option<crate::util::native_x87::NativeF64Bits> {
+    pub const fn gravity(&self) -> Option<crate::util::native_x87::NativeF64Bits> {
         self.gravity
-    }
-
-    #[cfg(not(feature = "phobos"))]
-    pub(crate) const fn gravity(&self) -> Option<crate::util::native_x87::NativeF64Bits> {
-        None
     }
 }
 
@@ -501,7 +425,7 @@ pub enum ProjectileCollisionResponse {
 /// forwards+58 to GetCoords; Cell+58 includes its deck. Guided AI466B5D..466BAB then
 /// substitutes Object+A4, whereas final fuse snapping467CA9..467E4D uses+48.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProjectileTargetQuery {
+pub enum ProjectileTargetQuery {
     GetCoords,
     TargetAim,
     GuidanceAim,
@@ -630,38 +554,6 @@ pub fn resolve_impact_coord(
     coord
 }
 
-/// Ordinary AI compares its binary64 candidate before ftol; the bridge and
-/// cell lookups separately consume the integer coordinate (467494..4677D3).
-#[derive(Debug, Clone, Copy)]
-pub struct ProjectileCollisionMotion {
-    pub candidate: [crate::util::native_x87::NativeF64Bits; 3],
-    pub velocity: [crate::util::native_x87::NativeF64Bits; 3],
-}
-
-impl ProjectileCollisionMotion {
-    pub fn from_coordinate(candidate: ProjectileCoord, velocity: ProjectileVelocity) -> Self {
-        use crate::util::native_x87::NativeF64Bits;
-        Self {
-            candidate: [candidate.x, candidate.y, candidate.z]
-                .map(|value| NativeF64Bits::from_bits(f64::from(value).to_bits())),
-            velocity: velocity.native(),
-        }
-    }
-
-    pub fn candidate_coord(&self) -> ProjectileCoord {
-        let [x, y, z] = Self::quantized(self.candidate);
-        ProjectileCoord::new(x, y, z)
-    }
-
-    pub fn quantized(values: [crate::util::native_x87::NativeF64Bits; 3]) -> [i32; 3] {
-        use crate::util::native_x87::X87Chop53;
-        values.map(|value| {
-            X87Chop53::ftol_i64(X87Chop53::load_f64(value).expect("finite collision input"))
-                .expect("representable collision coordinate") as i32
-        })
-    }
-}
-
 /// Original Bullet AI467666..467778: inverse slope, Elasticity scalar,
 /// negate LOCAL Z, forward slope, negate world Y. Native stores every matrix
 /// intermediate as chopped f32 and retains resulting doubles until copyback.
@@ -677,7 +569,7 @@ pub(crate) fn projectile_slope_reflect_with_elasticity(
     Some(ProjectileVelocity::from_native(reflected))
 }
 
-pub(crate) fn projectile_slope_reflect_double(
+pub fn projectile_slope_reflect_double(
     velocity: [crate::util::native_x87::NativeF64Bits; 3],
     slope_type: u8,
     elasticity_bits: u64,
@@ -691,10 +583,9 @@ pub(crate) fn projectile_slope_reflect_double(
     let elasticity =
         X87Chop53::store_f32(X87Chop53::load_f64(NativeF64Bits::from_bits(elasticity_bits)).ok()?)
             .ok()?;
-    let reflected = crate::sim::particles::spark::reflect_slope_vector_with_elasticity(
-        vector, matrix, elasticity,
-    )
-    .ok()?;
+    let reflected =
+        crate::sim::bounce::reflect_slope_vector_with_elasticity(vector, matrix, elasticity)
+            .ok()?;
     Some(
         reflected.map(|value| {
             NativeF64Bits::from_bits(f64::from(f32::from_bits(value.bits())).to_bits())
@@ -714,9 +605,11 @@ pub(crate) fn projectile_slope_reflect_double(
 pub fn projectile_next_cluster_coord(
     grid: crate::map::cell_index::CellGrid,
     impact: ProjectileCoord,
+    scatter_min: i32,
+    scatter_max: i32,
     scenario_rng: &mut SimRng,
 ) -> ProjectileCoord {
-    let distance = scenario_rng.next_range_i32_inclusive(0x100, 0x200);
+    let distance = scenario_rng.next_range_i32_inclusive(scatter_min, scatter_max);
     let (x, y) = crate::sim::combat::inviso_scatter::random_direction_coord(
         grid,
         scenario_rng,
@@ -896,7 +789,7 @@ impl SpecialDetonationAction {
     /// True for every arm that claims the detonation away from
     /// `Apply_area_damage @ 0x00489280` and
     /// `BulletClass::SpawnShrapnel @ 0x0046a310`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn suppresses_ordinary_damage(self) -> bool {
         self != SpecialDetonationAction::OrdinaryDamage
     }
@@ -1007,16 +900,20 @@ pub struct ProjectilePayload {
     /// Phobos `BulletExt::FirepowerMult`, the firer's firepower multiplier at
     /// construction. `AirburstWeapon.ApplyFirepowerMult` scales child damage
     /// with it, and airburst children carry it onward.
-    #[cfg(feature = "phobos")]
     #[serde(default = "default_firepower_multiplier")]
     firepower_multiplier: crate::util::native_x87::NativeF64Bits,
     /// Phobos `BulletExt::Detonate`'s `pFiringHouse`: the House a simulated
     /// detonation keeps when the shot's invoker Techno is already gone
     /// (`WarheadTypeExt::DetonateAt`). Real bullets leave it unset and keep
     /// [`crate::sim::projectile::Projectile::phobos_firer_house`].
-    #[cfg(feature = "phobos")]
     #[serde(default)]
     source_house: Option<InternedId>,
+    /// Kratos `SetSourceHouse(pBullet, pAnim->Owner)` writes even a null
+    /// owner house; this transient flag keeps that explicit null distinct
+    /// from an unset payload field. Not serialized: only the intra-tick
+    /// anim weapon detonation uses it.
+    #[serde(skip)]
+    kratos_source_house_explicit: bool,
     /// `BulletClass+0x150`, 1/256 units: `BulletClass::Construct` writes
     /// [`Self::UNSCALED`] (`0x00466546`) and only a Prism master's supported
     /// shot writes another value (`BuildingClass::ProcessDelayedFire`,
@@ -1035,7 +932,6 @@ pub struct ProjectilePayload {
     ares_range: Option<i32>,
 }
 
-#[cfg(feature = "phobos")]
 fn default_firepower_multiplier() -> crate::util::native_x87::NativeF64Bits {
     crate::util::native_x87::NativeF64Bits::ONE
 }
@@ -1058,10 +954,9 @@ impl ProjectilePayload {
             installed_weapon: None,
             bright,
             damage_multiplier: Self::UNSCALED,
-            #[cfg(feature = "phobos")]
             firepower_multiplier: crate::util::native_x87::NativeF64Bits::ONE,
-            #[cfg(feature = "phobos")]
             source_house: None,
+            kratos_source_house_explicit: false,
             ares_range: None,
         }
     }
@@ -1079,13 +974,18 @@ impl ProjectilePayload {
     }
 
     /// The FireAt bullet's Ares Range ([`Self::ares_range`]).
-    pub(crate) fn with_ares_range(self, ares_range: Option<i32>) -> Self {
+    pub fn with_ares_range(self, ares_range: Option<i32>) -> Self {
         Self { ares_range, ..self }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ares_range_for_test(&self) -> Option<i32> {
+        self.ares_range
     }
 
     /// The same payload carrying another BulletType: a Wasm module's `Fire`
     /// plan entry fired with the shot's own weapon (RFC 0001 section 9).
-    pub(crate) fn with_projectile_type(self, projectile_type: Option<InternedId>) -> Self {
+    pub fn with_projectile_type(self, projectile_type: Option<InternedId>) -> Self {
         Self {
             projectile_type,
             ..self
@@ -1113,14 +1013,12 @@ impl ProjectilePayload {
     }
 
     /// The firer's firepower multiplier captured at construction.
-    #[cfg(feature = "phobos")]
     pub const fn firepower_multiplier(&self) -> crate::util::native_x87::NativeF64Bits {
         self.firepower_multiplier
     }
 
     /// Carry another bullet's captured firepower multiplier, as Phobos's
     /// airburst children do.
-    #[cfg(feature = "phobos")]
     pub fn with_firepower_multiplier(
         mut self,
         firepower_multiplier: crate::util::native_x87::NativeF64Bits,
@@ -1131,15 +1029,25 @@ impl ProjectilePayload {
 
     /// The House a simulated detonation retains for its source-House
     /// fallback (`BulletExt::Detonate`'s `pFiringHouse`).
-    #[cfg(feature = "phobos")]
     pub fn source_house(&self) -> Option<InternedId> {
         self.source_house
     }
 
-    #[cfg(feature = "phobos")]
     pub fn with_source_house(mut self, house: Option<InternedId>) -> Self {
         self.source_house = house;
         self
+    }
+
+    /// Kratos `SetSourceHouse` overrides the bullet status's source house,
+    /// including a null house.
+    pub fn with_kratos_source_house(mut self, house: Option<InternedId>) -> Self {
+        self.source_house = house;
+        self.kratos_source_house_explicit = true;
+        self
+    }
+
+    pub fn kratos_source_house_explicit(&self) -> bool {
+        self.kratos_source_house_explicit
     }
 
     /// `BulletClass::DetonateAtCoord @ 0x004690B0` hands
@@ -1162,7 +1070,7 @@ pub struct ProjectileLineTrail {
 }
 
 impl ProjectileLineTrail {
-    pub(crate) fn from_type(
+    pub fn from_type(
         kind: &crate::rules::projectile_type::ProjectileType,
         override_color: [u8; 3],
     ) -> Option<Self> {
@@ -1227,9 +1135,6 @@ pub struct ProjectileSpawn {
 pub struct Projectile {
     id: u64,
     native_unique_id: i32,
-    /// LogicClass membership is reconstructed from the serialized mixed order.
-    #[serde(skip)]
-    in_logic_vector: bool,
     source_id: u64,
     position: ProjectileCoord,
     /// Bullet +134 and +140 are captured by Fire 4686A5/468722 and never
@@ -1270,18 +1175,13 @@ pub struct Projectile {
     /// Owner's House colour scheme for a `FirersPalette=` type
     /// (`0x00466519..0x0046653B`; -1 otherwise), which the draw selects
     /// (`0x004683A1`). VERA keeps that House; the presentation maps it to its
-    /// scheme. Written by [`Simulation::construct_bullet_scheme`].
-    ///
-    /// [`Simulation::construct_bullet_scheme`]: crate::sim::world::Simulation::construct_bullet_scheme
+    /// scheme. The runtime sets this in `Simulation::construct_bullet_scheme`.
     #[serde(default)]
     firer_house: Option<InternedId>,
     /// Phobos `BulletExt::FirerHouse`, set by `BulletExt::InitializeState`
     /// (`0x466556`): the Owner Techno's House at construction, kept after the
     /// owner expires. Independent of the palette-only `firer_house` above.
-    /// Written by [`Simulation::construct_bullet_scheme`].
-    ///
-    /// [`Simulation::construct_bullet_scheme`]: crate::sim::world::Simulation::construct_bullet_scheme
-    #[cfg(feature = "phobos")]
+    /// The runtime sets this in `Simulation::construct_bullet_scheme`.
     #[serde(default)]
     phobos_firer_house: Option<InternedId>,
     /// Ares BulletExt `+0x8` NukeSW: the superweapon type whose nuke this
@@ -1299,15 +1199,47 @@ pub struct Projectile {
     awaited_anim: Option<AnimId>,
 }
 
+/// Reads of a placed bullet's flight fields for the runtime's launch
+/// placement oracle test (`projectile_world_tests`).
+#[cfg(any(test, feature = "test-support"))]
+impl Projectile {
+    pub fn position_for_test(&self) -> ProjectileCoord {
+        self.position
+    }
+
+    pub fn launch_origin_for_test(&self) -> ProjectileCoord {
+        self.launch_origin
+    }
+
+    pub fn launch_target_for_test(&self) -> ProjectileCoord {
+        self.launch_target
+    }
+
+    pub fn previous_cell_for_test(&self) -> (i16, i16) {
+        self.previous_cell
+    }
+
+    pub fn velocity_for_test(&self) -> ProjectileVelocity {
+        self.velocity
+    }
+
+    pub fn last_target_position_for_test(&self) -> ProjectileCoord {
+        self.last_target_position
+    }
+
+    pub fn last_distance_half_for_test(&self) -> i32 {
+        self.last_distance_half
+    }
+
+    pub fn arm_timer_for_test(&self) -> crate::sim::timer::CdTimer {
+        self.arm_timer
+    }
+}
+
 impl Projectile {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_arm_timer_for_test(&mut self, value: crate::sim::timer::CdTimer) {
         self.arm_timer = value;
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_in_logic_vector_for_test(&mut self, value: bool) {
-        self.in_logic_vector = value;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1375,23 +1307,12 @@ impl Projectile {
         &mut self.velocity
     }
 
-    /// LogicClass membership: RegisterObject sets it (`0x0055BAC6`),
-    /// UnregisterObject clears it (`0x0055BB27`). Only the logic vector's
-    /// owner writes it, and a load rebuilds it from the saved vector.
-    pub(crate) fn mark_logic_membership(&mut self, member: bool) {
-        self.in_logic_vector = member;
-    }
-
     pub const fn id(&self) -> u64 {
         self.id
     }
 
     pub const fn native_unique_id(&self) -> i32 {
         self.native_unique_id
-    }
-
-    pub const fn in_logic_vector(&self) -> bool {
-        self.in_logic_vector
     }
 
     pub const fn source_id(&self) -> u64 {
@@ -1492,7 +1413,7 @@ impl Projectile {
     /// `RAD_NO_ATTACKER` stays so, which changes nothing. VERA-only: feeds the
     /// pointer-expiry listener index (`ExpiryListeners`); a field that
     /// callback compares must be named here too.
-    pub(crate) fn expiry_names(&self) -> [Option<u64>; 3] {
+    pub fn expiry_names(&self) -> [Option<u64>; 3] {
         [
             (self.source_id != crate::sim::combat::RAD_NO_ATTACKER).then_some(self.source_id),
             self.target.object_id(),
@@ -1508,13 +1429,12 @@ impl Projectile {
 
     /// Phobos `BulletExt::FirerHouse`: the owner's House retained at
     /// construction, independent of the palette-only `firer_house`.
-    #[cfg(feature = "phobos")]
     pub fn phobos_firer_house(&self) -> Option<InternedId> {
         self.phobos_firer_house
     }
 
     /// Ares BulletExt NukeSW.
-    pub(crate) fn ares_nuke_sw(&self) -> Option<InternedId> {
+    pub fn ares_nuke_sw(&self) -> Option<InternedId> {
         self.ares_nuke_sw
     }
 
@@ -1536,7 +1456,7 @@ impl Projectile {
     /// and, when the `NUKEBALL` type exists, waits (`+0x158`,
     /// `0x00467F3C`) with the tail's cell (`0x00467FBA`) committed; the world
     /// takes the middle steps (`0x00467E87..0x00467F2D`).
-    pub(crate) fn nuke_impact(
+    pub fn nuke_impact(
         &mut self,
         nuke: &NukeImpactContext<'_>,
         terrain: Option<&ResolvedTerrainGrid>,
@@ -1625,6 +1545,9 @@ pub enum ProjectileDetonationReason {
     /// `WarheadTypeExt::DetonateAt` builds a bullet with no weapon type and
     /// explodes it at the target (`Ext/WarheadType/Body.cpp:102..110`).
     CritWarhead,
+    /// Phobos `TechnoExt::FireWeaponAtSelf`: a grinder's `Grinding.Weapon`
+    /// is created at the building and detonated there at once.
+    GrindingWeapon,
 }
 
 /// One deferred `BulletClass::Detonate` handoff for combat to apply.
@@ -1644,7 +1567,7 @@ pub struct ProjectileDetonation {
 /// [`ProjectileStore::await_anim`]. Otherwise the bullet's detonation is in
 /// the same pass's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ProjectileNukeImpact {
+pub struct ProjectileNukeImpact {
     projectile_id: u64,
     waits: bool,
     /// The Ares impact hook's decision, when it made this impact.
@@ -1659,27 +1582,27 @@ pub(crate) struct ProjectileNukeImpact {
 /// another, kept only above 0 and while the type's `Light.Enabled`), and the
 /// warhead's `PreImpactAnim` to wait on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AresNukeBall {
-    pub(crate) sw_bullet: bool,
-    pub(crate) radar: bool,
-    pub(crate) flash: Option<i32>,
-    pub(crate) pre_impact_anim: bool,
-    pub(crate) nuke_sw: Option<InternedId>,
+pub struct AresNukeBall {
+    pub sw_bullet: bool,
+    pub radar: bool,
+    pub flash: Option<i32>,
+    pub pre_impact_anim: bool,
+    pub nuke_sw: Option<InternedId>,
 }
 
 impl ProjectileNukeImpact {
-    pub(crate) fn projectile_id(self) -> u64 {
+    pub fn projectile_id(self) -> u64 {
         self.projectile_id
     }
 
     /// The `NUKEBALL` type exists (`0x00467EB6..0x00467ECA`): the bullet
     /// waits on its anim.
-    pub(crate) fn waits(self) -> bool {
+    pub fn waits(self) -> bool {
         self.waits
     }
 
     /// The Ares impact hook's decision.
-    pub(crate) fn ares(self) -> Option<AresNukeBall> {
+    pub fn ares(self) -> Option<AresNukeBall> {
         self.ares
     }
 }
@@ -1697,7 +1620,7 @@ impl<'a> NukeImpactContext<'a> {
     /// `nuke_ball_type` answers whether `AnimTypeClass::FindIndex("NUKEBALL")
     /// @ 0x00427CB0` finds a type (`0x00467EB1`), asked only at a `NUKE`
     /// impact.
-    pub(crate) fn new(interner: &'a StringInterner, nuke_ball_type: &'a dyn Fn() -> bool) -> Self {
+    pub fn new(interner: &'a StringInterner, nuke_ball_type: &'a dyn Fn() -> bool) -> Self {
         Self {
             interner,
             nuke_ball_type,
@@ -1706,7 +1629,7 @@ impl<'a> NukeImpactContext<'a> {
     }
 
     /// The Ares impact hook's decision for (warhead, BulletExt NukeSW).
-    pub(crate) fn with_ares(
+    pub fn with_ares(
         self,
         ares: &'a dyn Fn(InternedId, Option<InternedId>) -> AresNukeBall,
     ) -> Self {
@@ -1717,16 +1640,12 @@ impl<'a> NukeImpactContext<'a> {
     }
 }
 
-#[cfg(all(test, tests_sim_p_s))]
-#[path = "projectile/trailer_tests.rs"]
-mod trailer_tests;
-
 /// A single Bullet AI visit paused after its waiting/visual prefix.
 ///
 /// The world may construct the ordinary Trailer here while the Bullet remains
 /// in its registry and Logic slot. The continuation consumes this receipt once;
 /// neither phase is persistent state or a second scheduler.
-pub(crate) struct ProjectileAiHead {
+pub struct ProjectileAiHead {
     id: u64,
     phase: ProjectileAiPhase,
 }
@@ -1739,14 +1658,14 @@ pub(crate) struct ProjectileAiHead {
 /// The ordinary tail, range, firestorm, shared probe, proximity fuse and
 /// impact ladder follow for every such bullet, guided or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ModuleMotion {
+pub struct ModuleMotion {
     /// The bullet's new velocity; `None` keeps its binary64 bits.
-    pub(crate) velocity: Option<ProjectileVelocity>,
+    pub velocity: Option<ProjectileVelocity>,
     /// The candidate; `None` takes the position plus the (new) velocity's
     /// integer projection.
-    pub(crate) position: Option<ProjectileCoord>,
+    pub position: Option<ProjectileCoord>,
     /// An impact at the candidate (leaving the map still comes first).
-    pub(crate) detonate: bool,
+    pub detonate: bool,
 }
 
 enum ProjectileAiPhase {
@@ -1760,7 +1679,7 @@ impl ProjectileStore {
     /// pre-flight Object Location on a global signed-frame cadence. The Anim
     /// constructor, not this producer, owns any identity/RNG consumption.
     /// Native executable comparisons: tools/projectile_oracle/projectile_trailer.json.
-    pub(crate) fn trailer<'a>(
+    pub fn trailer<'a>(
         &self,
         head: &ProjectileAiHead,
         kind: &'a crate::rules::projectile_type::ProjectileType,
@@ -1802,14 +1721,14 @@ pub struct ProjectileAdvanceResult {
     nuke_impacts: Vec<ProjectileNukeImpact>,
     /// A firestorm wall burnt the bullet (Ares hook `0x467B94`); it is in
     /// `expired` too.
-    pub(crate) ares_firestormed: bool,
+    pub ares_firestormed: bool,
 }
 
 impl ProjectileAdvanceResult {
     /// The `NUKE` impacts the pass reached, in order. The world takes their
     /// middle steps before the pass's detonations
     /// (`crate::sim::superweapon::nuke::impact`).
-    pub(crate) fn nuke_impacts(&self) -> &[ProjectileNukeImpact] {
+    pub fn nuke_impacts(&self) -> &[ProjectileNukeImpact] {
         &self.nuke_impacts
     }
 }
@@ -1822,7 +1741,7 @@ impl ProjectileAdvanceResult {
 /// store, which notes it in a touch log.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProjectileStore {
-    projectiles: BTreeMap<u64, Projectile>,
+    projectiles: vera20k_sim_storage::sim::dense_id_map::DenseIdMap<Projectile>,
     /// Original process vector89DE18: enrollment order, independently of
     /// Bullet storage/Logic order. Duplicate InitScalable calls append twice.
     scalable_members: Vec<u64>,
@@ -1833,18 +1752,14 @@ pub struct ProjectileStore {
     /// reader: the pointer-expiry listener index. Transient: never saved,
     /// compared or hashed.
     #[serde(skip)]
-    touched: TouchLogs<1>,
+    touched: TouchLog,
 }
 
 impl ProjectileStore {
     /// Unit741439 calls InitScalable46B280 only for its non-null returned
     /// Bullet whose CURRENT retained type is Scalable. Generic construction
     /// and Fire do not enroll. No RNG/timer or per-Bullet cadence is added.
-    pub(crate) fn init_scalable(
-        &mut self,
-        id: u64,
-        kind: &crate::rules::projectile_type::ProjectileType,
-    ) {
+    pub fn init_scalable(&mut self, id: u64, kind: &crate::rules::projectile_type::ProjectileType) {
         let Some(type_id) = self
             .get(id)
             .and_then(|bullet| bullet.payload.projectile_type())
@@ -1874,21 +1789,21 @@ impl ProjectileStore {
         }
     }
 
-    pub(crate) fn scaled_spawn_delay(&self, type_id: InternedId) -> i32 {
+    pub fn scaled_spawn_delay(&self, type_id: InternedId) -> i32 {
         self.scaled_spawn_delays.get(&type_id).copied().unwrap_or(0)
     }
 
     /// Whether the scalable process vector (`0x0089DE18`) holds `id`.
-    pub(crate) fn scalable_enrolled(&self, id: u64) -> bool {
+    pub fn scalable_enrolled(&self, id: u64) -> bool {
         self.scalable_members.contains(&id)
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn scalable_members(&self) -> &[u64] {
+    pub fn scalable_members(&self) -> &[u64] {
         &self.scalable_members
     }
 
-    pub(crate) fn hash_scalable_runtime(&self, hasher: &mut impl std::hash::Hasher) {
+    pub fn hash_scalable_runtime(&self, hasher: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         if !self.scalable_members.is_empty() || !self.scaled_spawn_delays.is_empty() {
             b"bullet-scalable-runtime-v1".hash(hasher);
@@ -1897,7 +1812,7 @@ impl ProjectileStore {
         }
     }
 
-    pub(crate) fn validate_scalable_runtime(
+    pub fn validate_scalable_runtime(
         &self,
         interner: &crate::sim::intern::StringInterner,
     ) -> Result<(), &'static str> {
@@ -1927,14 +1842,14 @@ impl ProjectileStore {
     /// 46AE70 does not reenroll loaded Bullets. BulletTypeSave46C730/Load
     /// 46C6A0 preserve raw+2E8. Mechanical serde/Clone retain both states;
     /// only the world's existing native-load boundary calls this method.
-    pub(crate) fn restore_scalable_after_load(&mut self) {
+    pub fn restore_scalable_after_load(&mut self) {
         self.scalable_members.clear();
     }
 
     /// Bullet Load 46AE9C..46AEB0 starts both embedded timers at the
     /// already-restored global frame with duration zero. Only C4/CC gates AI
     /// through Check (4E11F0); the saved reference and watermark are kept.
-    pub(crate) fn restart_arm_timers_after_load(&mut self, frame: i32) {
+    pub fn restart_arm_timers_after_load(&mut self, frame: i32) {
         for projectile in self.projectiles.values_mut() {
             projectile.arm_timer.start(frame, 0);
         }
@@ -1962,17 +1877,31 @@ impl ProjectileStore {
     /// Ares BulletClass_Detonate's neutering of an abducting bullet
     /// (100536E0, hook 0x46920B): Health (`+0x6C`) and DamageMultiplier
     /// (`+0x150`) zeroed, so the vanilla arms that follow deal nothing.
-    pub(crate) fn neuter(&mut self, id: u64) {
+    pub fn neuter(&mut self, id: u64) {
         if let Some(bullet) = self.get_mut(id) {
             bullet.payload.base_damage = 0;
             bullet.payload.damage_multiplier = 0;
         }
     }
 
-    pub(crate) fn current_detonation(&self, request: ProjectileDetonation) -> ProjectileDetonation {
+    pub fn current_detonation(&self, request: ProjectileDetonation) -> ProjectileDetonation {
         self.get(request.projectile_id).map_or(request, |bullet| {
             detonation(bullet, request.impact, request.reason)
         })
+    }
+
+    /// Store a flight a worker computed. The log's one reader reads only
+    /// [`Projectile::expiry_names`], so a flight that keeps them is not
+    /// logged.
+    pub fn commit_pure_flight(&mut self, id: u64, updated: Projectile) {
+        let stored = self.projectiles.len();
+        if let Some(slot) = self.projectiles.get_mut(&id) {
+            let renamed = slot.expiry_names() != updated.expiry_names();
+            *slot = updated;
+            if renamed {
+                self.touched.note(id, stored);
+            }
+        }
     }
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Projectile> {
@@ -1986,12 +1915,7 @@ impl ProjectileStore {
         self.projectiles.iter()
     }
 
-    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&u64, &mut Projectile)> {
-        self.touched.note_all();
-        self.projectiles.iter_mut()
-    }
-
-    pub(crate) fn remove(&mut self, id: u64) -> Option<Projectile> {
+    pub fn remove(&mut self, id: u64) -> Option<Projectile> {
         let removed = self.projectiles.remove(&id);
         if removed.is_some() {
             self.touched.note(id, self.projectiles.len());
@@ -2000,13 +1924,13 @@ impl ProjectileStore {
     }
 
     /// Take the touch log, leaving it empty.
-    pub(crate) fn take_touched(&mut self) -> Touched {
-        self.touched.take(0)
+    pub fn take_touched(&mut self) -> Touched {
+        self.touched.take()
     }
 
     /// BulletClass::LoseTarget468430 changes only +10C. Its world query is
     /// shared with PointerExpired468517..46859C; neither resets flight state.
-    pub(crate) fn lose_targets(&mut self, target_id: u64, replacement: ProjectileTarget) {
+    pub fn lose_targets(&mut self, target_id: u64, replacement: ProjectileTarget) {
         let stored = self.projectiles.len();
         for (&id, projectile) in self.projectiles.iter_mut().rev() {
             if projectile.target.object_id() == Some(target_id) {
@@ -2026,7 +1950,7 @@ impl ProjectileStore {
     /// Source, target and awaited Anim are independent arms: all matching
     /// references change in the same synchronous callback. The projectile
     /// itself remains stored and registered; repeated callbacks are no-ops.
-    pub(crate) fn pointer_expired(
+    pub fn pointer_expired(
         &mut self,
         projectile_id: u64,
         expired_id: u64,
@@ -2085,7 +2009,7 @@ impl ProjectileStore {
     /// Constructor466380/Construct4664C0 before Fire: registered as an
     /// Object/Bullet observer, still in Limbo with zero Location. Velocity is
     /// unused until Fire; initialize its Rust representation to zero.
-    pub(crate) fn construct(
+    pub fn construct(
         &mut self,
         id: u64,
         native_unique_id: i32,
@@ -2105,7 +2029,6 @@ impl ProjectileStore {
             Projectile {
                 id,
                 native_unique_id,
-                in_logic_vector: false,
                 source_id,
                 position: zero,
                 launch_origin: zero,
@@ -2129,7 +2052,6 @@ impl ProjectileStore {
                 collision: ProjectileCollisionPolicy::NONE,
                 on_bridge: false,
                 firer_house: None,
-                #[cfg(feature = "phobos")]
                 phobos_firer_house: None,
                 ares_nuke_sw: None,
                 awaiting_anim: false,
@@ -2139,7 +2061,7 @@ impl ProjectileStore {
         id
     }
 
-    pub(crate) fn spawn_at(
+    pub fn spawn_at(
         &mut self,
         id: u64,
         binary_frame: u32,
@@ -2183,14 +2105,21 @@ impl ProjectileStore {
 
     /// `0x00467F36`: the anim a waiting bullet holds (`+0x154`), or none
     /// when none was constructed, which ends the wait at its next AI.
-    pub(crate) fn await_anim(&mut self, id: u64, anim: Option<AnimId>) {
+    pub fn await_anim(&mut self, id: u64, anim: Option<AnimId>) {
         if let Some(projectile) = self.get_mut(id) {
             projectile.awaited_anim = anim;
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_awaiting_anim_for_test(&mut self, id: u64, awaiting: bool) {
+        if let Some(projectile) = self.get_mut(id) {
+            projectile.awaiting_anim = awaiting;
+        }
+    }
+
     /// Bullet `+0x114` as `BulletClass::Construct` leaves it.
-    pub(crate) fn set_firer_house(&mut self, id: u64, house: Option<InternedId>) {
+    pub fn set_firer_house(&mut self, id: u64, house: Option<InternedId>) {
         if let Some(projectile) = self.get_mut(id) {
             projectile.firer_house = house;
         }
@@ -2199,12 +2128,7 @@ impl ProjectileStore {
     /// Ares hook 46670F (1001AC10): while a bullet waits on its anim, a
     /// `PreImpactAnim.Moves` warhead's bullet takes the anim's coordinates as
     /// its Location (written directly) and the cell there as its target.
-    pub(crate) fn follow_awaited_anim(
-        &mut self,
-        id: u64,
-        at: ProjectileCoord,
-        target: ProjectileTarget,
-    ) {
+    pub fn follow_awaited_anim(&mut self, id: u64, at: ProjectileCoord, target: ProjectileTarget) {
         if let Some(projectile) = self.get_mut(id)
             && projectile.awaiting_anim
             && projectile.awaited_anim.is_some()
@@ -2215,15 +2139,14 @@ impl ProjectileStore {
     }
 
     /// Ares BulletExt NukeSW's writers.
-    pub(crate) fn set_ares_nuke_sw(&mut self, id: u64, sw_type: Option<InternedId>) {
+    pub fn set_ares_nuke_sw(&mut self, id: u64, sw_type: Option<InternedId>) {
         if let Some(projectile) = self.get_mut(id) {
             projectile.ares_nuke_sw = sw_type;
         }
     }
 
     /// Phobos `BulletExt::FirerHouse` at bullet initialization.
-    #[cfg(feature = "phobos")]
-    pub(crate) fn set_phobos_firer_house(&mut self, id: u64, house: Option<InternedId>) {
+    pub fn set_phobos_firer_house(&mut self, id: u64, house: Option<InternedId>) {
         if let Some(projectile) = self.get_mut(id) {
             projectile.phobos_firer_house = house;
         }
@@ -2231,8 +2154,7 @@ impl ProjectileStore {
 
     /// Phobos `BulletExt::InitializeState`'s `FirepowerMult`. A payload value
     /// other than 1.0 came from FireAt's launch capture and is kept.
-    #[cfg(feature = "phobos")]
-    pub(crate) fn set_phobos_firepower_multiplier_if_default(
+    pub fn set_phobos_firepower_multiplier_if_default(
         &mut self,
         id: u64,
         value: crate::util::native_x87::NativeF64Bits,
@@ -2247,7 +2169,7 @@ impl ProjectileStore {
 
     /// Ares TechnoClass_Fire_FSW (`10024C00`) replaces only the Target
     /// (`+0x10C`) of a bullet whose path crosses a firestorm wall.
-    pub(crate) fn ares_firestorm_retarget(&mut self, id: u64, target: ProjectileTarget) {
+    pub fn ares_firestorm_retarget(&mut self, id: u64, target: ProjectileTarget) {
         if let Some(projectile) = self.get_mut(id) {
             projectile.target = target;
         }
@@ -2255,7 +2177,7 @@ impl ProjectileStore {
 
     /// `BulletClass::Construct @ 0x004664C0`'s Owner (`+0xB0`) on a re-fired
     /// bullet.
-    pub(crate) fn set_owner(&mut self, id: u64, owner: u64) {
+    pub fn set_owner(&mut self, id: u64, owner: u64) {
         if let Some(projectile) = self.get_mut(id) {
             projectile.source_id = owner;
         }
@@ -2284,7 +2206,7 @@ impl ProjectileStore {
     /// (`0x00468A80..0x00468A93`, `ProximityDetector::Setup @ 0x004E1130`), so
     /// its starting distance is 0. FireAt then copies the target's OnBridge
     /// (`0x006FF08B`).
-    pub(crate) fn fire_inviso(&mut self, id: u64, placement: ProjectileCoord, on_bridge: bool) {
+    pub fn fire_inviso(&mut self, id: u64, placement: ProjectileCoord, on_bridge: bool) {
         let Some(projectile) = self.get_mut(id) else {
             return;
         };
@@ -2313,7 +2235,7 @@ impl ProjectileStore {
     /// `collides_at` is a world-owned terrain/wall admission predicate for the
     /// candidate next coordinate; ordinary object collision is not supplied.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn advance(
+    pub fn advance(
         &mut self,
         binary_frame: u32,
         target_positions: &BTreeMap<u64, ProjectileCoord>,
@@ -2363,20 +2285,9 @@ impl ProjectileStore {
     /// optional Trailer constructor at the resulting Flight boundary.
     /// Original46670F tests the retained pointer, without querying Anim
     /// liveness. PointerExpired4685BE clears it at the Anim's retirement.
-    pub(crate) fn begin_ai_visit(&mut self, id: u64) -> Option<ProjectileAiHead> {
+    pub fn begin_ai_visit(&mut self, id: u64) -> Option<ProjectileAiHead> {
         let projectile = self.get_mut(id)?;
-        let phase = if projectile.awaiting_anim {
-            if projectile.awaited_anim.is_some() {
-                ProjectileAiPhase::Waiting
-            } else {
-                projectile.awaiting_anim = false;
-                ProjectileAiPhase::AnimEnded
-            }
-        } else {
-            projectile.visual.advance();
-            ProjectileAiPhase::Flight(projectile.position)
-        };
-        Some(ProjectileAiHead { id, phase })
+        Some(projectile.begin_ai_visit_local())
     }
 
     /// Test adapter joining the shared AI head and continuation without the
@@ -2424,7 +2335,7 @@ impl ProjectileStore {
     /// [`Self::advance_after_head`]: a flying bullet (no anim wait) whose
     /// target still resolves and whose frame fuse has not run out. Only
     /// reads, so a module can be asked in between (`ProjectileFrame`).
-    pub(crate) fn reaches_candidate_step(
+    pub fn reaches_candidate_step(
         &self,
         head: &ProjectileAiHead,
         mut resolve_target_position: impl FnMut(
@@ -2455,7 +2366,71 @@ impl ProjectileStore {
         resolves && projectile.fuse_frames_remaining != Some(0)
     }
 
-    pub(crate) fn advance_after_head(
+    pub fn advance_after_head(
+        &mut self,
+        head: ProjectileAiHead,
+        binary_frame: u32,
+        resolve_target_position: impl FnMut(
+            ProjectileTarget,
+            ProjectileTargetQuery,
+        ) -> Option<ProjectileCoord>,
+        terrain: Option<&ResolvedTerrainGrid>,
+        shared_cell_dummy: &SharedCellDummy,
+        rules_gravity: i32,
+        source_is_jumpjet: bool,
+        target_is_aircraft: bool,
+        safety_altitude: i32,
+        degenerates: bool,
+        collides_at: impl FnMut(
+            &Projectile,
+            ProjectileCoord,
+            ProjectileCollisionPhase,
+        ) -> Option<ProjectileCollisionResponse>,
+        nuke: Option<&NukeImpactContext<'_>>,
+        module_motion: Option<ModuleMotion>,
+    ) -> Option<ProjectileAdvanceResult> {
+        let projectile = self.get_mut(head.id)?;
+        Some(projectile.advance_after_head_local(
+            head,
+            binary_frame,
+            resolve_target_position,
+            terrain,
+            shared_cell_dummy,
+            rules_gravity,
+            source_is_jumpjet,
+            target_is_aircraft,
+            safety_altitude,
+            degenerates,
+            collides_at,
+            nuke,
+            module_motion,
+        ))
+    }
+}
+
+impl Projectile {
+    /// Per-projectile head of `BulletClass::AI` (`0x00466705..0x00466822`),
+    /// shared by serial [`ProjectileStore::begin_ai_visit`] and parallel Phase 4a
+    /// flight evaluation.
+    pub fn begin_ai_visit_local(&mut self) -> ProjectileAiHead {
+        let phase = if self.awaiting_anim {
+            if self.awaited_anim.is_some() {
+                ProjectileAiPhase::Waiting
+            } else {
+                self.awaiting_anim = false;
+                ProjectileAiPhase::AnimEnded
+            }
+        } else {
+            self.visual.advance();
+            ProjectileAiPhase::Flight(self.position)
+        };
+        ProjectileAiHead { id: self.id, phase }
+    }
+
+    /// Per-projectile flight kinematics, collision probe, and proximity fuse
+    /// step shared by serial [`ProjectileStore::advance_after_head`] and
+    /// parallel Phase 4a flight evaluation.
+    pub fn advance_after_head_local(
         &mut self,
         head: ProjectileAiHead,
         binary_frame: u32,
@@ -2477,13 +2452,12 @@ impl ProjectileStore {
         ) -> Option<ProjectileCollisionResponse>,
         nuke: Option<&NukeImpactContext<'_>>,
         module_motion: Option<ModuleMotion>,
-    ) -> Option<ProjectileAdvanceResult> {
+    ) -> ProjectileAdvanceResult {
         let mut result = ProjectileAdvanceResult::default();
-
         let id = head.id;
-        let projectile = self.get_mut(id)?;
+        let projectile = self;
         match head.phase {
-            ProjectileAiPhase::Waiting => return Some(result),
+            ProjectileAiPhase::Waiting => return result,
             ProjectileAiPhase::AnimEnded => {
                 result.detonations.push(ladder_detonation(
                     projectile,
@@ -2491,7 +2465,7 @@ impl ProjectileStore {
                     ProjectileDetonationReason::AnimEnded,
                     &mut collides_at,
                 ));
-                return Some(result);
+                return result;
             }
             ProjectileAiPhase::Flight(_) => {}
         }
@@ -2523,7 +2497,7 @@ impl ProjectileStore {
                     None => match projectile.target_expiry {
                         TargetExpiryPolicy::Expire => {
                             result.expired.push(id);
-                            return Some(result);
+                            return result;
                         }
                         // `Arm=` is NOT consulted here. The detonation
                         // admission at `BulletClass::AI 0x00467C70` tests only
@@ -2536,7 +2510,7 @@ impl ProjectileStore {
                                 projectile.last_target_position,
                                 ProjectileDetonationReason::TargetExpired,
                             ));
-                            return Some(result);
+                            return result;
                         }
                     },
                 }
@@ -2550,7 +2524,7 @@ impl ProjectileStore {
                     projectile.position,
                     ProjectileDetonationReason::Fuse,
                 ));
-                return Some(result);
+                return result;
             }
             *fuse -= 1;
         }
@@ -2714,7 +2688,7 @@ impl ProjectileStore {
 
         if left_the_map {
             result.expired.push(id);
-            return Some(result);
+            return result;
         }
 
         // 467B9E commits the selected candidate before the shared probe.
@@ -2754,7 +2728,7 @@ impl ProjectileStore {
         {
             result.ares_firestormed = true;
             result.expired.push(id);
-            return Some(result);
+            return result;
         }
         let collision_impact = (!impact_flag)
             .then(|| {
@@ -2816,7 +2790,7 @@ impl ProjectileStore {
             }
             projectile.position = candidate;
             projectile.previous_cell = ((candidate.x / 256) as i16, (candidate.y / 256) as i16);
-            return Some(result);
+            return result;
         }
 
         {
@@ -2872,7 +2846,7 @@ impl ProjectileStore {
         {
             result.nuke_impacts.push(nuke_impact);
             if nuke_impact.waits {
-                return Some(result);
+                return result;
             }
         }
         // `0x00467FA2`: the AI hands its impact flag to the resolution
@@ -2883,7 +2857,7 @@ impl ProjectileStore {
             reason,
             &mut collides_at,
         ));
-        Some(result)
+        result
     }
 }
 
@@ -2907,7 +2881,7 @@ pub fn ranged_fuse_distance_step(distance_fistp: i32, last_distance: i32) -> (i3
 /// `Math__ftol(sqrt(dx*dx + dy*dy + dz*dz))` — the truncating straight-line
 /// lepton distance native uses for the proximity fuse, the homing reach test
 /// and the closing-rate accumulator.
-pub(crate) fn coord_distance(a: ProjectileCoord, b: ProjectileCoord) -> i32 {
+pub fn coord_distance(a: ProjectileCoord, b: ProjectileCoord) -> i32 {
     native_vector_magnitude([
         a.x.wrapping_sub(b.x),
         a.z.wrapping_sub(b.z),
@@ -2926,16 +2900,16 @@ fn proximity_check_distance(a: ProjectileCoord, b: ProjectileCoord) -> i32 {
 }
 
 /// `CellClass::GetGroundHeight @ 0x00578080` at the original lepton XY,
-/// through [`query_ground_height`](crate::sim::movement::ground_pose::query_ground_height)
+/// through [`query_ground_height`](crate::sim::sim_geo::query_ground_height)
 /// on the canonical query: its shared-dummy fallback stamp is observable by a
 /// retained DummyCell target. Mapless fixtures read the shared dummy directly.
-pub(crate) fn projectile_ground_z(
+pub fn projectile_ground_z(
     terrain: Option<&ResolvedTerrainGrid>,
     shared_cell_dummy: &SharedCellDummy,
     coord: ProjectileCoord,
 ) -> i32 {
     let ground = if let Some(terrain) = terrain {
-        crate::sim::movement::ground_pose::query_ground_height(
+        crate::sim::sim_geo::query_ground_height(
             &crate::map::resolved_terrain::NativeCellQuery::canonical(terrain),
             crate::sim::components::DriveCoord {
                 x: coord.x,
@@ -2960,14 +2934,14 @@ pub(crate) fn projectile_ground_z(
 /// Object::GetHeight (0x005F5F40) and SetHeight (0x005F5FA0) use the bullet's
 /// retained OnBridge byte to select the surface. Mapless probes retain the
 /// same dummy as the ground-only query.
-pub(crate) fn projectile_surface_z(
+pub fn projectile_surface_z(
     terrain: Option<&ResolvedTerrainGrid>,
     shared_cell_dummy: &SharedCellDummy,
     coord: ProjectileCoord,
     on_bridge: bool,
 ) -> i32 {
     if on_bridge && let Some(terrain) = terrain {
-        return crate::sim::movement::ground_pose::query_surface_z(
+        return crate::sim::sim_geo::query_surface_z(
             &crate::map::resolved_terrain::NativeCellQuery::canonical(terrain),
             crate::sim::components::DriveCoord {
                 x: coord.x,
@@ -2978,7 +2952,7 @@ pub(crate) fn projectile_surface_z(
         )
         .expect("projectile surface probe requires a supported CellClass slope");
     }
-    crate::sim::movement::ground_pose::z_at_height(
+    crate::sim::sim_geo::z_at_height(
         projectile_ground_z(terrain, shared_cell_dummy, coord),
         0,
         on_bridge,
@@ -2990,7 +2964,7 @@ pub(crate) fn projectile_surface_z(
 /// above it. The strict signed comparison has no Level or bridge-deck gate.
 /// Fire4686A2 separately retains the original coordinate in FireCoord+134.
 /// Native executable comparisons: projectile_trailer.json placement_controls.
-pub(crate) fn bullet_unlimbo_coord(
+pub fn bullet_unlimbo_coord(
     terrain: Option<&ResolvedTerrainGrid>,
     shared_cell_dummy: &SharedCellDummy,
     mut origin: ProjectileCoord,
@@ -3051,7 +3025,10 @@ pub(crate) fn projectile_final_snap_admitted(
 }
 
 /// Live Rules +16B8 or the Phobos `[Projectile] Gravity=` bits, with the Type
-/// +295 Floater override (4671B9/48ACF0).
+/// +295 Floater override (4671B9/48ACF0). A non-finite authored value is
+/// clamped to [`crate::rules::projectile_type::PHOBOS_GRAVITY_CLAMP`], the
+/// finite stand-in for the infinity Phobos accepts but VERA's x87 subset
+/// cannot carry.
 pub fn projectile_gravity(
     rules_gravity: i32,
     type_gravity: Option<crate::util::native_x87::NativeF64Bits>,
@@ -3059,9 +3036,8 @@ pub fn projectile_gravity(
 ) -> crate::util::native_x87::NativeF64Bits {
     use crate::util::native_x87::{NativeF64Bits, X87Chop53};
     let gravity = match type_gravity {
-        Some(bits) => {
-            X87Chop53::load_f64(bits).expect("the Phobos Gravity= reader drops a non-finite value")
-        }
+        Some(bits) => X87Chop53::load_f64(crate::rules::projectile_type::runtime_gravity(bits))
+            .expect("the runtime Gravity= value is finite"),
         None => X87Chop53::load_i32(rules_gravity),
     };
     let gravity = if floater {
@@ -3106,6 +3082,7 @@ fn ordinary_motion_candidate(
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[cfg(tests_sim_world)]
 #[test]
 fn original_ordinary_repeated_live_gravity_preserves_both_coordinate_versions() {
     use crate::util::native_x87::NativeF64Bits;
@@ -3207,6 +3184,7 @@ fn vertical_velocity_ramp(
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[cfg(tests_sim_world)]
 #[test]
 fn original_vertical_repeated_motion_preserves_binary64_and_integer_add_order() {
     use crate::util::native_x87::NativeF64Bits;
@@ -3254,7 +3232,7 @@ fn original_vertical_repeated_motion_preserves_binary64_and_integer_add_order() 
     }
 }
 
-pub(crate) fn projectile_velocity_magnitude(velocity: ProjectileVelocity) -> f64 {
+pub fn projectile_velocity_magnitude(velocity: ProjectileVelocity) -> f64 {
     projectile_velocity_magnitude_double(velocity.native())
 }
 
@@ -3265,7 +3243,7 @@ fn native_vector_magnitude(ordered_components: [i32; 3]) -> f64 {
     )
 }
 
-pub(crate) fn projectile_velocity_magnitude_double(
+pub fn projectile_velocity_magnitude_double(
     components: [crate::util::native_x87::NativeF64Bits; 3],
 ) -> f64 {
     use crate::util::native_x87::{X87Chop53, sqrt_approx_f32};
@@ -3278,7 +3256,7 @@ pub(crate) fn projectile_velocity_magnitude_double(
     f64::from(f32::from_bits(bits.bits()))
 }
 
-pub(crate) fn projectile_cell_at<'a>(
+pub fn projectile_cell_at<'a>(
     terrain: Option<&'a ResolvedTerrainGrid>,
     shared_cell_dummy: &SharedCellDummy,
     coord: ProjectileCoord,
@@ -3294,7 +3272,7 @@ pub(crate) fn projectile_cell_at<'a>(
     }
 }
 
-pub(crate) fn is_structural_bridge_cell(cell: &crate::sim::cell_rect::CellRef<'_>) -> bool {
+pub fn is_structural_bridge_cell(cell: &crate::sim::cell_rect::CellRef<'_>) -> bool {
     cell.bridge_flags_0x1180() & crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL != 0
 }
 
@@ -3320,7 +3298,7 @@ fn bridge_surface_z(
     };
     Some(
         fixed_deck_z_for_cell_ref(terrain, &bridge)
-            .unwrap_or_else(|| crate::sim::movement::ground_pose::z_at_height(floor, 0, true)),
+            .unwrap_or_else(|| crate::sim::sim_geo::z_at_height(floor, 0, true)),
     )
 }
 
@@ -3449,14 +3427,17 @@ fn detonation(
     }
 }
 
-#[cfg(all(test, tests_sim_p_s))]
+#[cfg(all(test, tests_sim_world))]
+#[path = "projectile/trailer_tests.rs"]
+mod trailer_tests;
+
+#[cfg(all(test, tests_sim_world))]
 mod tests {
     use super::*;
 
     /// Phobos `BulletClass_AI_ApplyGravity` (0x4671B9): a type `Gravity`
     /// replaces the Rules integer in flight, but a Floater shell still takes
     /// Rules x 0.5 from 0x48ACF0.
-    #[cfg(feature = "phobos")]
     #[test]
     fn phobos_type_gravity_drives_flight_except_for_a_floater() {
         use crate::util::native_x87::NativeF64Bits;
@@ -3474,6 +3455,24 @@ mod tests {
         };
         assert_eq!(fall(false), -12.0);
         assert_eq!(fall(true), -3.0);
+    }
+
+    /// A `Gravity=` the binary32 reader casts to infinity is clamped to the
+    /// finite runtime stand-in, and still halves it for a Floater.
+    #[test]
+    fn non_finite_type_gravity_clamps_to_the_runtime_value() {
+        use crate::rules::projectile_type::PHOBOS_GRAVITY_CLAMP;
+        use crate::util::native_x87::NativeF64Bits;
+        let infinity = Some(NativeF64Bits::from_bits(f64::INFINITY.to_bits()));
+        let clamp = f64::from_bits(PHOBOS_GRAVITY_CLAMP.bits());
+        assert_eq!(
+            f64::from_bits(projectile_gravity(6, infinity, false).bits()),
+            clamp
+        );
+        assert_eq!(
+            f64::from_bits(projectile_gravity(6, infinity, true).bits()),
+            clamp / 2.0
+        );
     }
 
     #[test]
@@ -3633,28 +3632,6 @@ mod tests {
             target_expiry: TargetExpiryPolicy::DetonateAtLastKnown,
             collision: ProjectileCollisionPolicy::NONE,
         }
-    }
-
-    #[test]
-    fn simulation_hash_and_save_preserve_pending_projectile() {
-        let mut empty = crate::sim::world::Simulation::new();
-        let mut sim = crate::sim::world::Simulation::new();
-        let stable_id = sim.substrate.allocate_stable_id();
-        sim.admit_projectile(stable_id, spawn(ProjectileTarget::Cell { rx: 1, ry: 0 }));
-        // Native in-scenario load restarts Scenario RNG from Seed0. Normalize
-        // both controls so this fixture isolates projectile persistence/hash.
-        *empty.scenario_rng = crate::sim::rng::SimRng::new(0);
-        *sim.scenario_rng = crate::sim::rng::SimRng::new(0);
-        let expected_hash = sim.state_hash();
-
-        assert_ne!(empty.state_hash(), expected_hash);
-        let bytes = crate::sim::snapshot::GameSnapshot::save(&sim, 0, 0, "projectile", 0);
-        let restored = crate::sim::snapshot::GameSnapshot::load(&bytes)
-            .expect("projectile snapshot should load")
-            .sim;
-
-        assert_eq!(restored.state_hash(), expected_hash);
-        assert_eq!(restored.projectiles.len(), 1);
     }
 
     #[test]
@@ -3989,7 +3966,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            let reflected = crate::sim::particles::spark::reflect_slope_vector_with_elasticity(
+            let reflected = crate::sim::bounce::reflect_slope_vector_with_elasticity(
                 vector, matrix, elasticity,
             )
             .unwrap();
@@ -4013,5 +3990,147 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    /// A worker's flight is logged for the pointer-expiry index only when it
+    /// changes a name the index reads ([`Projectile::expiry_names`]): a
+    /// flight that only moves the bullet is stored and leaves the log alone.
+    #[test]
+    fn a_pure_flight_is_logged_only_when_it_changes_a_name() {
+        let mut store = ProjectileStore::default();
+        store.spawn(
+            100,
+            ProjectileSpawn {
+                native_unique_id: 0,
+                line_trail: None,
+                flat: false,
+                source_id: 1,
+                origin: ProjectileCoord::new(0, 0, 0),
+                target: ProjectileTarget::Cell { rx: 16, ry: 0 },
+                initial_target_position: ProjectileCoord::new(4096, 0, 0),
+                payload: ProjectilePayload::new(1, InternedId::from_index(0), None, false),
+                speed_leptons_per_frame: 64,
+                velocity: ProjectileVelocity::new(64, 0, 0),
+                trajectory: ProjectileTrajectory::Straight,
+                guidance: None,
+                visual: ProjectileVisualState::new(0, 0, 0),
+                arm_frames: 0,
+                fuse_frames: None,
+                ranged_fuse: false,
+                tracks_target: false,
+                target_expiry: TargetExpiryPolicy::Expire,
+                collision: ProjectileCollisionPolicy::NONE,
+            },
+        );
+        store.take_touched();
+        let mut flown = store.get(100).unwrap().clone();
+        flown.set_position_for_test(ProjectileCoord::new(64, 0, 0));
+        store.commit_pure_flight(100, flown.clone());
+        assert_eq!(store.get(100), Some(&flown));
+        assert_eq!(store.take_touched(), Touched::Ids(Vec::new()));
+        let renames: [fn(&mut Projectile); 3] = [
+            |bullet| bullet.set_target_for_test(ProjectileTarget::Entity(7)),
+            |bullet| bullet.set_source_id_for_test(2),
+            |bullet| bullet.awaited_anim = Some(9),
+        ];
+        for rename in renames {
+            let mut renamed = store.get(100).unwrap().clone();
+            rename(&mut renamed);
+            assert_ne!(renamed.expiry_names(), flown.expiry_names());
+            store.commit_pure_flight(100, renamed);
+            assert_eq!(store.take_touched(), Touched::Ids(vec![100]));
+        }
+    }
+
+    #[test]
+    fn high_arm_delay_lets_guided_missile_track_moving_target_instead_of_stale_fuse() {
+        let fly = |arm_frames: i32, dx_per_frame: i32, dy_per_frame: i32| {
+            let mut store = ProjectileStore::default();
+            let target_id = 42u64;
+            let start_target = ProjectileCoord::new(10 * 256, 5 * 256, 0);
+            store.spawn(
+                100,
+                ProjectileSpawn {
+                    native_unique_id: 1,
+                    line_trail: None,
+                    flat: false,
+                    source_id: 1,
+                    origin: ProjectileCoord::new(5 * 256, 5 * 256, 500),
+                    target: ProjectileTarget::Entity(target_id),
+                    initial_target_position: start_target,
+                    payload: ProjectilePayload::new(200, InternedId::from_index(0), None, false),
+                    speed_leptons_per_frame: 1,
+                    velocity: ProjectileVelocity::new(1, 0, 0),
+                    trajectory: ProjectileTrajectory::Straight,
+                    guidance: Some(ProjectileGuidance {
+                        rot: 100,
+                        missile_rot_var: crate::util::native_x87::NativeF64Bits::from_bits(
+                            0.25f64.to_bits(),
+                        ),
+                        course_lock_duration: 0,
+                        course_frames: 0,
+                        course_locked: true,
+                        very_high: false,
+                        // Retail `[Maverick2] Speed=70` converts via `(70 << 8) / 100` to 179.
+                        max_speed: 179,
+                        acceleration: 3,
+                        closing_frames: 0,
+                        closing_accumulator_bits: 0,
+                    }),
+                    visual: ProjectileVisualState::new(0, 0, 0),
+                    arm_frames,
+                    fuse_frames: None,
+                    ranged_fuse: true,
+                    tracks_target: true,
+                    target_expiry: TargetExpiryPolicy::DetonateAtLastKnown,
+                    collision: ProjectileCollisionPolicy::NONE,
+                },
+            );
+            let dummy = SharedCellDummy::default();
+            let mut live_target = start_target;
+            let mut projectile = store.get(100).unwrap().clone();
+            for frame in 1u32..=120 {
+                live_target.x += dx_per_frame;
+                live_target.y += dy_per_frame;
+                let head = projectile.begin_ai_visit_local();
+                let res = projectile.advance_after_head_local(
+                    head,
+                    frame,
+                    |_, _| Some(live_target),
+                    None,
+                    &dummy,
+                    6,
+                    false,
+                    false,
+                    600,
+                    false,
+                    |_, _, _| None,
+                    None,
+                    None,
+                );
+                if let Some(det) = res.detonations.first() {
+                    return Some((det.impact, live_target, det.reason));
+                }
+            }
+            None
+        };
+
+        // Moving target (~speed 7 tank): Arm=2 detonates early on stale launch fuse and misses.
+        let (det_short, target_short, reason_short) =
+            fly(2, 10, 18).expect("short-arm missile detonates");
+        assert_eq!(reason_short, ProjectileDetonationReason::Fuse);
+        assert_ne!(det_short, target_short);
+
+        // Arm=150 tracks all the way and impacts directly on the live moving target.
+        let (det_long, target_long, reason_long) =
+            fly(150, 10, 18).expect("long-arm missile detonates");
+        assert_eq!(reason_long, ProjectileDetonationReason::ReachedTarget);
+        assert_eq!(det_long, target_long);
+
+        // Stationary target still impacts directly via ReachedTarget under Arm=150.
+        let (det_still, target_still, reason_still) =
+            fly(150, 0, 0).expect("stationary target missile detonates");
+        assert_eq!(reason_still, ProjectileDetonationReason::ReachedTarget);
+        assert_eq!(det_still, target_still);
     }
 }

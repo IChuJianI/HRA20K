@@ -51,9 +51,10 @@ mod chunk_tests {
     }
 }
 
-pub(crate) fn prepare_sprite_atlas(
+pub fn prepare_sprite_atlas(
     max_texture_dimension_2d: u32,
     entities: &crate::sim::entity_store::EntityStore,
+    has_miners: bool,
     asset_manager: &AssetManager,
     palette: &Palette,
     theater_ext: &str,
@@ -73,6 +74,7 @@ pub(crate) fn prepare_sprite_atlas(
 ) -> PreparedSpriteAtlas {
     let started = Instant::now();
     let previous_atlas = existing;
+    let phobos = rules.is_some_and(|rules| rules.phobos());
 
     // Step 1: object keys, for the (type, house colour) pairs the atlas has
     // not collected — every pair at map load. Structures get facing 0 since
@@ -80,8 +82,14 @@ pub(crate) fn prepare_sprite_atlas(
     let collected = |type_id: &str, color| {
         previous_atlas.is_some_and(|atlas| atlas.covers_object(type_id, color))
     };
+    let drop_pod_images = drop_pod_object_pairs(entities, house_colors, rules, interner);
     let new_objects: HashSet<(String, HouseColorIndex)> =
         object_pairs(entities, house_colors, extra_building_types, interner)
+            .chain(
+                drop_pod_images
+                    .iter()
+                    .map(|(type_id, color)| (type_id.as_str(), *color)),
+            )
             .filter(|&(type_id, color)| !collected(type_id, color))
             .map(|(type_id, color)| (type_id.to_string(), color))
             .collect();
@@ -105,6 +113,7 @@ pub(crate) fn prepare_sprite_atlas(
     let mut object_sources = insert_new_object_keys(
         &mut needed,
         &new_objects,
+        &drop_pod_images,
         entities,
         interner,
         asset_manager,
@@ -278,22 +287,27 @@ pub(crate) fn prepare_sprite_atlas(
                         &mut shp_files,
                         asset_manager,
                         art_reg,
+                        rules,
                         anim_type,
                         loop_end,
                         *house_color,
                         theater_ext,
                         theater_name,
+                        phobos,
                         picture_routes.as_mut(),
                     );
                 }
             }
             // BibShape: ground-level pad SHP (e.g., refinery dock GAREFNBB).
-            // Use bib name directly as atlas key so render can look it up.
+            // The bib supplies the pixels. The building owns their palette.
+            let Some(bib) = &entry.bib_shape else {
+                continue;
+            };
+            let palette_context = building_art_palette_context(entry, rules, type_id);
             // VERA-only, experimental (docs/en/picture-model-art.md): a bib named
             // beside a declared Picture= counts its picture's frames; its SHP
             // is never opened.
-            if let Some(ref bib) = entry.bib_shape
-                && let Some(routes) = picture_routes.as_mut()
+            if let Some(routes) = picture_routes.as_mut()
                 && let Some(source) = routes.bibs.get(&bib.to_ascii_uppercase()).cloned()
             {
                 let name = bib.to_ascii_uppercase();
@@ -305,7 +319,7 @@ pub(crate) fn prepare_sprite_atlas(
                     object_shp_frame_counts.insert(name.clone(), count);
                     for frame in 0..count {
                         needed.insert(ShpSpriteKey {
-                            palette_context: building_art_palette_context(entry),
+                            palette_context,
                             type_id: name.as_str().into(),
                             facing: 0,
                             frame,
@@ -313,7 +327,7 @@ pub(crate) fn prepare_sprite_atlas(
                         });
                     }
                 }
-            } else if let Some(ref bib) = entry.bib_shape {
+            } else {
                 let name = bib.to_ascii_uppercase();
                 let source = object_sources
                     .entry((ShpImageKind::Object, name.clone()))
@@ -340,7 +354,7 @@ pub(crate) fn prepare_sprite_atlas(
                     object_shp_frame_counts.insert(name.clone(), count);
                     for frame in 0..count {
                         needed.insert(ShpSpriteKey {
-                            palette_context: building_art_palette_context(entry),
+                            palette_context,
                             type_id: name.as_str().into(),
                             facing: 0,
                             frame,
@@ -477,9 +491,6 @@ pub(crate) fn prepare_sprite_atlas(
     // 0x0043D290` draws it through the building's own DrawSHP, like the bib.
     if let Some(art_reg) = art {
         for (type_id, color) in &new_objects {
-            if type_id.contains('_') {
-                continue;
-            }
             let rules_image: String = rules
                 .and_then(|r| r.object(type_id))
                 .map(|o| o.image.clone())
@@ -487,11 +498,7 @@ pub(crate) fn prepare_sprite_atlas(
             let Some(entry) = art_reg.resolve_metadata_entry(type_id, &rules_image) else {
                 continue;
             };
-            let palette_context = if entry.terrain_palette {
-                ShpPaletteContext::Cell
-            } else {
-                ShpPaletteContext::SelectedScheme
-            };
+            let palette_context = building_art_palette_context(entry, rules, type_id);
             for name in entry.factory_door.names() {
                 let upper = name.to_ascii_uppercase();
                 // VERA-only, experimental (docs/en/picture-model-art.md): a door
@@ -834,7 +841,6 @@ pub(crate) fn prepare_sprite_atlas(
 
     // Rules and theater bindings are fixed for this atlas's lifetime; a
     // refresh retains its registered files and resident custom gather frames.
-    #[cfg(feature = "phobos")]
     if previous_atlas.is_none()
         && let Some(rules) = rules
     {
@@ -874,7 +880,9 @@ pub(crate) fn prepare_sprite_atlas(
             let mut global = key.clone();
             global.house_color = HouseColorIndex(0);
             contextual.push(global.clone());
-            if cell_drawer_type_ids.contains(&key.type_id.to_ascii_uppercase()) {
+            let type_id = key.type_id.to_ascii_uppercase();
+            let config = art.and_then(|art| art.anim_runtime_config(&type_id));
+            if anim_cell_drawer(config, cell_drawer_type_ids.contains(&type_id), phobos) {
                 global.palette_context = ShpPaletteContext::AnimCell;
                 contextual.push(global);
             }
@@ -960,12 +968,18 @@ pub(crate) fn prepare_sprite_atlas(
             }
         }
     }
-    // DestroyAnim outlives its source. Its own retained group, rather than
-    // any currently visible building or singleton, supplies the palette key.
+    // A building part can be registered independently of its body. Destroy
+    // animations can even outlive it and carry their own frozen group.
+    let explicit_palette = |context| match context {
+        ShpPaletteContext::ExtraScheme(palette) => Some(interner?.resolve(palette)),
+        ShpPaletteContext::BuildingScheme(owner) => rules?
+            .object_list
+            .get(owner.0 as usize)?
+            .custom_palette_name(),
+        _ => None,
+    };
     for key in &new_keys {
-        if let ShpPaletteContext::ExtraScheme(palette) = key.palette_context
-            && let Some(name) = interner.map(|interner| interner.resolve(palette))
-        {
+        if let Some(name) = explicit_palette(key.palette_context) {
             extra_palettes.entry(name).or_insert_with(|| {
                 rules?
                     .load_extra_building_palette(asset_manager, theater_ext, Some(name))
@@ -973,11 +987,11 @@ pub(crate) fn prepare_sprite_atlas(
             });
         }
     }
-    let mut ares_palette_files: HashMap<String, Option<Palette>> = HashMap::new();
-    let mut ares_palettes = AresCustomPalettes::default();
+    let mut custom_palette_files: HashMap<String, Option<Palette>> = HashMap::new();
+    let mut custom_palettes = CustomPalettes::default();
     for key in &new_keys {
-        ares_palettes.register(key, rules, art, theater_ext, &mut |file| {
-            ares_palette_files
+        custom_palettes.register(key, rules, art, theater_ext, phobos, &mut |file| {
+            custom_palette_files
                 .entry(file.to_owned())
                 .or_insert_with(|| {
                     asset_manager
@@ -991,9 +1005,11 @@ pub(crate) fn prepare_sprite_atlas(
         .iter()
         .map(|key| {
             let extra_available = match key.palette_context {
-                ShpPaletteContext::ExtraScheme(palette) => interner
-                    .and_then(|interner| extra_palettes.get(interner.resolve(palette)))
-                    .is_some_and(Option::is_some),
+                ShpPaletteContext::ExtraScheme(_) | ShpPaletteContext::BuildingScheme(_) => {
+                    explicit_palette(key.palette_context)
+                        .and_then(|name| extra_palettes.get(name))
+                        .is_some_and(Option::is_some)
+                }
                 _ => !extra_palette_type_ids.is_empty(),
             };
             sprite_palette_for_key(
@@ -1002,7 +1018,8 @@ pub(crate) fn prepare_sprite_atlas(
                 &effects.type_ids,
                 &cell_palette_type_ids,
                 extra_available.then_some(&extra_palette_type_ids),
-                &ares_palettes,
+                &custom_palettes,
+                phobos,
             )
         })
         .collect();
@@ -1161,6 +1178,8 @@ pub(crate) fn prepare_sprite_atlas(
             // VERA-only, experimental (docs/en/zoom-one-pass.md): what streams each
             // new frame's file at its own resolution, for a camera zoomed in.
             let mut hd_by_file = HashMap::new();
+            #[cfg(picture_budget)]
+            let mut redraw_by_file = HashMap::new();
             for range in &chunks {
                 let files = &file_order[range.clone()];
                 let mut indices: Vec<usize> = files
@@ -1191,6 +1210,10 @@ pub(crate) fn prepare_sprite_atlas(
                     if let Some(hd) = pictures.hd_source(new_frames[first].1) {
                         hd_by_file.insert(file.clone(), hd);
                     }
+                    #[cfg(picture_budget)]
+                    if let Some(redraw) = pictures.redraw_source(new_frames[first].1) {
+                        redraw_by_file.insert(file.clone(), redraw);
+                    }
                 }
                 if chunks.len() > 1 {
                     pictures.release(
@@ -1202,9 +1225,16 @@ pub(crate) fn prepare_sprite_atlas(
             let mut hd_files = HashSet::new();
             for (frame, _) in &new_frames {
                 let file = (frame.file.clone(), frame.size);
-                if hd_files.insert(file.clone())
-                    && let Some(hd) = hd_by_file.remove(&file)
-                {
+                if !hd_files.insert(file.clone()) {
+                    continue;
+                }
+                // The picture budget draws a frame again from its file once
+                // it emptied the frame's page (`sprite_atlas_budget.rs`).
+                #[cfg(picture_budget)]
+                if let Some((bytes, canvas)) = redraw_by_file.remove(&file) {
+                    prepared_pictures.redraw.push((file.clone(), bytes, canvas));
+                }
+                if let Some(hd) = hd_by_file.remove(&file) {
                     prepared_pictures.hd_sources.push((file, hd));
                 }
             }
@@ -1305,27 +1335,25 @@ pub(crate) fn prepare_sprite_atlas(
                 "",
             ),
             SpritePaletteChoice::ExtraBuilding => {
-                let name = match key.palette_context {
-                    ShpPaletteContext::ExtraScheme(palette) => interner
-                        .expect("custom animation palette was resolved through the interner")
-                        .resolve(palette),
-                    _ => extra_palette_names[key.type_id.to_ascii_uppercase().as_str()],
-                };
+                let name = explicit_palette(key.palette_context).unwrap_or_else(|| {
+                    extra_palette_names[key.type_id.to_ascii_uppercase().as_str()]
+                });
                 let palette = extra_palettes[name]
                     .as_ref()
                     .expect("chosen only when loaded");
                 (palette, name)
             }
             SpritePaletteChoice::AresCustom => {
-                let name = ares_palettes
+                let name = custom_palettes
                     .file(&key)
                     .expect("chosen only when registered");
-                let palette = ares_palette_files[name]
+                let palette = custom_palette_files[name]
                     .as_ref()
                     .expect("registered only when loaded");
                 (palette, name)
             }
         };
+        let custom_palette = matches!(palette_choice, SpritePaletteChoice::AresCustom);
         let house_remap = key_house_remap(&key, palette_choice);
         let remap = (house_remap && key.house_color != crate::rules::house_colors::NO_REMAP)
             .then_some(key.house_color);
@@ -1342,14 +1370,15 @@ pub(crate) fn prepare_sprite_atlas(
             required: cell_drawer_type_ids.contains(&key.type_id.to_ascii_uppercase()),
             source: raster.sources.len() - 1,
             palette,
+            custom_palette,
             key,
         });
     }
 
     // Step 2b: Render the harvest overlay frames once harvesters exist. Uses
     // anim.pal (effect palette) — no house color remap.
-    let load_harvest_overlay = !previous_atlas.is_some_and(|atlas| atlas.harvest_overlay_loaded)
-        && entities.values().any(|e| e.miner().is_some());
+    let load_harvest_overlay =
+        !previous_atlas.is_some_and(|atlas| atlas.harvest_overlay_loaded) && has_miners;
     if load_harvest_overlay {
         raster.harvest_overlay = harvest_overlay_source(asset_manager);
     }

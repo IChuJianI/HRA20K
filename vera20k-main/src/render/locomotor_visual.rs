@@ -72,7 +72,7 @@ pub trait Placed {
     fn placed_category(&self) -> EntityCategory;
 }
 
-impl Placed for crate::sim::game_entity::GameEntity {
+impl Placed for crate::sim::game_entity_state::GameEntity {
     fn placed_position(&self) -> &Position {
         &self.position
     }
@@ -97,7 +97,7 @@ pub enum HighTerrainLift {
 /// Extra upward shift of a building on terrain `level`, in pixels: 0 as
 /// gamemd draws it, or [`vera_building_terrain_lift`] when the player turns
 /// on `high_terrain_building_lift` ([`HighTerrainLift::TileRow`]).
-pub(crate) fn building_terrain_correction(level: i32, high_terrain: HighTerrainLift) -> i32 {
+pub fn building_terrain_correction(level: i32, high_terrain: HighTerrainLift) -> i32 {
     match high_terrain {
         HighTerrainLift::Native => 0,
         HighTerrainLift::TileRow => vera_building_terrain_lift(level),
@@ -192,7 +192,7 @@ pub fn facing_step_screen_position(
     distance: i32,
     high_terrain: HighTerrainLift,
 ) -> (f32, f32) {
-    let location = crate::sim::movement::ground_pose::position_world_xy(entity.placed_position());
+    let location = crate::sim::movement::position::position_world_xy(entity.placed_position());
     let [x, y] = crate::util::native_trig::facing_step_world_xy(location, facing, distance);
     let z = entity
         .placed_position()
@@ -212,9 +212,9 @@ pub fn facing_step_screen_position(
 /// from physical XYZ projection; Aircraft414613 and Foot4DAF6D each add it.
 ///
 /// `no_wobbles` is the value original 4CF8B1 branches on. Retail reads
-/// `TechnoType+C95` (`IsDropship`) there; a Phobos build feeds the resolved
+/// `TechnoType+C95` (`IsDropship`) there; VERA feeds the RuleSet's resolved
 /// `FlyNoWobbles` value instead, so the flag and not the type field decides.
-pub(crate) fn fly_draw_point_y(
+pub fn fly_draw_point_y(
     frame: u32,
     no_wobbles: bool,
     taking_off: bool,
@@ -324,7 +324,7 @@ fn z_free_screen_position(position: &crate::sim::components::Position) -> (f32, 
 mod tests {
     use super::*;
     use crate::map::entities::EntityCategory;
-    use crate::sim::game_entity::GameEntity;
+    use crate::sim::game_entity_state::GameEntity;
 
     /// gamemd lifts a building by AdjustForZ alone on every terrain level
     /// (`0x0043D83E`), which from level 15 up leaves its art below its tile

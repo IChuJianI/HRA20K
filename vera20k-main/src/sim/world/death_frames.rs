@@ -17,11 +17,6 @@
 //! and its vt+0x37C answers yes (`GameEntity::is_under_emp`).
 //!
 //! No retail ARTMD type sets `DeathFrames=`.
-//!
-//! RESIDUAL: gamemd steps the count before its tube test (`0x007363A4`);
-//! VERA's object turn leaves a tube Unit before this step. A tube Unit is
-//! below ground, so its Crash is refused and the receiver UnInits it: none
-//! counts.
 
 use crate::map::entities::EntityCategory;
 use crate::rules::overlay_types::OverlayTypeRegistry;
@@ -31,7 +26,6 @@ use crate::rules::shp_vehicle_sequence::UnitShpReadState;
 use super::{FrameEffects, Simulation, UninitContext};
 use crate::sim::entity_store::EntityStore;
 use crate::sim::intern::StringInterner;
-use crate::sim::movement::foot_mark::foot_mark_remove;
 
 fn unit_death_art(
     entities: &EntityStore,
@@ -60,10 +54,11 @@ pub(crate) fn defer_unit_death(
     if unit_death_art(&*entities, interner, id, rules)?.death_frames() <= 0 {
         return None;
     }
-    let entity = entities.get_mut(id)?;
-    let started = entity.unit_death_counter.start();
-    entity.health.set(1);
-    entity.lifecycle.restore_alive();
+    let started = entities.unit_death_counter_mut(id)?.start();
+    let (_, mut hot) = entities.hot_slot_mut(id)?;
+    let (status, health) = hot.status_and_health_mut();
+    health.set(1);
+    status.lifecycle_mut().restore_alive();
     Some(started)
 }
 
@@ -80,8 +75,8 @@ impl Simulation {
         if !self
             .substrate
             .entities
-            .get(id)
-            .is_some_and(|entity| entity.unit_death_counter.running())
+            .unit_death_counter(id)
+            .is_some_and(|counter| counter.running())
         {
             return false;
         }
@@ -91,26 +86,13 @@ impl Simulation {
         let ended = self
             .substrate
             .entities
-            .get_mut(id)
-            .is_some_and(|entity| entity.unit_death_counter.advance(max));
+            .unit_death_counter_mut(id)
+            .is_some_and(|counter| counter.advance(max));
         if !ended {
             return false;
         }
         self.unit_death_explosion(rules, id, &mut Vec::new(), registry, effects);
-        foot_mark_remove(
-            self.playfield_bounds(),
-            &mut self.substrate,
-            &self.interner,
-            &mut self.lifecycle_test_events,
-            &mut self.map.zone_grid,
-            &mut self.map.path_grid,
-            &self.map.structure_navigation_cells,
-            &mut self.map.resolved_terrain,
-            &mut self.map.overlay_grid,
-            id,
-            rules,
-            registry,
-        );
+        self.foot_mark_remove(id, rules, registry);
         self.uninit_with_context(id, UninitContext::new(rules).with_effects(effects));
         true
     }

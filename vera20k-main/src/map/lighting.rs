@@ -232,7 +232,7 @@ impl LightProfileCache {
         self.profiles.len()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_empty(&self) -> bool {
         self.profiles.is_empty()
     }
@@ -344,6 +344,18 @@ impl CellLight {
         }
     }
 
+    /// Point-light-free base top intensity (`Ambient + height*Level - Ground`),
+    /// matching the cell scalar before additive point-light contributions.
+    pub fn base_top_no_lights(&self) -> i32 {
+        self.raw_top_scalar.wrapping_sub(self.additive_intensity)
+    }
+
+    /// Point-light-free base bottom intensity (`Ambient + (height+4)*Level - Ground`),
+    /// used by elevated bridge decks before additive point-light contributions.
+    pub fn base_bottom_no_lights(&self) -> i32 {
+        self.raw_bottom_scalar.wrapping_sub(self.additive_intensity)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn compatibility(
         profile_id: LightProfileId,
@@ -393,6 +405,9 @@ pub struct CellLightGrid {
     /// Detached user-load staging also carries the process ColorScheme normal
     /// cache. It is deliberately absent from the saved file's value history.
     restore_history: Option<LightRgbKey>,
+    /// Whether a global normal-RGB retint (`retint_normal_rgb`) has replaced
+    /// existing cell palettes with a uniform override colour.
+    normal_retinted: bool,
 }
 
 /// Native Cell+104/+108/+10A values in VERA's saved local view.
@@ -412,6 +427,7 @@ impl CellLightGrid {
             detail_level: 2,
             scheme_profile: LightProfile::neutral_scheme(),
             restore_history: None,
+            normal_retinted: false,
         }
     }
 
@@ -423,6 +439,7 @@ impl CellLightGrid {
             detail_level: 2,
             scheme_profile: LightProfile::neutral_scheme(),
             restore_history: None,
+            normal_retinted: false,
         }
     }
 
@@ -433,6 +450,7 @@ impl CellLightGrid {
             detail_level: detail_level.min(2),
             scheme_profile: LightProfile::neutral_scheme(),
             restore_history: None,
+            normal_retinted: false,
         }
     }
 
@@ -531,6 +549,7 @@ impl CellLightGrid {
             profile.normal_rgb_key = rgb;
             profile.use_alternate = false;
         }
+        self.normal_retinted = true;
         self.profiles.by_key.clear();
         //544E94 special-cases neutral RGB to the first Convert regardless
         // of its current tint. The remaining search starts at index1.
@@ -559,6 +578,12 @@ impl CellLightGrid {
         self.scheme_profile.normal_rgb_key
     }
 
+    /// Whether a global alternate palette (Ion Storm / Dominator / Nuke) or
+    /// global normal retint currently overrides per-cell point-light hues.
+    pub fn smooth_override_active(&self) -> bool {
+        self.scheme_profile.use_alternate || self.normal_retinted
+    }
+
     /// Same-theater LoadContent leaves this process cache alive. Post-load
     /// 685120 ->53AB50 ->53C280 selects its mode separately; no saved mode
     /// bit or loaded Scenario normal-RGB field overwrites this cache.
@@ -571,6 +596,7 @@ impl CellLightGrid {
     /// schemes and Anim+FC survive; new Cell Converts use555DA0's current
     /// constructor profile rather than a prior global normal-cache retint.
     pub fn reset_cell_converts(&mut self, constructor_rgb: Option<LightRgbKey>) {
+        self.normal_retinted = false;
         self.profiles = LightProfileCache::new();
         self.set_constructor_alternate_rgb(constructor_rgb);
         if let Some(rgb) = self.profiles.constructor_alternate_rgb {
@@ -631,12 +657,19 @@ impl CellLightGrid {
     }
 
     pub fn tint_at(&self, cell: (u16, u16)) -> Option<[f32; 3]> {
-        let light = self.cells.get(&cell)?;
+        let light = self.cell_light_at(cell)?;
         Some(self.tint_for_light(light))
     }
 
+    /// Fetch the palette inputs and common tint together for a single draw.
+    pub fn light_and_tint_at(&self, cell: (u16, u16)) -> (Option<&CellLight>, [f32; 3]) {
+        let light = self.cell_light_at(cell);
+        let tint = light.map_or(DEFAULT_TINT, |light| self.tint_for_light(light));
+        (light, tint)
+    }
+
     pub fn tint_or_default(&self, cell: (u16, u16)) -> [f32; 3] {
-        self.tint_at(cell).unwrap_or(DEFAULT_TINT)
+        self.light_and_tint_at(cell).1
     }
 
     pub fn techno_tint_at(&self, cell: (u16, u16)) -> [f32; 3] {
@@ -667,12 +700,12 @@ impl CellLightGrid {
         if spawns_tiberium {
             self.tint_for_top_scalar_or_default(cell)
         } else {
-            self.tint_for_common_scalar_or_default(cell)
+            self.tint_or_default(cell)
         }
     }
 
     pub fn terrain_tile_tint_at(&self, cell: (u16, u16)) -> [f32; 3] {
-        self.tint_for_common_scalar_or_default(cell)
+        self.tint_or_default(cell)
     }
 
     /// Tint for an animation drawn on `cell`.
@@ -726,13 +759,6 @@ impl CellLightGrid {
             );
         };
         self.tint_for_light_scalar(light, extra_light_scalar(light.top_scalar, extra_light))
-    }
-
-    fn tint_for_common_scalar_or_default(&self, cell: (u16, u16)) -> [f32; 3] {
-        let Some(light) = self.cells.get(&cell) else {
-            return DEFAULT_TINT;
-        };
-        self.tint_for_light_scalar(light, light.common_scalar)
     }
 
     fn tint_for_light_scalar(&self, light: &CellLight, scalar: i32) -> [f32; 3] {
@@ -970,7 +996,7 @@ impl PointLight {
     /// Green and the retained blue do not participate in this native gate.
     /// Return whether the native write branch ran; the caller owns area
     /// publication. That branch can run even for identical parameters.
-    pub(crate) fn update_parameters(&mut self, intensity: i32, tint: [i32; 3]) -> bool {
+    pub fn update_parameters(&mut self, intensity: i32, tint: [i32; 3]) -> bool {
         if self.intensity == intensity && self.tint[0] == tint[0] && self.tint[0] == tint[2] {
             return false;
         }

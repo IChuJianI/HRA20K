@@ -347,6 +347,247 @@ fn a_miner_enters_the_players_refinery_unless_a_tank_owns_the_cursor() {
     assert_eq!(selected, [tank, miner]);
 }
 
+/// RA2's Unit building arm (game.exe `0x00703E7B..0x00703EC5`) asks CAN_LOAD
+/// whatever the base action. An armed Grizzly's base action over an ally's
+/// Service Depot is 0 (Techno's tail refuses another House's object to an
+/// armed player's object), so YR's arm, which runs only for Select
+/// (`0x00740134`), never asks, and the tank cannot enter. RA2's asks, and
+/// the tank is sent in, Alt or not: Alt's Move comes from Techno's
+/// What_Action (game.exe `0x006CC8CC..0x006CC8FA`), before the arm. In YR
+/// Alt stays a force-move. An ally's power plant admits no one in either
+/// mode.
+#[test]
+fn ra2_sends_an_armed_tank_into_an_allys_service_depot() {
+    let Some((retail, registry)) = retail() else {
+        return;
+    };
+    for ra2 in [false, true] {
+        let mut rules = retail.rules.clone();
+        rules.set_ra2_for_test(ra2);
+        let rules = &rules;
+        let (sim, depot, tank, _) = scene_with(rules, "GADEPT", "Russians");
+        assert_eq!(
+            entry_action(
+                &sim,
+                rules,
+                tank,
+                depot,
+                OrderModifier::Normal,
+                false,
+                Some(&registry)
+            ),
+            ra2.then_some(crate::sim::world::EntryClickAction::Enter),
+            "ra2 {ra2}"
+        );
+        assert_eq!(
+            cursor(&sim, rules, &registry, tank, depot) == Some(CursorId::Enter),
+            ra2,
+            "ra2 {ra2}"
+        );
+        assert_eq!(
+            chord_cursor(
+                &sim,
+                rules,
+                &registry,
+                tank,
+                depot,
+                OrderModifier::ForceMove,
+                true,
+            ),
+            Some(if ra2 { CursorId::Enter } else { CursorId::Move }),
+            "Alt, ra2 {ra2}"
+        );
+        for (modifier, alt) in [
+            (OrderModifier::Normal, false),
+            (OrderModifier::ForceMove, true),
+        ] {
+            let mut selected = vec![tank];
+            let orders = entry_orders(
+                &sim,
+                rules,
+                &selected.clone(),
+                &mut selected,
+                &hover(depot),
+                modifier,
+                alt,
+                Some(&registry),
+            );
+            if ra2 {
+                assert_eq!(orders, Some(vec![enter(tank, depot)]), "alt {alt}");
+                assert!(selected.is_empty(), "alt {alt}");
+            } else {
+                assert_eq!(orders, None, "alt {alt}");
+                assert_eq!(selected, [tank], "alt {alt}");
+            }
+        }
+
+        let (sim, power, tank, _) = scene_with(rules, "GAPOWR", "Russians");
+        assert_eq!(
+            entry_action(
+                &sim,
+                rules,
+                tank,
+                power,
+                OrderModifier::Normal,
+                false,
+                Some(&registry)
+            ),
+            None,
+            "ra2 {ra2}"
+        );
+    }
+}
+
+/// Alt over the player's own Service Depot: Techno's What_Action answers
+/// Move first (game.exe `0x006CC8CC..0x006CC8FA`), and RA2's Unit arm
+/// (`0x00703E7B..0x00703EC5`) still asks the depot's CAN_LOAD and answers
+/// Enter, so the tank is sent in. YR's arm runs only for Select
+/// (`0x00740134`), so there Alt stays a force-move.
+#[test]
+fn ra2_alt_sends_a_tank_into_its_own_service_depot() {
+    let Some((retail, registry)) = retail() else {
+        return;
+    };
+    for ra2 in [false, true] {
+        let mut rules = retail.rules.clone();
+        rules.set_ra2_for_test(ra2);
+        let rules = &rules;
+        let (sim, depot, tank, _) = scene_with(rules, "GADEPT", "Americans");
+        assert_eq!(
+            chord_cursor(
+                &sim,
+                rules,
+                &registry,
+                tank,
+                depot,
+                OrderModifier::ForceMove,
+                true,
+            ),
+            Some(if ra2 { CursorId::Enter } else { CursorId::Move }),
+            "ra2 {ra2}"
+        );
+        let mut selected = vec![tank];
+        let orders = entry_orders(
+            &sim,
+            rules,
+            &selected.clone(),
+            &mut selected,
+            &hover(depot),
+            OrderModifier::ForceMove,
+            true,
+            Some(&registry),
+        );
+        if ra2 {
+            assert_eq!(orders, Some(vec![enter(tank, depot)]));
+            assert!(selected.is_empty());
+        } else {
+            assert_eq!(orders, None);
+            assert_eq!(selected, [tank]);
+        }
+    }
+}
+
+/// YR's Fly NoEnter (`0x0074018D..0x0074019C`) answers only for base action
+/// Select, a plain click over the player's own depot. A plain click over an
+/// ally's depot has base action 0, and Alt's is Move over either depot:
+/// those stand in both modes rather than ordering nothing. game.exe's arm
+/// never answers NoEnter and sends the hawk in wherever the depot admits
+/// it; RA2 mode keeps YR's answers here, the residual on
+/// `entry_click_action_with` that this test pins.
+#[test]
+fn a_night_hawk_keeps_its_base_action_over_an_allys_depot() {
+    let Some((retail, registry)) = retail() else {
+        return;
+    };
+    for ra2 in [false, true] {
+        let mut rules = retail.rules.clone();
+        rules.set_ra2_for_test(ra2);
+        let rules = &rules;
+        for (house, expected) in [
+            (
+                "Americans",
+                Some(crate::sim::world::EntryClickAction::NoEnter),
+            ),
+            ("Russians", None),
+        ] {
+            let (mut sim, depot, _, _) = scene_with(rules, "GADEPT", house);
+            let hawk = sim
+                .spawn_object("SHAD", "Americans", 13, 13, 0, rules)
+                .expect("night hawk");
+            assert_eq!(
+                entry_action(
+                    &sim,
+                    rules,
+                    hawk,
+                    depot,
+                    OrderModifier::Normal,
+                    false,
+                    Some(&registry)
+                ),
+                expected,
+                "{house}'s depot, ra2 {ra2}"
+            );
+            assert_eq!(
+                entry_action(
+                    &sim,
+                    rules,
+                    hawk,
+                    depot,
+                    OrderModifier::ForceMove,
+                    true,
+                    Some(&registry)
+                ),
+                None,
+                "Alt over {house}'s depot, ra2 {ra2}"
+            );
+        }
+    }
+}
+
+/// The tank RA2 mode sends into an ally's Service Depot docks there and is
+/// repaired at its own House's expense: the depot's CAN_LOAD and docking
+/// admit an allied Unit as they admit the depot owner's.
+#[test]
+#[ignore = "slow; CI runs it"]
+fn ra2_an_allys_service_depot_repairs_the_players_tank() {
+    let Some((retail, _)) = retail() else {
+        return;
+    };
+    let mut rules = retail.rules.clone();
+    rules.set_ra2_for_test(true);
+    let rules = &rules;
+    let (mut sim, depot, tank, _) = scene_with(rules, "GADEPT", "Russians");
+    // The player keeps a building too, so neither House is defeated.
+    sim.spawn_object("GAPOWR", "Americans", 3, 8, 0, rules)
+        .expect("american power plant");
+    let americans = sim.interner().get("Americans").unwrap();
+    sim.houses_mut_for_test()
+        .get_mut(&americans)
+        .unwrap()
+        .economy_mut_for_test()
+        .set_credits_for_test(5_000);
+    let damaged = sim.entities().health(tank).unwrap().current() / 2;
+    sim.entities_mut_for_test()
+        .health_mut_for_test(tank)
+        .unwrap()
+        .set_for_test(damaged);
+    assert!(sim.apply_command("Americans", &enter(tank, depot), Some(rules)));
+    for _ in 0..900 {
+        sim.advance_tick(&[], Some(rules), None, None, 67);
+        if sim.entities().health(tank).unwrap().current() > damaged {
+            break;
+        }
+    }
+    assert!(
+        sim.entities().health(tank).unwrap().current() > damaged,
+        "the ally's depot repairs the tank"
+    );
+    assert!(
+        sim.houses()[&americans].economy().credits() < 5_000,
+        "the tank's House pays for the repair"
+    );
+}
+
 /// The player's `carrier` beside the Grizzly and GI of [`scene_with`].
 fn carrier_scene(rules: &RuleSet, carrier: &str) -> (Simulation, u64, u64, u64) {
     let (mut sim, _, tank, gi) = scene_with(rules, "GAPOWR", "Americans");
@@ -363,6 +604,122 @@ fn unit_hover(carrier: u64) -> HoverTargetKindWithId {
     }
 }
 
+/// The player's Americans, a `PlayerControl=` Russians House and the
+/// Confederation, allied with the Russians alone, in a campaign; a `kind`
+/// carrier of the Confederation, a Russian conscript and an American GI.
+fn ally_carrier_scene(rules: &RuleSet, kind: &str) -> (Simulation, u64, u64, u64) {
+    let mut sim = arena(rules);
+    sim.session_mut_for_test()
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Campaign);
+    let ally = sim.intern("Confederation");
+    sim.houses_mut_for_test()
+        .register(HouseState::new(ally, 1, None, false, 0, 10));
+    let russians = sim.intern("Russians");
+    sim.houses_mut_for_test()
+        .get_mut(&russians)
+        .unwrap()
+        .set_player_control_for_test(true);
+    for (from, to) in [("RUSSIANS", "CONFEDERATION"), ("CONFEDERATION", "RUSSIANS")] {
+        sim.house_alliances_mut_for_test()
+            .entry(from.into())
+            .or_default()
+            .insert(to.into());
+    }
+    let carrier = sim
+        .spawn_object(kind, "Confederation", 20, 16, 0, rules)
+        .unwrap_or_else(|| panic!("{kind}"));
+    let conscript = sim
+        .spawn_object("E2", "Russians", 13, 19, 0, rules)
+        .expect("conscript");
+    let gi = sim
+        .spawn_object("E1", "Americans", 13, 13, 0, rules)
+        .expect("gi");
+    (sim, carrier, conscript, gi)
+}
+
+/// Over `hover`, the cursor of `actor` and the orders a click by `actor`
+/// alone sends.
+fn lone_entry(
+    sim: &Simulation,
+    rules: &RuleSet,
+    registry: &crate::rules::overlay_types::OverlayTypeRegistry,
+    actor: u64,
+    hover: &HoverTargetKindWithId,
+) -> (Option<CursorId>, Option<Vec<Command>>) {
+    let cursor = cursor_id_for_feedback(capability_cursor_for_hover(
+        sim,
+        &[actor],
+        Some(actor),
+        hover,
+        Some(rules),
+        Some(registry),
+        OrderModifier::Normal,
+        false,
+        false,
+        &mut Default::default(),
+    ));
+    let mut selected = vec![actor];
+    let orders = entry_orders(
+        sim,
+        rules,
+        &[actor],
+        &mut selected,
+        hover,
+        OrderModifier::Normal,
+        false,
+        Some(registry),
+    );
+    (cursor, orders)
+}
+
+/// A campaign can give the player a `PlayerControl=` House allied with a
+/// House the player is not (Operation Kutuzov's Soviet 03 sends its Psychic
+/// Agent into a lab that way). The pick calls the ally's Bio Reactor an
+/// enemy structure, but the Infantry passenger row asks the actor's own
+/// House (`0x004F9A90` in `0x0051ED10..0x0051EE36`) and CAN_LOAD the
+/// reactor's (`0x0043C2D0` case 0xF): its conscript enters, the player's
+/// own GI does not.
+#[test]
+fn a_player_control_houses_conscript_enters_its_allys_bio_reactor() {
+    let Some((retail, registry)) = retail() else {
+        return;
+    };
+    let rules = &retail.rules;
+    let (sim, reactor, conscript, gi) = ally_carrier_scene(rules, "YAPOWR");
+    let hover = HoverTargetKindWithId {
+        stable_id: reactor,
+        kind: HoverTargetKind::EnemyStructure,
+    };
+    assert_eq!(
+        lone_entry(&sim, rules, &registry, conscript, &hover),
+        (Some(CursorId::Enter), Some(vec![enter(conscript, reactor)]))
+    );
+    let (cursor, orders) = lone_entry(&sim, rules, &registry, gi, &hover);
+    assert_ne!(cursor, Some(CursorId::Enter));
+    assert_eq!(orders, None);
+}
+
+/// The same over the ally's IFV, which the pick calls an enemy unit.
+#[test]
+fn a_player_control_houses_conscript_boards_its_allys_ifv() {
+    let Some((retail, registry)) = retail() else {
+        return;
+    };
+    let rules = &retail.rules;
+    let (sim, ifv, conscript, gi) = ally_carrier_scene(rules, "FV");
+    let hover = HoverTargetKindWithId {
+        stable_id: ifv,
+        kind: HoverTargetKind::EnemyUnit,
+    };
+    assert_eq!(
+        lone_entry(&sim, rules, &registry, conscript, &hover),
+        (Some(CursorId::Enter), Some(vec![enter(conscript, ifv)]))
+    );
+    let (cursor, orders) = lone_entry(&sim, rules, &registry, gi, &hover);
+    assert_ne!(cursor, Some(CursorId::Enter));
+    assert_eq!(orders, None);
+}
+
 /// A GI selected with the player's IFV, clicking the IFV. The IFV owns the
 /// cursor (distance 0); its rung skips itself (`0x00740312`) and its 0 over
 /// the selected IFV becomes NoMove (`0x007403EB`), an order, so the release
@@ -375,11 +732,7 @@ fn a_gi_selected_with_the_ifv_boards_it_when_the_ifv_is_clicked() {
     let rules = &retail.rules;
     let (mut sim, ifv, _, gi) = carrier_scene(rules, "FV");
     for id in [gi, ifv] {
-        sim.entity_mut_for_test(id)
-            .unwrap()
-            .seldom
-            .selection
-            .set_selected_for_test(true);
+        sim.entities_mut_for_test().set_selected_for_test(id, true);
     }
     assert_eq!(cursor_owner(&sim, rules, &[gi, ifv], ifv), Some(ifv));
     assert_eq!(
@@ -504,5 +857,184 @@ fn a_loaded_carryall_offers_unload() {
         Some(Command::UnloadPassengers {
             transport_id: carryall
         })
+    );
+}
+
+#[test]
+fn force_fire_preserves_unarmed_entry_and_tote_while_deployed_alt_preserves_service_no_enter() {
+    use crate::rules::ini_parser::IniFile;
+    use crate::sim::world::EntryClickAction;
+
+    let ini = crate::sim::arena_fixture::clear_ground_ini(
+        "[Countries]\n0=Americans\n1=Russians\n\
+         [InfantryTypes]\n0=GI\n1=ENGI\n\
+         [VehicleTypes]\n0=MCV\n1=FV\n\
+         [AircraftTypes]\n0=CARRY\n\
+         [BuildingTypes]\n0=DEPOT\n1=GRIND\n2=HOSP\n3=ARMR\n\
+         [Warheads]\n0=BulletWH\n\
+         [BulletWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         [Rifle]\nDamage=10\nROF=10\nRange=5\nWarhead=BulletWH\n\
+         [GI]\nStrength=100\nSpeed=4\nPrimary=Rifle\nDeployer=yes\nSize=1\n\
+         [ENGI]\nStrength=100\nSpeed=4\nSize=1\n\
+         [MCV]\nStrength=600\nSpeed=4\nSize=3\n\
+         [FV]\nStrength=200\nSpeed=8\nPassengers=5\nSizeLimit=5\n\
+         [CARRY]\nCarryall=yes\nLandable=yes\nStrength=75\n\
+         Locomotor={4A582746-9839-11d1-B709-00A024DDAFD1}\n\
+         [DEPOT]\nStrength=500\nUnitRepair=yes\nNumberOfDocks=1\n\
+         [GRIND]\nStrength=500\nGrinding=yes\n\
+         [HOSP]\nStrength=500\nHospital=yes\nAmmo=4\n\
+         [ARMR]\nStrength=500\nArmory=yes\nAmmo=4\n",
+    );
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &ini,
+        &IniFile::from_str(
+            "[DEPOT]\nFoundation=2x2\n[GRIND]\nFoundation=2x2\n\
+             [HOSP]\nFoundation=2x2\n[ARMR]\nFoundation=2x2\n",
+        ),
+    )
+    .unwrap();
+    let mut sim = arena(&rules);
+
+    let gi = sim.spawn_object("GI", "Americans", 10, 10, 0, &rules).unwrap();
+    let engi = sim.spawn_object("ENGI", "Americans", 10, 12, 0, &rules).unwrap();
+    let mcv = sim.spawn_object("MCV", "Americans", 10, 14, 0, &rules).unwrap();
+    let fv = sim.spawn_object("FV", "Americans", 12, 12, 0, &rules).unwrap();
+    let carry = sim.spawn_object("CARRY", "Americans", 10, 16, 0, &rules).unwrap();
+    let depot = sim.spawn_object("DEPOT", "Americans", 16, 10, 0, &rules).unwrap();
+    let grind = sim.spawn_object("GRIND", "Americans", 16, 14, 0, &rules).unwrap();
+    let hosp = sim.spawn_object("HOSP", "Americans", 20, 10, 0, &rules).unwrap();
+    let armr = sim.spawn_object("ARMR", "Americans", 20, 14, 0, &rules).unwrap();
+
+    // Unarmed unit + Ctrl still enters Service Depot, Grinder, and friendly Transport.
+    assert_eq!(
+        entry_action(&sim, &rules, mcv, depot, OrderModifier::ForceFire, false, None),
+        Some(EntryClickAction::Enter),
+        "unarmed unit under Ctrl must still enter friendly Service Depot"
+    );
+    assert_eq!(
+        entry_action(&sim, &rules, mcv, grind, OrderModifier::ForceFire, false, None),
+        Some(EntryClickAction::Grind),
+        "unarmed unit under Ctrl must still enter friendly Grinder"
+    );
+    assert_eq!(
+        entry_action(&sim, &rules, mcv, fv, OrderModifier::ForceFire, false, None),
+        Some(EntryClickAction::Enter),
+        "unarmed unit under Ctrl must still enter friendly Transport"
+    );
+
+    // Unarmed infantry + Ctrl still enters Transport and Grinder, skips Hospital, enters Armory.
+    assert_eq!(
+        entry_action(&sim, &rules, engi, fv, OrderModifier::ForceFire, false, None),
+        Some(EntryClickAction::Enter),
+        "unarmed infantry under Ctrl must still enter friendly Transport"
+    );
+    assert_eq!(
+        entry_action(&sim, &rules, engi, grind, OrderModifier::ForceFire, false, None),
+        Some(EntryClickAction::Grind),
+        "unarmed infantry under Ctrl must still enter friendly Grinder"
+    );
+    sim.entities_mut_for_test()
+        .health_mut_for_test(engi)
+        .unwrap()
+        .set_for_test(50);
+    assert_eq!(
+        entry_action(&sim, &rules, engi, hosp, OrderModifier::ForceFire, false, None),
+        None,
+        "Ctrl suppresses Hospital entry even for unarmed infantry"
+    );
+    assert_eq!(
+        entry_action(&sim, &rules, engi, armr, OrderModifier::ForceFire, false, None),
+        Some(EntryClickAction::Enter),
+        "unarmed infantry under Ctrl still enters Armory"
+    );
+
+    // Armed infantry + Ctrl suppresses Transport, Grinder, and Hospital, but still enters Armory.
+    sim.entities_mut_for_test()
+        .health_mut_for_test(gi)
+        .unwrap()
+        .set_for_test(50);
+    assert_eq!(
+        entry_action(&sim, &rules, gi, fv, OrderModifier::ForceFire, false, None),
+        None,
+        "armed infantry under Ctrl force-fires instead of entering Transport"
+    );
+    assert_eq!(
+        entry_action(&sim, &rules, gi, grind, OrderModifier::ForceFire, false, None),
+        None,
+        "armed infantry under Ctrl force-fires instead of entering Grinder"
+    );
+    assert_eq!(
+        entry_action(&sim, &rules, gi, hosp, OrderModifier::ForceFire, false, None),
+        None,
+        "armed infantry under Ctrl force-fires instead of entering Hospital"
+    );
+    assert_eq!(
+        entry_action(&sim, &rules, gi, armr, OrderModifier::ForceFire, false, None),
+        Some(EntryClickAction::Enter),
+        "armed non-elite infantry under Ctrl still enters Armory"
+    );
+    let mut selected = vec![gi];
+    let armr_hover = HoverTargetKindWithId {
+        stable_id: armr,
+        kind: HoverTargetKind::FriendlyStructure,
+    };
+    assert_eq!(
+        entry_orders(
+            &sim,
+            &rules,
+            &[gi],
+            &mut selected,
+            &armr_hover,
+            OrderModifier::ForceFire,
+            false,
+            None,
+        ),
+        Some(vec![enter(gi, armr)]),
+        "entry_orders must dispatch Enter for Armory even under Ctrl"
+    );
+
+    // Unarmed Carryall + Ctrl still gets Tote over a friendly vehicle.
+    assert_eq!(
+        entry_action(&sim, &rules, carry, mcv, OrderModifier::ForceFire, false, None),
+        Some(EntryClickAction::Tote),
+        "unarmed Carryall under Ctrl must still Tote friendly vehicle"
+    );
+
+    // Deployed Deployer infantry + Alt keeps NoEnter on full-HP Hospital and Elite Armory,
+    // while falling through to None (NoMove) on damaged Hospital, non-elite Armory, and Transport.
+    sim.entity_mut_for_test(gi).unwrap().mission_leaf =
+        crate::sim::mission::leaf::MissionLeafState::infantry_raw_for_test(0, 28);
+    assert_eq!(
+        entry_action(&sim, &rules, gi, fv, OrderModifier::ForceMove, true, None),
+        None,
+        "deployed Deployer + Alt over Transport must fall through to NoMove"
+    );
+    assert_eq!(
+        entry_action(&sim, &rules, gi, hosp, OrderModifier::ForceMove, true, None),
+        None,
+        "deployed damaged Deployer + Alt over Hospital must fall through to NoMove"
+    );
+    assert_eq!(
+        entry_action(&sim, &rules, gi, armr, OrderModifier::ForceMove, true, None),
+        None,
+        "deployed non-elite Deployer + Alt over Armory must fall through to NoMove"
+    );
+    sim.entities_mut_for_test()
+        .health_mut_for_test(gi)
+        .unwrap()
+        .set_for_test(100);
+    assert_eq!(
+        entry_action(&sim, &rules, gi, hosp, OrderModifier::ForceMove, true, None),
+        Some(EntryClickAction::NoEnter),
+        "deployed full-health Deployer + Alt over Hospital must still answer NoEnter"
+    );
+    sim.entity_mut_for_test(gi)
+        .unwrap()
+        .veterancy
+        .set_rank_for_test(crate::sim::combat::veterancy::RANK_ELITE_U16);
+    assert_eq!(
+        entry_action(&sim, &rules, gi, armr, OrderModifier::ForceMove, true, None),
+        Some(EntryClickAction::NoEnter),
+        "deployed elite Deployer + Alt over Armory must still answer NoEnter"
     );
 }

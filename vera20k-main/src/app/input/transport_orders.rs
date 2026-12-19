@@ -10,13 +10,53 @@ use crate::rules::object_type::ObjectType;
 use crate::sim::command::Command;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::InternedId;
+use crate::sim::world::ControlProjection;
+
+/// A campaign can assign the player several houses through PlayerControl.
+/// A civilian building takes its first occupant's house when garrisoned.
+pub(super) fn controlled_garrison(
+    control: &ControlProjection<'_>,
+    entity: &GameEntity,
+) -> bool {
+    entity.category() == EntityCategory::Structure
+        && !entity.passenger_role().occupants().is_empty()
+        && control.can_order(entity.owner())
+}
+
+/// A mobile/field unit the player commands through a second campaign
+/// `PlayerControl` house. `0x007000D3` asks `HouseClass::IsHumanPlayer`
+/// (`0x0050B6F0`), which is `IsHuman || PlayerControl` in Campaign, so that
+/// house's Units, Infantry and Aircraft keep the self action; cursor/click
+/// then apply their category-specific deploy/unload rules (including loaded
+/// transports, whose hold still gates the native Unit/Aircraft self answer).
+/// Structures keep the garrison-only rule (a Bio Reactor's absorber cargo is
+/// not an evacuation).
+pub(super) fn controlled_field_unit(control: &ControlProjection<'_>, entity: &GameEntity) -> bool {
+    matches!(
+        entity.category(),
+        EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
+    ) && control.can_order(entity.owner())
+}
+
+/// Absorber cargo keeps the literal owner comparison. Occupied garrisons,
+/// loaded mobile transports and other field units can additionally be
+/// ordered through campaign control, matching the `IsHumanPlayer` predicate.
+pub(super) fn can_order_self(
+    control: &ControlProjection<'_>,
+    entity: &GameEntity,
+    player: InternedId,
+) -> bool {
+    control.can_order_from(entity.owner(), player)
+        || controlled_garrison(control, entity)
+        || controlled_field_unit(control, entity)
+}
 
 /// Resolve self-click/cursor unload and the aircraft deploy key.
 /// Unit transport D is handled by dispatch's separate Event9 route.
 /// Structures unload their actual occupants or an InfantryAbsorb Cargo;
 /// mobile transports retain their passenger-count gate.
 /// The same projection authorizes the transport for the cursor and the key.
-pub(crate) fn unload_command(
+pub fn unload_command(
     sim: &crate::sim::world::Simulation,
     entity: &GameEntity,
     obj: Option<&ObjectType>,
@@ -27,13 +67,13 @@ pub(crate) fn unload_command(
 
 pub(super) fn unload_command_with(
     sim: &crate::sim::world::Simulation,
-    control: &crate::sim::world::ControlProjection<'_>,
+    control: &ControlProjection<'_>,
     entity: &GameEntity,
     obj: Option<&ObjectType>,
     local_owner: Option<InternedId>,
 ) -> Option<Command> {
     let can_order = match local_owner {
-        Some(owner) => control.can_order_from(entity.owner(), owner),
+        Some(owner) => can_order_self(control, entity, owner),
         None if sim.session().has_custom_control_grants() => control.can_order(entity.owner()),
         None => true,
     };

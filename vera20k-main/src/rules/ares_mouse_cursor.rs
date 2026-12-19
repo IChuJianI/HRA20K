@@ -241,6 +241,16 @@ pub struct MouseCursors {
     entries: Vec<CursorTypeEntry>,
 }
 
+fn hotspot(token: &str, near: &str, centre: &str, far: &str) -> Option<i32> {
+    [
+        (near, HOTSPOT_NEAR),
+        (centre, HOTSPOT_CENTRE),
+        (far, HOTSPOT_FAR),
+    ]
+    .into_iter()
+    .find_map(|(name, value)| token.trim().eq_ignore_ascii_case(name).then_some(value))
+}
+
 impl Default for MouseCursors {
     fn default() -> Self {
         let mut cursors = Self {
@@ -282,7 +292,7 @@ impl MouseCursors {
         }
     }
 
-    fn find_or_allocate(&mut self, name: &str) -> usize {
+    pub fn find_or_allocate(&mut self, name: &str) -> usize {
         if let Some(index) = self.position(name) {
             return index;
         }
@@ -291,6 +301,9 @@ impl MouseCursors {
     }
 
     fn position(&self, name: &str) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
         self.entries
             .iter()
             .position(|entry| entry.name.eq_ignore_ascii_case(name))
@@ -329,13 +342,16 @@ impl MouseCursors {
     /// MiniFrame, MiniCount (`Parser<int>::TryParse @ 10076A90`) and the
     /// hotspots (`left`/`center`/`right` @ 10076BC0, `top`/`middle`/`bottom`
     /// @ 10076C40); a token that does not parse keeps its field.
-    pub(crate) fn read_pass(&mut self, pass: &IniFile) {
+    pub fn read_pass(&mut self, pass: &IniFile) {
         let _ares = crate::rules::ares_switch::ares_reads();
         let section = pass.section_or_empty("MouseCursors");
         for name in section.keys() {
             self.find_or_allocate(name);
         }
         for index in 0..self.entries.len() {
+            if self.entries[index].name.is_empty() {
+                continue;
+            }
             let Some(value) = section.read_name(&self.entries[index].name, 0x800) else {
                 continue;
             };
@@ -359,15 +375,6 @@ impl MouseCursors {
                     *field = value;
                 }
             }
-            let hotspot = |token: &str, near: &str, centre: &str, far: &str| {
-                [
-                    (near, HOTSPOT_NEAR),
-                    (centre, HOTSPOT_CENTRE),
-                    (far, HOTSPOT_FAR),
-                ]
-                .into_iter()
-                .find_map(|(name, value)| token.eq_ignore_ascii_case(name).then_some(value))
-            };
             if let Some(value) = tokens
                 .next()
                 .and_then(|token| hotspot(token, "left", "center", "right"))
@@ -386,7 +393,7 @@ impl MouseCursors {
     /// `detail::read<MouseCursorType> @ 1000FB50`: a nonempty value naming an
     /// entry stores its index, `none`/`<none>` (`IsBlank`) stores -1, and
     /// anything else, like an absent key, keeps `current`.
-    pub(crate) fn read(&self, section: &IniSection, key: &str, current: i32) -> i32 {
+    pub fn read(&self, section: &IniSection, key: &str, current: i32) -> i32 {
         let _ares = crate::rules::ares_switch::ares_reads();
         section.read_ares_mouse_cursor(key, current, |name| self.find(name))
     }
@@ -458,7 +465,7 @@ impl Default for WeaponCursors {
 }
 
 impl WeaponCursors {
-    pub(crate) fn read_pass(&mut self, section: &IniSection, cursors: &MouseCursors) {
+    pub fn read_pass(&mut self, section: &IniSection, cursors: &MouseCursors) {
         let _ares = crate::rules::ares_switch::ares_reads();
         self.attack = cursors.read(section, "Cursor.Attack", self.attack);
         self.attack_out_of_range =
@@ -521,13 +528,10 @@ impl SuperWeaponCursors {
             self.cursor = cursor;
         }
     }
-
-    pub(crate) fn read_pass(&mut self, section: &IniSection, cursors: &MouseCursors) {
-        let _ares = crate::rules::ares_switch::ares_reads();
-        self.cursor = cursors.read(section, "Cursor", self.cursor);
-        self.no_cursor = cursors.read(section, "NoCursor", self.no_cursor);
-    }
 }
+
+#[path = "ares_mouse_cursor_legacy.rs"]
+mod legacy;
 
 #[cfg(all(test, tests_rules_a_n))]
 mod tests {

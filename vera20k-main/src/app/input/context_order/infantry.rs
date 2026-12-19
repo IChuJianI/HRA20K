@@ -83,7 +83,11 @@ pub(super) fn infantry_attack_action_with(
         rules,
         actor,
         object,
-        &combat_weapon::attacker_facts(actor, object),
+        &combat_weapon::attacker_facts(
+            actor,
+            sim.entities().mission(actor_id).unwrap_or_default(),
+            object,
+        ),
         Some(&TargetKind::Entity(target_id)),
         sim.entities(),
         sim.terrain_objects(),
@@ -190,10 +194,11 @@ pub(super) fn infantry_c4_action_with(
     }
     let actor = sim.entities().get(actor_id)?;
     let target = sim.entities().get(hover.stable_id)?;
+    let actor_obj = sim.interner().object_type(actor.type_ref(), rules)?;
     if actor.category() != EntityCategory::Infantry
         || target.category() != EntityCategory::Structure
         || !control.can_order(actor.owner())
-        || !sim.interner().object_type(actor.type_ref(), rules)?.c4
+        || !crate::sim::combat::veterancy::holds_c4(actor.veterancy.rank_kind(), actor_obj)
     {
         return None;
     }
@@ -485,8 +490,8 @@ pub(in crate::app::input) fn ares_ivan_grinds(
 /// (`0x0051EB24..0x0051EB7E`): a player's Crazy Ivan (`Ivan=`, `+0xEAE`)
 /// whose action is Attack answers NoIvanBomb over an object that carries a
 /// bomb (`+0x38`) or is not `Bombable=` (`+0x22E`), else IvanBomb.
-pub(crate) fn ivan_bomb_refused(
-    target: &crate::sim::game_entity::GameEntity,
+pub fn ivan_bomb_refused(
+    _target: &crate::sim::game_entity::GameEntity,
     target_obj: Option<&crate::rules::object_type::ObjectType>,
     bombed: bool,
 ) -> bool {
@@ -498,7 +503,7 @@ pub(crate) fn ivan_bomb_refused(
 /// null target for anything that is not a Techno (AbstractFlags bit 1,
 /// `0x0046934D..0x00469361`), so only its type's `Bombable=` refuses it.
 /// The Ivan still answers IvanBomb, and his shot at a tree plants nothing.
-pub(crate) fn ivan_bomb_object_refused(
+pub fn ivan_bomb_object_refused(
     sim: &crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
     target_id: u64,

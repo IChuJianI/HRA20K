@@ -50,13 +50,12 @@ fn curtained(row: &Value) -> GameEntity {
     };
     let mut entity =
         GameEntity::test_default_of_category(1, "GAPOWR", "Americans", 10, 10, category);
-    entity.flashing.start(int(&row["flash"]));
-    entity.invulnerability = Some(InvulnerabilityState::with_tint(
+    entity.set_invulnerability(Some(InvulnerabilityState::with_tint(
         timer(&row["curtain"]),
         InvulnKind::ForceShield,
         u8::try_from(int(&row["stage"])).unwrap(),
         timer(&row["tint"]),
-    ));
+    )));
     if !row["airstrike"].is_null() {
         entity.seldom.airstrike.set_test_link(Some(99));
     }
@@ -81,7 +80,10 @@ fn shielded(row: &Value) -> GameEntity {
     } else {
         InvulnKind::IronCurtain
     };
-    entity.invulnerability = Some(InvulnerabilityState::new(timer(&row["curtain"]), kind));
+    entity.set_invulnerability(Some(InvulnerabilityState::new(
+        timer(&row["curtain"]),
+        kind,
+    )));
     if !row["airstrike"].is_null() {
         entity.seldom.airstrike.set_test_link(Some(99));
     }
@@ -123,7 +125,8 @@ fn building_voxel_shield_intensity_precedes_the_curtain_without_changing_shp() {
     let original = row(1000);
     let with_custom = row(1500);
     let custom = int(&with_custom["intensity"]) - int(&original["intensity"]);
-    let building = ObjectRecord::of_test(&curtained(original));
+    let building = ObjectRecord::of_test(&curtained(original))
+        .with_flashing_frames_for_test(int(&original["flash"]));
     let draw = |kind| {
         techno_effect_light_at(
             &building,
@@ -156,7 +159,8 @@ fn assert_curtain_arm_matches(section: &str) {
         sim.session_mut_for_test()
             .set_binary_frame_for_test(int(&row["frame"]) as u32);
         let (tint, light) = techno_effect_light_at(
-            &ObjectRecord::of_test(&curtained(row)),
+            &ObjectRecord::of_test(&curtained(row))
+                .with_flashing_frames_for_test(int(&row["flash"])),
             TINT,
             PaletteLight::color_scheme([1000; 3], intensity),
             sim.session().binary_frame(),
@@ -240,10 +244,10 @@ fn phobos_building_colour_word_rebuilds_the_curtain_and_airstrike_parts() {
             10,
             EntityCategory::Structure,
         );
-        entity.invulnerability = Some(InvulnerabilityState::new(
+        entity.set_invulnerability(Some(InvulnerabilityState::new(
             CdTimer::from_raw(1000, 100),
             kind,
-        ));
+        )));
         if marked {
             entity.seldom.airstrike.set_test_link(Some(99));
         }
@@ -290,6 +294,66 @@ fn phobos_building_colour_word_rebuilds_the_curtain_and_airstrike_parts() {
     );
 }
 
+/// Phobos `TechnoClass_InvulnerabilityIntensity_Adjust` (`0x70E475`): the
+/// extra tint is appended after the native clamp, scaled by 1000, and is
+/// absent when the runtime switch is off.
+#[test]
+fn phobos_curtain_extra_tint_adds_the_documented_thousand_scale() {
+    let mut rules = RuleSet::from_ini(&IniFile::from_str(
+        "[AudioVisual]\nIronCurtain.ExtraTintIntensity=0.4\nForceShield.ExtraTintIntensity=-0.25\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        curtain_extra_tint(Some(&rules), Some(InvulnKind::IronCurtain)),
+        400
+    );
+    assert_eq!(
+        curtain_extra_tint(Some(&rules), Some(InvulnKind::ForceShield)),
+        -250
+    );
+    rules.set_phobos_for_test(false);
+    assert_eq!(
+        curtain_extra_tint(Some(&rules), Some(InvulnKind::IronCurtain)),
+        0,
+        "the key is inert without the runtime switch"
+    );
+}
+
+/// A spent curtain keeps its state until cleanup, but a unit/aircraft draw
+/// does not read its phase during an airstrike. The building arm does, so
+/// this test stays on the non-building path.
+#[test]
+fn phobos_curtain_extra_tint_does_not_leak_on_a_unit_airstrike() {
+    let expired = InvulnerabilityState::with_tint(
+        CdTimer::from_raw(1000, 0),
+        InvulnKind::IronCurtain,
+        10,
+        CdTimer::default(),
+    );
+    let airstrike = crate::sim::superweapon::airstrike_tint::AirstrikeTintState::default();
+    let light = |curtain: Option<&InvulnerabilityState>| {
+        let state = TintLightState {
+            building: false,
+            custom_before_effects: false,
+            flashed: false,
+            curtain,
+            curtain_extra: 400,
+            airstrike: &airstrike,
+            airstrike_active: true,
+            frame: 1050,
+            custom_intensity: 0,
+        };
+        effect_light([1.; 3], PaletteLight::color_scheme([1000; 3], 1000), state)
+            .1
+            .brightness()
+    };
+    assert_eq!(
+        light(Some(&expired)),
+        light(None),
+        "the expired curtain must not add its extra to the airstrike"
+    );
+}
+
 /// With `ColorAddUse8BitRGB=yes` Phobos runs `Drawing::RGB_To_Int`, so the
 /// `[ColorAdd]` channels are 0..=255 and the RGB565 shifts downscale them.
 #[test]
@@ -315,10 +379,10 @@ fn phobos_building_colour_word_reads_eight_bit_rgb_entries() {
             10,
             EntityCategory::Structure,
         );
-        entity.invulnerability = Some(InvulnerabilityState::new(
+        entity.set_invulnerability(Some(InvulnerabilityState::new(
             CdTimer::from_raw(1000, 100),
             kind,
-        ));
+        )));
         assert_eq!(
             shp_colour_word(
                 &ObjectRecord::of_test_in(&entity, None, &rules),
@@ -353,10 +417,10 @@ fn phobos_building_colour_word_keeps_stock_for_an_absent_eight_bit_key() {
         10,
         EntityCategory::Structure,
     );
-    entity.invulnerability = Some(InvulnerabilityState::new(
+    entity.set_invulnerability(Some(InvulnerabilityState::new(
         CdTimer::from_raw(1000, 100),
         InvulnKind::IronCurtain,
-    ));
+    )));
     assert_eq!(
         shp_colour_word(&ObjectRecord::of_test(&entity), &sim, &stock, || false),
         0
@@ -385,11 +449,11 @@ fn phobos_non_building_shp_colour_words_rebuild_the_curtain_and_berserk_parts() 
     let word = |category, kind, berserk, shield, marked| {
         let mut entity =
             GameEntity::test_default_of_category(1, kind, "Americans", 10, 10, category);
-        entity.berserk.set_active_for_test(berserk);
-        entity.invulnerability = Some(InvulnerabilityState::new(
+        entity.berserk_mut().set_active_for_test(berserk);
+        entity.set_invulnerability(Some(InvulnerabilityState::new(
             CdTimer::from_raw(1000, 100),
             shield,
-        ));
+        )));
         if marked {
             entity.seldom.airstrike.set_test_marker(Some(99));
         }
@@ -471,11 +535,11 @@ fn phobos_non_building_shp_colour_words_rebuild_the_curtain_and_berserk_parts() 
     let stock_word = |category, kind, shield| {
         let mut entity =
             GameEntity::test_default_of_category(1, kind, "Americans", 10, 10, category);
-        entity.berserk.set_active_for_test(true);
-        entity.invulnerability = Some(InvulnerabilityState::new(
+        entity.berserk_mut().set_active_for_test(true);
+        entity.set_invulnerability(Some(InvulnerabilityState::new(
             CdTimer::from_raw(1000, 100),
             shield,
-        ));
+        )));
         shp_colour_word(
             &ObjectRecord::of_test_in(&entity, None, &stock),
             &sim,
@@ -513,10 +577,10 @@ fn phobos_non_building_shp_colour_words_rebuild_the_curtain_and_berserk_parts() 
         10,
         EntityCategory::Infantry,
     );
-    entity.invulnerability = Some(InvulnerabilityState::new(
+    entity.set_invulnerability(Some(InvulnerabilityState::new(
         CdTimer::from_raw(1000, 100),
         InvulnKind::IronCurtain,
-    ));
+    )));
     assert_eq!(
         shp_colour_word(
             &ObjectRecord::of_test_in(&entity, None, &eight),
@@ -551,11 +615,11 @@ fn phobos_voxel_colour_words_rebuild_unit_and_aircraft_arms() {
     let word = |category, kind, berserk, shield, marked| {
         let mut entity =
             GameEntity::test_default_of_category(1, kind, "Americans", 10, 10, category);
-        entity.berserk.set_active_for_test(berserk);
-        entity.invulnerability = Some(InvulnerabilityState::new(
+        entity.berserk_mut().set_active_for_test(berserk);
+        entity.set_invulnerability(Some(InvulnerabilityState::new(
             CdTimer::from_raw(1000, 100),
             shield,
-        ));
+        )));
         if marked {
             entity.seldom.airstrike.set_test_marker(Some(99));
         }
@@ -630,11 +694,11 @@ fn phobos_voxel_colour_words_rebuild_unit_and_aircraft_arms() {
     let stock_word = |category, kind, shield| {
         let mut entity =
             GameEntity::test_default_of_category(1, kind, "Americans", 10, 10, category);
-        entity.berserk.set_active_for_test(true);
-        entity.invulnerability = Some(InvulnerabilityState::new(
+        entity.berserk_mut().set_active_for_test(true);
+        entity.set_invulnerability(Some(InvulnerabilityState::new(
             CdTimer::from_raw(1000, 100),
             shield,
-        ));
+        )));
         let (_, light) = unit_voxel_effect_light(
             &ObjectRecord::of_test_in(&entity, None, &stock),
             [1.; 3],
@@ -747,7 +811,7 @@ fn infantry_shp_material_matches_original_gi_draws() {
             20,
             EntityCategory::Infantry,
         );
-        gi.berserk
+        gi.berserk_mut()
             .set_active_for_test(row["input"]["berserk"].as_bool().unwrap());
         let gi = ObjectRecord::of_test(&gi);
         let light = body_palette_light(&grid, (10, 20), body_extra_light(&gi, rules, &sim, None));
@@ -874,12 +938,15 @@ fn ordinary_stock_gas_refresh_and_expiry_reach_the_infantry_shp_material() {
                 assert_eq!(sim.interner().resolve(shot.weapon_id), "ChaosAttack");
                 gas_shots.push(step);
             }
-            let entity = sim.entities().get(gi).expect("gas does not kill the GI");
+            let (entity, core) = sim
+                .entities()
+                .get_with_core(gi)
+                .expect("gas does not kill the GI");
             assert_eq!(
-                entity.health.current(),
+                core.health().current(),
                 rules.object("E1").unwrap().strength
             );
-            let now = entity.berserk.is_active();
+            let now = entity.berserk().is_active();
             if now != active {
                 transitions.push((step, now));
                 active = now;
@@ -1027,19 +1094,22 @@ fn building_animation_retains_the_pre_techno_airstrike_sample() {
         EntityCategory::Structure,
     );
     let mut rng = SimRng::new(7);
-    building.airstrike_tint.start(1000, 100000);
+    let mut tint = crate::sim::superweapon::airstrike_tint::AirstrikeTintState::default();
+    tint.start(1000, 100000);
     for frame in 1000..1010 {
-        building.airstrike_tint.update_tint(frame, true, &mut rng);
+        tint.update_tint(frame, true, &mut rng);
     }
     building
         .building_art
-        .capture_tint_sample(1010, false, None, &building.airstrike_tint, true);
-    building.airstrike_tint.update_tint(1010, true, &mut rng);
+        .capture_tint_sample(1010, false, None, &tint, true);
+    tint.update_tint(1010, true, &mut rng);
     let mut sim = Simulation::new();
     sim.session_mut_for_test().set_binary_frame_for_test(1011);
     let input = PaletteLight::color_scheme([1000; 3], 500);
-    let record = ObjectRecord::of_test(&building);
-    let (_, retained) = building_anim_light(&record, TINT, input, &sim, None);
+    let mut record = ObjectRecord::of_test(&building);
+    record.details_mut_for_test().airstrike_tint = tint;
+    let grid = CellLightGrid::new();
+    let (_, retained) = building_anim_light(&record, TINT, input, &grid, &sim, None);
     let (_, body) =
         techno_effect_light_at(&record, TINT, input, 1010, true, 0, 0, TechnoDraw::Shape);
     assert_eq!(retained.brightness(), 1000);
@@ -1056,11 +1126,77 @@ fn building_animation_retains_the_pre_techno_airstrike_sample() {
     let serialized = serde_json::to_value(&building.building_art).unwrap();
     building.building_art = serde_json::from_value(serialized).unwrap();
     assert_eq!(
-        building_anim_light(&ObjectRecord::of_test(&building), TINT, input, &sim, None)
-            .1
-            .brightness(),
+        building_anim_light(
+            &ObjectRecord::of_test(&building),
+            TINT,
+            input,
+            &grid,
+            &sim,
+            None
+        )
+        .1
+        .brightness(),
         retained.brightness()
     );
+}
+
+#[test]
+fn building_slots_apply_retained_effects_to_the_full_lamp_light() {
+    let mut building = GameEntity::test_default_of_category(
+        1,
+        "GAPOWR",
+        "Americans",
+        10,
+        10,
+        EntityCategory::Structure,
+    );
+    let mut sim = Simulation::new();
+    sim.session_mut_for_test().set_binary_frame_for_test(20);
+    let cell = (10, 10);
+    let mut grid = lighting::build_cell_light_grid_from_heights(
+        [(cell, 0)],
+        &LightingConfig {
+            ambient: 0.5,
+            ground: 0.0,
+            ..Default::default()
+        },
+    );
+    let centre = 10 * 256 + 128;
+    let lamp = lighting::point_light_from_object([centre; 2], 1024, 200, [0; 3]).unwrap();
+    lighting::accumulate_point_lights(&mut grid, &[lamp]);
+    let smooth = body_palette_light_with_smooth(&grid, cell, 0, Some(15));
+    assert_eq!(smooth.brightness(), 500);
+    let slot =
+        |record: &ObjectRecord| building_anim_light(record, TINT, smooth, &grid, &sim, None).1;
+    let mut record = ObjectRecord::of_test(&building);
+    assert_eq!(slot(&record), smooth);
+    record.flashed = true;
+    assert_eq!(slot(&record), PaletteLight::color_scheme([1000; 3], 1200));
+
+    // The saved airstrike phase doubles the whole 700, even though the
+    // current building is no longer marked. No second lamp sample follows.
+    let strike = crate::sim::superweapon::airstrike_tint::AirstrikeTintState::with_tint(
+        2,
+        CdTimer::from_raw(10, 4),
+    );
+    building
+        .building_art
+        .capture_tint_sample(10, false, None, &strike, true);
+    assert_eq!(
+        slot(&ObjectRecord::of_test(&building)),
+        PaletteLight::color_scheme([1000; 3], 1400)
+    );
+
+    // An active curtain on the slot's frame has expired by the body draw.
+    let shield = InvulnerabilityState::new(CdTimer::from_raw(10, 4), InvulnKind::ForceShield);
+    building
+        .building_art
+        .capture_tint_sample(11, false, Some(&shield), &Default::default(), false);
+    assert!(!slot(&ObjectRecord::of_test(&building)).is_smooth());
+    building
+        .building_art
+        .capture_tint_sample(19, false, Some(&shield), &Default::default(), false);
+    assert_eq!(slot(&ObjectRecord::of_test(&building)), smooth);
 }
 
 /// Phobos `AnimClass_Draw_TintColor` (`0x423420`) checks
@@ -1094,11 +1230,11 @@ fn phobos_only_the_units_deploy_anim_takes_its_tint_word() {
     sim.session_mut_for_test().set_binary_frame_for_test(1050);
     let mut unit =
         GameEntity::test_default_of_category(1, "MTNK", "Americans", 10, 10, EntityCategory::Unit);
-    unit.invulnerability = Some(InvulnerabilityState::new(
+    unit.set_invulnerability(Some(InvulnerabilityState::new(
         CdTimer::from_raw(1050, 1000),
         InvulnKind::IronCurtain,
-    ));
-    unit.berserk.set_active_for_test(true);
+    )));
+    unit.berserk_mut().set_active_for_test(true);
     sim.entities_mut_for_test().insert(unit);
 
     let type_id = sim.interner_mut_for_test().intern("DEPLOY");
@@ -1122,11 +1258,13 @@ fn phobos_only_the_units_deploy_anim_takes_its_tint_word() {
         .unwrap()
         .retain_deploy_anim_for_test(anim);
     let frame = PresentationFrame::of_test(&sim, &rules);
-    let object = sim.anim(anim).unwrap();
-    let unit_record = phobos_deploying_anim_unit(object, &frame, &sim, &rules)
+    let presentation = sim.presentation_copy(sim.session().current_house(), None);
+    let object = presentation.anim(anim).unwrap();
+    let unit_record = phobos_deploying_anim_unit(object, &frame, &rules)
         .expect("the retained DeployAnim is the Unit's");
+    assert!(unit_record.has_deploy_anim());
     assert_eq!(
-        shp_colour_word(unit_record, &sim, &rules, || false),
+        shp_colour_word(unit_record, &presentation, &rules, || false),
         rules.color_add.phobos_word(1, false) | rules.color_add.phobos_word(4, false)
     );
 
@@ -1146,10 +1284,49 @@ fn phobos_only_the_units_deploy_anim_takes_its_tint_word() {
             },
         )
         .unwrap();
-    assert!(phobos_deploying_anim_unit(sim.anim(other).unwrap(), &frame, &sim, &rules).is_none());
+    // A non-Unit owner (such as Infantry) does not enter the vehicle
+    // deployment branch even if it retains a deployment animation id.
+    let infantry = GameEntity::test_default_of_category(
+        2,
+        "E1",
+        "Americans",
+        11,
+        10,
+        EntityCategory::Infantry,
+    );
+    sim.entities_mut_for_test().insert(infantry);
+    let infantry_anim = sim
+        .spawn_anim_at_world(
+            &rules,
+            AnimClassSpawnDescriptor {
+                owner: Some(2),
+                ..AnimClassSpawnDescriptor::new(type_id, 11, 10, SIM_ZERO, SIM_ZERO, 0)
+            },
+            AnimWorldCoord {
+                x: 11 * 256,
+                y: 10 * 256,
+                z: 0,
+            },
+        )
+        .unwrap();
+    sim.entities_mut_for_test()
+        .get_mut_for_test(2)
+        .unwrap()
+        .retain_deploy_anim_for_test(infantry_anim);
+
+    let frame = PresentationFrame::of_test(&sim, &rules);
+    let presentation = sim.presentation_copy(sim.session().current_house(), None);
+    assert!(
+        phobos_deploying_anim_unit(presentation.anim(other).unwrap(), &frame, &rules).is_none()
+    );
+    assert!(
+        phobos_deploying_anim_unit(presentation.anim(infantry_anim).unwrap(), &frame, &rules)
+            .is_none(),
+        "only Units enter the Phobos deployment animation branch"
+    );
     rules.set_phobos_for_test(false);
     assert!(
-        phobos_deploying_anim_unit(sim.anim(anim).unwrap(), &frame, &sim, &rules).is_none(),
+        phobos_deploying_anim_unit(presentation.anim(anim).unwrap(), &frame, &rules).is_none(),
         "stock does not enter the Phobos Unit deployment branch"
     );
 }
@@ -1340,7 +1517,7 @@ fn jumpjet_deploy_anim_intensity_uses_level_cell_and_bridge() {
     sim.entities_mut_for_test().insert(unit);
     let record = ObjectRecord::of_test_sim(&sim, &rules, 1);
     assert_eq!(record.place.flight_height, 800);
-    assert!(!record.flashing.flashed());
+    assert!(!record.flashed);
     assert!(!record.place.airstrike_tint_active);
     assert_eq!(
         sim.session()
@@ -1360,7 +1537,7 @@ fn jumpjet_deploy_anim_intensity_uses_level_cell_and_bridge() {
     // A Jumpjet's level term keeps `GetMapCoords`' physical cell even when
     // its navigation cell differs.
     let mut jumpjet_navigation_record = ObjectRecord::of_test_sim(&sim, &rules, 1);
-    jumpjet_navigation_record.scene.radar.navigation_cell_words = Some((11, 10));
+    jumpjet_navigation_record.radar.navigation_cell_words = Some((11, 10));
     let mut jumpjet_navigation_lighting = CellLightGrid::new();
     jumpjet_navigation_lighting.insert_profiled_light((10, 10), [1.0, 1.0, 1.0], 0.8);
     jumpjet_navigation_lighting.insert_profiled_light((11, 10), [1.0, 1.0, 1.0], 0.9);
@@ -1452,7 +1629,7 @@ fn jumpjet_deploy_anim_intensity_uses_level_cell_and_bridge() {
     // physical `GetCoords` cell. Keep the unit at (10,10) and move only its
     // captured navigation cell to (11,10).
     let mut navigation_record = ObjectRecord::of_test_sim(&drive_sim, &rules, 1);
-    navigation_record.scene.radar.navigation_cell_words = Some((11, 10));
+    navigation_record.radar.navigation_cell_words = Some((11, 10));
     let mut navigation_lighting = CellLightGrid::new();
     navigation_lighting.insert_profiled_light((10, 10), [1.0, 1.0, 1.0], 0.7);
     navigation_lighting.insert_profiled_light((11, 10), [1.0, 1.0, 1.0], 0.9);
@@ -1491,7 +1668,7 @@ fn jumpjet_bridge_test_matches_the_native_cell_flags() {
         cells[own_cell - 1].bridge_facts.raw_flags = west;
         let terrain = ResolvedTerrainGrid::from_cells(8, 8, cells);
         let query = NativeCellQuery::canonical(&terrain);
-        phobos_is_on_bridge(&record, &query)
+        phobos_is_on_bridge(&record, None, &query)
     };
 
     assert!(!bridge(0, 0, 0));
@@ -1507,12 +1684,12 @@ fn jumpjet_bridge_test_matches_the_native_cell_flags() {
 fn disguise_shp_light_skips_only_the_tint_stages() {
     let mut unit =
         GameEntity::test_default_of_category(1, "MTNK", "Americans", 10, 10, EntityCategory::Unit);
-    unit.invulnerability = Some(InvulnerabilityState::with_tint(
+    unit.set_invulnerability(Some(InvulnerabilityState::with_tint(
         CdTimer::from_raw(1050, 1000),
         InvulnKind::IronCurtain,
         2,
         CdTimer::default(),
-    ));
+    )));
     let mut sim = Simulation::new();
     sim.session_mut_for_test().set_binary_frame_for_test(1050);
     let input = PaletteLight::color_scheme([1000; 3], 1000);

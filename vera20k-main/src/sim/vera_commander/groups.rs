@@ -8,14 +8,13 @@
 //! fast units hunt enemy miners, refineries and small groups caught far from
 //! the enemy army and defenses (`HuntExposed=`, [`hunt`]).
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use vera20k_util::util::lookup_hash::LookupMap;
 
 use super::army::{ArmyState, Orders, force_of, unit_reaches};
 use super::model::{Force, Kind, Profiles, distance_sq, isqrt, ratio, toward};
 use super::route::Dangers;
-use super::view::{Memory, Own, Seen, View};
+use super::view::{Memory, Own, View};
 use crate::rules::vera_ai::BrainTuning;
 use crate::sim::intern::InternedId;
 use crate::sim::world::Simulation;
@@ -26,7 +25,7 @@ const GROUP_LINK: i32 = 6;
 const TRAIL_FRAMES: u32 = 120;
 const TRAIL_SAMPLES: usize = 4;
 /// Frames it keeps a group it no longer sees where it was last seen.
-const GROUP_KEEP: u32 = 900;
+pub(super) const GROUP_KEEP: u32 = 900;
 /// A group heads for a building or miner of its own within `MEET_CELLS`
 /// that it came `CLOSING_CELLS` closer to, having moved `MOVED_CELLS`; its
 /// units meet it halfway, at most `MEET_OUT` cells out from what it heads
@@ -42,37 +41,7 @@ pub(crate) const AWAY_PERCENT: i64 = 40;
 const AWAY_CELLS: i32 = 30;
 const AWAY_MARGIN: i32 = 12;
 
-/// An enemy group.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) struct EnemyGroup {
-    /// Its units, by id, in order.
-    pub members: Vec<u64>,
-    /// The middle of its units.
-    pub cell: (u16, u16),
-    /// What it is worth.
-    pub value: i64,
-    /// The last frame it was seen.
-    pub seen: u32,
-    /// Where it stood before, the oldest first, each with its frame.
-    pub trail: Vec<((u16, u16), u32)>,
-}
-
-impl EnemyGroup {
-    /// How many cells closer to `cell` it came since the oldest place on
-    /// its trail.
-    pub(crate) fn closing_on(&self, cell: (u16, u16)) -> i32 {
-        self.trail.first().map_or(0, |&(from, _)| {
-            isqrt(distance_sq(from, cell)) - isqrt(distance_sq(self.cell, cell))
-        })
-    }
-
-    /// How many cells it moved since the oldest place on its trail.
-    pub(crate) fn moved(&self) -> i32 {
-        self.trail
-            .first()
-            .map_or(0, |&(from, _)| isqrt(distance_sq(from, self.cell)))
-    }
-}
+pub(crate) use crate::sim::commander_state::{EnemyGroup, Hunt};
 
 /// The groups the enemy units it sees form now, each followed on from the
 /// group of `old` most of its units were in. A group it no longer sees
@@ -82,14 +51,13 @@ pub(crate) fn track(view: &View, profiles: &Profiles, old: &[EnemyGroup]) -> Vec
     let frame = view.frame;
     // An aircraft that reloads at an airfield strikes and flies home: it
     // goes with no group.
-    let units: Vec<&Seen> = view
+    let units: Vec<_> = view
         .seen
         .iter()
         .filter(|enemy| enemy.kind.fights())
-        .filter(|enemy| {
-            profiles
-                .get(enemy.type_id)
-                .is_some_and(|p| !p.airport_bound)
+        .filter_map(|unit| {
+            let profile = profiles.get(unit.type_id)?;
+            (!profile.airport_bound).then(|| (unit, profile.value(unit.hp)))
         })
         .collect();
     let mut root: Vec<usize> = (0..units.len()).collect();
@@ -100,105 +68,126 @@ pub(crate) fn track(view: &View, profiles: &Profiles, old: &[EnemyGroup]) -> Vec
         }
         index
     }
-    // One representative per occupied cell suffices. Any other unit on
-    // that cell has exactly the same neighbours. The ordered cell index
-    // limits each search to the six-cell circle, even on a large map.
-    let mut occupied = BTreeMap::<(u16, u16), usize>::new();
-    let reach = GROUP_LINK as u16;
-    for (index, unit) in units.iter().enumerate() {
-        let cell = unit.cell;
-        if let Some(&first) = occupied.get(&cell) {
-            root[index] = top(&mut root, first);
+    // Sweep from left to right. Only the current band and its two
+    // neighbours can contain a unit within reach. Stop each chain
+    // once the x gap exceeds the link distance.
+    let width = GROUP_LINK as usize + 1;
+    let mut points: Vec<_> = units
+        .iter()
+        .enumerate()
+        .map(|(i, (u, _))| (u.cell, i))
+        .collect();
+    points.sort_unstable();
+    let mut heads: Vec<Option<usize>> = Vec::new();
+    let mut next = vec![None; units.len()];
+    let mut previous = None;
+    for (cell, index) in points {
+        if let Some((at, first)) = previous
+            && at == cell
+        {
+            root[index] = first;
             continue;
         }
-        let (low, high) = (cell.1.saturating_sub(reach), cell.1.saturating_add(reach));
-        for x in cell.0.saturating_sub(reach)..=cell.0.saturating_add(reach) {
-            for (&neighbour, &other) in occupied.range((x, low)..=(x, high)) {
-                if distance_sq(cell, neighbour) <= GROUP_LINK * GROUP_LINK {
+        previous = Some((cell, index));
+        let band = usize::from(cell.1) / width;
+        if heads.len() <= band + 2 {
+            heads.resize(band + 3, None);
+        }
+        for &head in &heads[band..band + 3] {
+            let mut neighbour = head;
+            while let Some(other) = neighbour {
+                let at = units[other].0.cell;
+                if i32::from(cell.0 - at.0) > GROUP_LINK {
+                    break;
+                }
+                if distance_sq(cell, at) <= GROUP_LINK * GROUP_LINK {
                     let (a, b) = (top(&mut root, index), top(&mut root, other));
                     root[a.max(b)] = a.min(b);
                 }
+                neighbour = next[other];
             }
         }
-        occupied.insert(cell, index);
+        next[index] = heads[band + 1].replace(index);
     }
-    let mut clusters: BTreeMap<usize, Vec<&Seen>> = BTreeMap::new();
-    for (index, unit) in units.iter().enumerate() {
-        let first = top(&mut root, index);
-        clusters.entry(first).or_default().push(unit);
+
+    #[derive(Default)]
+    struct Cluster<'a> {
+        group: EnemyGroup,
+        x: u64,
+        y: u64,
+        last: usize,
+        count: usize,
+        best: usize,
+        previous: Option<&'a EnemyGroup>,
     }
-    let seen_now: BTreeSet<u64> = units.iter().map(|unit| unit.id).collect();
-    let mut followed = vec![false; old.len()];
-    let mut groups = Vec::new();
-    for members in clusters.values() {
-        let mut ids: Vec<u64> = members.iter().map(|enemy| enemy.id).collect();
-        ids.sort_unstable();
-        let n = members.len() as i64;
-        let cell = (
-            (members
-                .iter()
-                .map(|enemy| i64::from(enemy.cell.0))
-                .sum::<i64>()
-                / n) as u16,
-            (members
-                .iter()
-                .map(|enemy| i64::from(enemy.cell.1))
-                .sum::<i64>()
-                / n) as u16,
-        );
-        let mut force = Force::default();
-        for enemy in members {
-            if let Some(profile) = profiles.get(enemy.type_id) {
-                force.add(enemy.type_id, profile, enemy.hp);
+    // Roots are the first sightings in each group. Accumulate in
+    // that order, independently of the sweep order and hash layout.
+    let mut clusters = Vec::new();
+    let mut row = vec![0; units.len()];
+    let mut membership = LookupMap::default();
+    membership.reserve(units.len());
+    for (i, (unit, value)) in units.into_iter().enumerate() {
+        let first = top(&mut root, i);
+        if first == i {
+            row[first] = clusters.len();
+            clusters.push(Cluster::default());
+        }
+        let at = row[first];
+        let cluster = &mut clusters[at];
+        cluster.group.members.push(unit.id);
+        cluster.group.value += value;
+        cluster.x += u64::from(unit.cell.0);
+        cluster.y += u64::from(unit.cell.1);
+        membership.insert(unit.id, at);
+    }
+
+    // Match the most overlapping prior group, first on ties.
+    // Reuse each row's counter for one old group at a time.
+    let mut unseen = Vec::new();
+    for (index, group) in old.iter().enumerate() {
+        let mut matched = false;
+        for id in &group.members {
+            if let Some(&at) = membership.get(id) {
+                matched = true;
+                let here = &mut clusters[at];
+                if here.last != index {
+                    here.last = index;
+                    here.count = 0;
+                }
+                here.count += 1;
+                if here.count > here.best {
+                    here.best = here.count;
+                    here.previous = Some(group);
+                }
             }
         }
-        // The old group most of its units were in, the first on a tie.
-        let before = old
-            .iter()
-            .enumerate()
-            .map(|(index, group)| {
-                let shared = ids
-                    .iter()
-                    .filter(|id| group.members.binary_search(id).is_ok())
-                    .count();
-                (shared, std::cmp::Reverse(index))
-            })
-            .filter(|&(shared, _)| shared > 0)
-            .max()
-            .map(|(_, std::cmp::Reverse(index))| index);
-        let mut trail = match before {
-            Some(index) => {
-                followed[index] = true;
-                old[index].trail.clone()
-            }
-            None => Vec::new(),
-        };
-        if trail
+        if !matched && group.seen != frame && frame.saturating_sub(group.seen) <= GROUP_KEEP {
+            unseen.push(group);
+        }
+    }
+    let mut groups = Vec::with_capacity(clusters.len() + unseen.len());
+    for cluster in clusters {
+        let mut group = cluster.group;
+        let n = group.members.len() as u64;
+        group.cell = ((cluster.x / n) as u16, (cluster.y / n) as u16);
+        group.seen = frame;
+        group.members.sort_unstable();
+        if let Some(old) = cluster.previous {
+            group.trail.clone_from(&old.trail);
+        }
+        if group
+            .trail
             .last()
             .is_none_or(|&(_, at)| frame.saturating_sub(at) >= TRAIL_FRAMES)
         {
-            trail.push((cell, frame));
-            if trail.len() > TRAIL_SAMPLES {
-                trail.remove(0);
+            group.trail.push((group.cell, frame));
+            if group.trail.len() > TRAIL_SAMPLES {
+                group.trail.remove(0);
             }
         }
-        groups.push(EnemyGroup {
-            members: ids,
-            cell,
-            value: force.value,
-            seen: frame,
-            trail,
-        });
+        groups.push(group);
     }
-    for (index, group) in old.iter().enumerate() {
-        if !followed[index]
-            && group.seen != frame
-            && frame.saturating_sub(group.seen) <= GROUP_KEEP
-            && !group.members.iter().any(|id| seen_now.contains(id))
-        {
-            groups.push(group.clone());
-        }
-    }
+    groups.extend(unseen.into_iter().cloned());
     groups
 }
 
@@ -268,7 +257,7 @@ pub(crate) fn split_army(
         .collect();
     let mut there = Force::default();
     let mut gone = Force::default();
-    for (id, object) in &memory.objects {
+    for (id, object) in memory.objects.iter() {
         let Some(profile) = profiles.get(object.type_id) else {
             continue;
         };
@@ -282,18 +271,6 @@ pub(crate) fn split_army(
         }
     }
     (there, gone)
-}
-
-/// A hunt (`HuntExposed=`): fast units after an enemy miner, refinery or
-/// small group caught far from the enemy army and defenses.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) struct Hunt {
-    pub units: Vec<u64>,
-    /// The enemy object it goes after, and where it was last seen.
-    pub target: u64,
-    pub cell: (u16, u16),
-    /// When it set out.
-    pub frame: u32,
 }
 
 /// The slowest unit that hunts (`Speed=`): faster than any miner.
@@ -311,6 +288,7 @@ const HUNT_FRESH: u32 = 300;
 const HUNT_GUARD: i32 = 10;
 const HUNT_ARMY: i32 = 20;
 const HUNT_RANGE: i32 = 80;
+const HUNT_RANGE_MULTI: i32 = 95;
 /// A hunt lasts at most `HUNT_FRAMES`; after its prey it takes the next
 /// within `HUNT_NEAR` cells of the hunters; it looks for prey every
 /// `HUNT_LOOK_FRAMES`.
@@ -361,9 +339,9 @@ fn exposed_prey(
         Some(dangers) => dangers.defended(cell),
         None => memory.objects.values().any(|object| {
             distance_sq(object.cell, cell) <= HUNT_GUARD * HUNT_GUARD
-                && profiles
-                    .get(object.type_id)
-                    .is_some_and(|p| p.kind == Kind::Defense || object.garrisoned(p))
+                && profiles.get(object.type_id).is_some_and(|p| {
+                    p.kind == Kind::Defense || super::view::is_garrisoned(object, p)
+                })
         }),
     };
     let guard_of = |cell: (u16, u16)| {
@@ -392,7 +370,7 @@ fn exposed_prey(
         })
     };
     let mut prey = Vec::new();
-    for (&id, object) in &memory.objects {
+    for (&id, object) in memory.objects.iter() {
         if object.lost || !fresh(object.seen) && !object.building {
             continue;
         }
@@ -429,7 +407,7 @@ fn exposed_prey(
         let Some((&id, object)) = group
             .members
             .iter()
-            .filter_map(|id| memory.objects.get_key_value(id))
+            .filter_map(|id| memory.objects.get(id).map(|object| (id, object)))
             .min_by_key(|(id, object)| (distance_sq(object.cell, group.cell), **id))
         else {
             continue;
@@ -475,7 +453,7 @@ fn shunned(fails: &[((u16, u16), u32)], frame: u32, from: (u16, u16), cell: (u16
 /// carrier with passengers keeps to its work (an IFV that mends, one whose
 /// gunner the army needs), as does one waiting for its crew or taking in
 /// infantry, a unit out with an attack and one firing on a bridge.
-fn hunter(profiles: &Profiles, state: &ArmyState, orders: &Orders, unit: &Own, frame: u32) -> bool {
+fn hunter(profiles: &Profiles, state: &ArmyState, orders: &Orders<'_>, unit: &Own, frame: u32) -> bool {
     unit.kind == Kind::Vehicle
         && !unit.docked
         && !unit.deployed
@@ -515,7 +493,7 @@ pub(crate) fn hunt(
     tuning: &BrainTuning,
     dangers: Option<&Dangers>,
     state: &mut ArmyState,
-    orders: &mut Orders,
+    orders: &mut Orders<'_>,
     free: &[&Own],
     home_radius: i32,
     quiet: bool,
@@ -549,12 +527,10 @@ pub(crate) fn hunt(
         }
         // The enemy around them.
         let mut local = Force::default();
-        for enemy in &view.seen {
-            if distance_sq(enemy.cell, center) <= HUNT_GUARD * HUNT_GUARD
-                && (enemy.kind.fights() || enemy.kind == Kind::Defense || !enemy.cargo.is_empty())
-            {
-                local.add_loaded(profiles, enemy.type_id, enemy.hp, &enemy.cargo);
-            }
+        for enemy in view.nearby(std::iter::once((center, HUNT_GUARD)), |enemy| {
+            enemy.kind.fights() || enemy.kind == Kind::Defense || !enemy.cargo.is_empty()
+        }) {
+            local.add_loaded(profiles, enemy.type_id, enemy.hp, &enemy.cargo);
         }
         let odds = ratio(&force, &local, profiles);
         if (!local.is_empty() && odds * i64::from(tuning.retreat_percent) < 10000)
@@ -580,7 +556,17 @@ pub(crate) fn hunt(
         let alive = memory
             .objects
             .get(&hunt.target)
-            .filter(|object| !object.lost);
+            .filter(|object| {
+                // A miner disappearing on a return trip is no reason to
+                // turn a column around twice. Check the last known field
+                // for a short time, without tracking a hidden miner.
+                !object.lost
+                    || (tuning.next_gen
+                        && frame.saturating_sub(object.seen) <= HUNT_FRESH
+                        && profiles.get(object.type_id).is_some_and(|p| p.kind == Kind::Harvester)
+                        && distance_sq(center, hunt.cell) > HUNT_GUARD * HUNT_GUARD
+                        && !dangers.is_some_and(|map| map.defended(hunt.cell)))
+            });
         match alive {
             Some(object) => hunt.cell = object.cell,
             None => {
@@ -604,7 +590,7 @@ pub(crate) fn hunt(
                         log.push(format!(
                             "hunt goes on: {} hunters after {} at {:?}",
                             hunters.len(),
-                            sim.interner.resolve(prey.type_id),
+                            sim.interner().resolve(prey.type_id),
                             prey.cell
                         ));
                         hunt.target = prey.id;
@@ -623,6 +609,22 @@ pub(crate) fn hunt(
         }
         if let Some(prey) = view.contact(hunt.target) {
             orders.attack(state, &hunters, prey);
+        } else if tuning.multi_tactics
+            && distance_sq(center, hunt.cell) > 12 * 12
+            && let Some(dangers) = dangers
+            && let Some(step) = super::route::find(
+                sim,
+                dangers,
+                &dangers.defense_fire_at(profiles, &force),
+                force.hp,
+                super::army::reach_of(sim, profiles, hunters[0]),
+                center,
+                hunt.cell,
+                &[],
+            )
+            .and_then(|way| way.next_from(center, tuning.leash))
+        {
+            orders.attack_move(state, &hunters, step);
         } else {
             orders.attack_move(state, &hunters, hunt.cell);
         }
@@ -641,7 +643,12 @@ pub(crate) fn hunt(
         .copied()
         .filter(|unit| distance_sq(unit.cell, view.base_center) <= home_radius * home_radius)
         .collect();
-    let budget = force_of(&home, profiles).value * HUNT_SHARE / 100;
+    let share = match state.strategy.approach {
+        crate::sim::commander_state::Approach::Raid => 50,
+        crate::sim::commander_state::Approach::Defend => 20,
+        _ => HUNT_SHARE,
+    };
+    let budget = force_of(&home, profiles).value * share / 100;
     let mut able: Vec<&Own> = home
         .iter()
         .copied()
@@ -663,9 +670,14 @@ pub(crate) fn hunt(
     });
     let most = force_of(&able, profiles).value.min(budget.max(1));
     let mut best: Option<(i64, Prey, Vec<&Own>, Force)> = None;
+    let hunt_range = if tuning.multi_tactics {
+        HUNT_RANGE_MULTI
+    } else {
+        HUNT_RANGE
+    };
     for prey in exposed_prey(view, memory, profiles, dangers, &state.groups, most) {
         let distance = isqrt(distance_sq(prey.cell, view.base_center));
-        if distance > HUNT_RANGE {
+        if distance > hunt_range {
             continue;
         }
         let Some(their) = profiles.get(prey.type_id) else {
@@ -724,12 +736,32 @@ pub(crate) fn hunt(
         "hunt: {} fast units worth {} go after {} at {:?} (worth {}), guarded by {}, out of the defenses' reach and far from the enemy army",
         chosen.len(),
         force.value,
-        sim.interner.resolve(prey.type_id),
+        sim.interner().resolve(prey.type_id),
         prey.cell,
         prey.worth,
         prey.guard.value
     ));
-    orders.attack_move(state, &chosen, prey.cell);
+    let launch_goal = if tuning.multi_tactics
+        && let Some(dangers) = dangers
+        && let Some(from) = super::army::centroid(&chosen)
+        && distance_sq(from, prey.cell) > 12 * 12
+        && let Some(step) = super::route::find(
+            sim,
+            dangers,
+            &dangers.defense_fire_at(profiles, &force),
+            force.hp,
+            super::army::reach_of(sim, profiles, chosen[0]),
+            from,
+            prey.cell,
+            &[],
+        )
+        .and_then(|way| way.next_from(from, tuning.leash))
+    {
+        step
+    } else {
+        prey.cell
+    };
+    orders.attack_move(state, &chosen, launch_goal);
     let ids: Vec<u64> = chosen.iter().map(|unit| unit.id).collect();
     state.hunt = Some(Hunt {
         units: ids.clone(),
@@ -740,6 +772,6 @@ pub(crate) fn hunt(
     ids
 }
 
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_commander))]
 #[path = "groups_tests.rs"]
 mod tests;

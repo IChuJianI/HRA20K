@@ -14,35 +14,9 @@ use crate::sim::voxel_anim::VoxelAnimStore;
 use crate::sim::world::FrameChannel;
 use crate::util::native_x87::{MaskedX87Chop53 as M, NativeF64Bits};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RadiationBeamBirth {
-    pub frame: i32,
-    pub from: ProjectileCoord,
-    pub to: ProjectileCoord,
-    pub z_adjust: i32,
-    pub color: [u8; 3],
-    /// The House whose colour presentation substitutes for `color`, and
-    /// which of its colours, before the beam is stored.
-    pub house: Option<crate::sim::intern::InternedId>,
-    pub house_color: BeamHouseColor,
-    pub duration: i32,
-    pub amplitude: NativeF64Bits,
-    /// Registry kind2 (SpawnRadEruption), drawn by RadBeam659CA0; otherwise
-    /// the straight kind1 copied modes.
-    pub eruption: bool,
-}
-
-/// Which colour of [`RadiationBeamBirth::house`] replaces the copied one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BeamHouseColor {
-    /// The copied colour stands.
-    None,
-    /// Phobos `Beam.IsHouseColor`: the House's laser colour (+0x56FC).
-    Laser,
-    /// Ares `Beam.IsHouseColor`: the House colour (+0x56F9) that
-    /// TechnoClass_FireRadBeam1 (Ares.dll 10056010, hook 0x6FD64A) stores.
-    House,
-}
+pub use vera20k_sim_world::sim::combat::radiation_beam_state::{
+    BeamHouseColor, RadiationBeamBirth,
+};
 
 /// SpawnRadBeam's copied-endpoint modes0/1. Attached Magna mode2 has a
 /// different lifecycle and does not belong to this birth transport.
@@ -91,7 +65,7 @@ pub(crate) fn fired(
         binary_frame,
         rules,
         source_id,
-        target.projectile_target(terrain_objects, terrain),
+        crate::sim::combat::target_projectile_target(target, terrain_objects, terrain),
         mode,
         Some((weapon_index, weapon)),
     );
@@ -121,17 +95,18 @@ pub(crate) fn create(
     // Ares TechnoClass_FireRadBeam1 (Ares.dll 10056010, hook 0x6FD64A)
     // replaces the pushed GetFLH index0 with FireAt's weapon index. NPatch
     // item 14 (#2944) adopts the same index for the beam's anchor.
-    let flh_index = if rules.ares() || rules.npatch_fixes() {
+    let flh_index = if rules.ares() || rules.waves_follow_emitting_weapon() {
         fired_weapon.map_or(0, |(index, _)| index)
     } else {
         0
     };
-    let Some(source) = entities.get(source_id) else {
+    let Some((slot, source)) = entities.get_in_hot_slot(source_id) else {
         return;
     };
     let Some(object) = interner.object_type(source.type_ref(), rules) else {
         return;
     };
+    let hot = entities.hot_at(slot);
     let from = super::fire_coord::fire_coordinate(
         entities,
         interner,
@@ -139,7 +114,11 @@ pub(crate) fn create(
         terrain,
         binary_frame,
         rules,
-        &super::fire_coord::FireSource::of_entity(source),
+        &super::fire_coord::FireSource::of_entity(
+            source,
+            hot.body_facing(),
+            hot.attack_target().target(),
+        ),
         object,
         flh_index,
         source.seldom.weapon_burst.index(),
@@ -150,8 +129,10 @@ pub(crate) fn create(
     let z_adjust = super::fire_coord::effect_z_adjust(
         terrain,
         source,
+        hot.status().on_bridge(),
         from,
         super::fire_coord::EffectDepthProjection::ChangedY,
+        true,
     );
     let Some(to) = super::fire_coord::effect_target_coordinate(
         entities,

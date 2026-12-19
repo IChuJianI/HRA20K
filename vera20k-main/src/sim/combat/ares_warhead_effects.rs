@@ -24,7 +24,7 @@
 use crate::rules::{
     overlay_types::OverlayTypeRegistry, ruleset::RuleSet, warhead_type::WarheadType,
 };
-use crate::sim::combat::world_receiver::{ReceiverRun, commit_entities};
+use crate::sim::combat::world_receiver::{ReceiverRun, commit_receiver};
 use crate::sim::combat::{DeathEffects, EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
 use crate::sim::entity_store::EntityStore;
 use crate::sim::game_entity::ares_cell_spread_items;
@@ -79,12 +79,13 @@ impl Simulation {
             warhead.cell_spread_f64,
             rules,
         ) {
-            let Some(victim) = self.substrate.entities.get(target) else {
+            let Some((victim, core)) = self.substrate.entities.get_with_core(target) else {
                 continue;
             };
-            if victim.lifecycle.in_limbo()
-                || !victim.lifecycle.object_alive()
-                || victim.health.current() == 0
+            let status = core.status();
+            if status.in_limbo()
+                || !status.is_object_alive()
+                || core.health().current() == 0
             {
                 continue;
             }
@@ -144,11 +145,10 @@ impl Simulation {
                 // The pings follow the receiver's effects in `effects`, so
                 // they gather apart first.
                 let mut pings = Vec::new();
-                let death = commit_entities(
+                let (death, _) = commit_receiver(
                     self,
                     run,
-                    &[event],
-                    None,
+                    event.into(),
                     rules,
                     overlay_registry,
                     &mut pings,
@@ -159,9 +159,9 @@ impl Simulation {
             let Some(category) = self
                 .substrate
                 .entities
-                .get(target)
-                .filter(|victim| victim.lifecycle.object_alive())
-                .map(|victim| victim.category())
+                .get_with_status(target)
+                .filter(|&(_, status)| status.is_object_alive())
+                .map(|(victim, _)| victim.category())
             else {
                 continue;
             };

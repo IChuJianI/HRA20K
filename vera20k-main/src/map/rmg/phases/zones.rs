@@ -61,7 +61,7 @@ impl OverlayZoneFacts {
 
     /// The facts for every overlay id the rules list, in id order.
     pub fn from_registry(registry: &OverlayTypeRegistry) -> Vec<Self> {
-        (0..=u8::MAX)
+        (0..u16::MAX)
             .map_while(|id| registry.flags(id).map(Self::from_flags))
             .collect()
     }
@@ -166,7 +166,7 @@ impl ZoneField {
     /// cells take a non-clear class, `ground` cells the reference zone and
     /// every other cell a second zone.
     #[cfg(test)]
-    pub(crate) fn declared(
+    pub fn declared(
         stride: usize,
         typed: impl Fn(i32, i32) -> bool,
         ground: impl Fn(i32, i32) -> bool,

@@ -4,9 +4,14 @@
 
 use crate::app::PlatformState;
 use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_chrome::ShellChromeOwner;
 use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
-use crate::app::frontend::state::FrontendState;
+use crate::app::lan_service::maps::{MapPumpAction, Transfers};
 use crate::app::maps::Maps;
+pub use crate::app::match_protocol::maps::{
+    GeneratedMapManifest, checked_staging, generated_selection, host_generated_manifest,
+    staging_digest, validate_room_map_name,
+};
 use crate::app::match_runtime::session::{MatchSession, NetworkMapMetadata};
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
@@ -14,171 +19,15 @@ use crate::app::shell_network_setup::NetworkSetupProtocol;
 use crate::map::source::{
     LoadedMapIni, LoadedMapSource, LoadedTransferAsset, TransferContent, TransferResource,
 };
+use crate::net::lan_messages::SessionScope;
+use crate::ui::coop_score_shell::CoopScorePage;
+use crate::ui::skirmish_shell::SkirmishShellState;
 use crate::util::config::GameConfig;
 use anyhow::{Result, anyhow, ensure};
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct AssetMetadata {
-    pub source_sha256: String,
-    pub byte_length: usize,
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct GeneratedMapManifest {
-    pub start_staging: String,
-    pub preview: AssetMetadata,
-}
-
-/// The longest W record a room takes: thirty slots of four values, each at
-/// most eleven characters and a comma, fit with room to spare.
-pub(crate) const MAX_STAGING_TEXT: usize = 2048;
-
-/// The native W parser remains authoritative. Network admission also requires a
-/// complete canonical table for the selected seed, before any start is ready.
-pub(crate) fn checked_staging(
-    text: &str,
-    capacity: i32,
-) -> Result<crate::map::preview::ScenarioStartStaging> {
-    ensure!(
-        text.len() <= MAX_STAGING_TEXT
-            && text.bytes().filter(|&byte| byte == b',').count()
-                <= 4 + 4 * crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT,
-        "generated start staging is too large"
-    );
-    let staging = crate::map::preview::ScenarioStartStaging::parse_w_text(text)
-        .ok_or_else(|| anyhow!("generated start staging is missing"))?;
-    ensure!(
-        staging.to_w_text() == text
-            && (2..=crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT as i32)
-                .contains(&staging.count)
-            && staging.count == capacity
-            && staging.width > 0
-            && staging.height > 0
-            && staging.cells[..staging.count as usize]
-                .iter()
-                .all(|cell| *cell != (0, 0)),
-        "generated start staging differs from seed capacity"
-    );
-    Ok(staging)
-}
-
-/// Whether the room's map is a generated seed, whose transfer is the seed
-/// and a [`GeneratedMapManifest`]. LAN and online decide it by the loader's
-/// rule; gamemd's own `RandMap.Sed` name checks keep their name.
-pub(crate) fn generated_selection(session: &MatchSession) -> bool {
-    session
-        .network_setup()
-        .and_then(|launch| launch.selected_map_file.as_deref())
-        .is_some_and(crate::map::rmg::is_seed_selection)
-}
-
-/// A host's map name a room takes: a valid logical name, and no seed but
-/// `RandMap.Sed`, the only seed the catalog lists and the one name the
-/// guest's start staging (`AcceptedRmgStartStaging::from_retained_staging`)
-/// and map admission (`0x005E5500`) take. Any other seed would pass setup as
-/// a [`generated_selection`] and fail only at load.
-pub(crate) fn validate_room_map_name(file: &str) -> Result<()> {
-    crate::map::source::validate_network_map_name(file)?;
-    ensure!(
-        !crate::map::rmg::is_seed_selection(file)
-            || file.eq_ignore_ascii_case(crate::map::skirmish_scenarios::RANDMAP_SED),
-        "a room's random map is not {}",
-        crate::map::skirmish_scenarios::RANDMAP_SED
-    );
-    Ok(())
-}
-
-/// The selected map's byte length, once its identity is one a transfer can
-/// carry.
-pub(crate) fn transfer_length(metadata: &NetworkMapMetadata) -> Result<usize> {
-    let total = usize::try_from(metadata.byte_length)?;
-    ensure!(
-        crate::map::source::valid_source_sha256(&metadata.source_sha256)
-            && crate::map::source::valid_source_sha256(&metadata.effective_digest)
-            && total > 0
-            && total <= TransferResource::Map.limit(),
-        "invalid map transfer identity"
-    );
-    Ok(total)
-}
-
-pub(crate) fn host_generated_manifest(
+pub fn local_transfer_source(
     game_config: Option<&GameConfig>,
-    runtime: &MultiplayerShellRuntime,
-    session: &MatchSession,
-) -> Result<Option<GeneratedMapManifest>> {
-    if !generated_selection(session) {
-        return Ok(None);
-    }
-    let capacity = session
-        .network_map_metadata()
-        .ok_or_else(|| anyhow!("seed metadata missing"))?
-        .player_capacity;
-    let text = runtime.start_staging().to_w_text();
-    checked_staging(&text, capacity)?;
-    let root = &game_config
-        .ok_or_else(|| anyhow!("no asset directory"))?
-        .paths
-        .ra2_dir;
-    let source = crate::map::source::transfer_file_source(
-        &crate::map::source::random_map_dir(root)
-            .join(crate::map::skirmish_scenarios::RANDMAP_PREVIEW),
-        TransferResource::Preview,
-    )?;
-    let (length, digest) = source.physical_identity().expect("physical preview");
-    Ok(Some(GeneratedMapManifest {
-        start_staging: text,
-        preview: AssetMetadata {
-            source_sha256: digest.to_owned(),
-            byte_length: length,
-        },
-    }))
-}
-
-pub(crate) fn accept_generated_manifest(
-    runtime: &mut MultiplayerShellRuntime,
-    session: &mut MatchSession,
-    previous: Option<&GeneratedMapManifest>,
-    generated: Option<&GeneratedMapManifest>,
-) -> Result<()> {
-    ensure!(
-        generated_selection(session) == generated.is_some(),
-        "generated map manifest does not match selected map"
-    );
-    if let Some(manifest) = generated {
-        let capacity = session
-            .network_map_metadata()
-            .ok_or_else(|| anyhow!("seed metadata missing"))?
-            .player_capacity;
-        let staging = checked_staging(&manifest.start_staging, capacity)?;
-        ensure!(
-            crate::map::source::valid_source_sha256(&manifest.preview.source_sha256)
-                && manifest.preview.byte_length > 0
-                && manifest.preview.byte_length <= TransferResource::Preview.limit(),
-            "invalid generated preview identity"
-        );
-        // Existing Scenario+11C0 owner, also read by commit_start's staging token.
-        runtime.stage_generated_starts(staging);
-    }
-    if previous != generated {
-        session.clear_network_random_map_preview();
-    }
-    Ok(())
-}
-
-pub(crate) fn staging_digest(runtime: &MultiplayerShellRuntime, session: &MatchSession) -> String {
-    if generated_selection(session) {
-        crate::util::sha256::sha256_hex(runtime.start_staging().to_w_text().as_bytes())
-    } else {
-        String::new()
-    }
-}
-
-pub(crate) fn local_transfer_source(
-    game_config: Option<&GameConfig>,
-    frontend: &mut FrontendState,
+    protocol: &mut Option<NetworkSetupProtocol>,
     maps: &Maps,
     session: &MatchSession,
     process_assets: &ProcessAssets,
@@ -216,18 +65,22 @@ pub(crate) fn local_transfer_source(
     );
     if resource == TransferResource::Map {
         if let Some(loaded) = &loaded {
-            install_authored_preview(&mut frontend.network_setup_protocol, loaded)?;
+            install_authored_preview(protocol, loaded)?;
         }
     }
     Ok(loaded.map(|loaded| loaded.source))
 }
 
-pub(crate) fn accept_transfer_asset(
+pub fn accept_transfer_asset(
     platform: &PlatformState,
     config: &crate::app::config::Config,
     renderer: &RendererState,
     shell_art: &mut ShellArt,
-    frontend: &mut FrontendState,
+    chrome: &ShellChromeOwner,
+    skirmish_shell_state: &mut SkirmishShellState,
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    coop_score_page: Option<&mut CoopScorePage>,
+    protocol: &mut Option<NetworkSetupProtocol>,
     maps: &mut Maps,
     session: &mut MatchSession,
     process_assets: &ProcessAssets,
@@ -256,7 +109,7 @@ pub(crate) fn accept_transfer_asset(
                 .source_sha256
                 .clone();
             super::accept_network_random_map_preview(
-                &mut frontend.network_setup_protocol,
+                protocol,
                 session,
                 &digest,
                 loaded.source,
@@ -311,7 +164,7 @@ pub(crate) fn accept_transfer_asset(
             let keep = (resource == TransferResource::Map && !expected.official)
                 .then(|| (file.to_owned(), expected.source_sha256.clone()));
             if resource == TransferResource::Map {
-                install_authored_preview(&mut frontend.network_setup_protocol, &loaded)?;
+                install_authored_preview(protocol, &loaded)?;
             }
             if let Some((file, digest)) = keep {
                 keep_for_choose_map(
@@ -319,7 +172,10 @@ pub(crate) fn accept_transfer_asset(
                     config,
                     renderer,
                     shell_art,
-                    frontend,
+                    chrome,
+                    skirmish_shell_state,
+                    multiplayer_shell_runtime,
+                    coop_score_page,
                     maps,
                     process_assets,
                     &file,
@@ -341,7 +197,10 @@ fn keep_for_choose_map(
     config: &crate::app::config::Config,
     renderer: &RendererState,
     shell_art: &mut ShellArt,
-    frontend: &mut FrontendState,
+    chrome: &ShellChromeOwner,
+    skirmish_shell_state: &mut SkirmishShellState,
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    coop_score_page: Option<&mut CoopScorePage>,
     maps: &mut Maps,
     process_assets: &ProcessAssets,
     host_file: &str,
@@ -363,7 +222,10 @@ fn keep_for_choose_map(
                 config,
                 renderer,
                 shell_art,
-                frontend,
+                chrome,
+                skirmish_shell_state,
+                multiplayer_shell_runtime,
+                coop_score_page,
                 maps,
                 process_assets,
                 host_file,
@@ -380,7 +242,7 @@ fn keep_for_choose_map(
 /// preview, without adding a chooser record. Header metadata uses its existing
 /// reader; maps without a Header reuse the loading compositor's sole cell and
 /// playfield projection over the admitted MapFile.
-pub(crate) fn install_authored_preview(
+pub fn install_authored_preview(
     protocol: &mut Option<NetworkSetupProtocol>,
     loaded: &LoadedMapIni,
 ) -> Result<()> {
@@ -433,7 +295,7 @@ fn authored_preview_bounds(
     }))
 }
 
-pub(crate) fn republish_changed_map(
+pub fn republish_changed_map(
     effective: String,
     session: &mut MatchSession,
     protocol: &mut Option<NetworkSetupProtocol>,
@@ -456,7 +318,131 @@ pub(crate) fn republish_changed_map(
     Ok(true)
 }
 
-#[cfg(all(test, tests_app))]
+/// What a LAN map transfer asks of the client once its own actions have run.
+pub enum TransferEffect {
+    /// The room shows the notice labelled `key`.
+    RoomNotice(&'static str),
+    /// A transferred asset is accepted into the room; the transfer then moves
+    /// on to its next resource.
+    AcceptAsset {
+        loaded: LoadedTransferAsset,
+        resource: TransferResource,
+        generated: Option<GeneratedMapManifest>,
+    },
+    /// The map is complete: the agreement is rechecked and the room takes
+    /// the map as `effective`.
+    Finalize { effective: String },
+}
+
+/// Run a LAN map transfer's actions from `action` on as far as they need only
+/// the transfer, the setup owner and the session (its progress, and the
+/// local and host-preview sources it asks for). Returns the first action the
+/// client applies.
+pub fn transfer_actions(
+    transfers: &mut Transfers,
+    game_config: Option<&GameConfig>,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    maps: &Maps,
+    session: &mut MatchSession,
+    process_assets: &ProcessAssets,
+    action: Option<MapPumpAction>,
+) -> Result<Option<TransferEffect>> {
+    let mut pending = action;
+    while let Some(current) = pending.take() {
+        match current {
+            MapPumpAction::RoomNotice(key) => return Ok(Some(TransferEffect::RoomNotice(key))),
+            MapPumpAction::Progress(progress) => {
+                super::set_network_map_progress(protocol, session, progress);
+            }
+            MapPumpAction::NeedLocalSource { resource } => {
+                let local = local_transfer_source(
+                    game_config,
+                    protocol,
+                    maps,
+                    session,
+                    process_assets,
+                    resource,
+                )?;
+                let settings_dir = game_config.map(|config| config.paths.settings_dir());
+                pending =
+                    transfers.provide_local_source(settings_dir, session, process_assets, local)?;
+            }
+            MapPumpAction::NeedHostPreview { bytes } => {
+                let source = local_transfer_source(
+                    game_config,
+                    protocol,
+                    maps,
+                    session,
+                    process_assets,
+                    TransferResource::Preview,
+                )?;
+                pending = transfers.provide_host_preview(session, source, bytes)?;
+            }
+            MapPumpAction::AcceptTransferAsset {
+                loaded,
+                resource,
+                generated,
+            } => {
+                return Ok(Some(TransferEffect::AcceptAsset {
+                    loaded,
+                    resource,
+                    generated,
+                }));
+            }
+            MapPumpAction::Finalize { effective } => {
+                return Ok(Some(TransferEffect::Finalize { effective }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Bring the room's LAN map transfers in line with the setup scope before
+/// they step. With no published scope or no room they stop; the host selects
+/// the room's map for a new scope; a transfer for another scope stops.
+/// Returns whether the transfers step on.
+pub fn align_transfers(
+    transfers: &mut Transfers,
+    scope: Option<SessionScope>,
+    game_config: Option<&GameConfig>,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    runtime: &mut MultiplayerShellRuntime,
+    session: &mut MatchSession,
+) -> Result<bool> {
+    let scope = scope
+        .filter(|scope| scope.revision > 0)
+        .filter(|_| protocol.is_some() && session.network_setup().is_some());
+    let Some(scope) = scope else {
+        if transfers.has_active_work() {
+            transfers.cancel();
+            super::set_network_map_progress(protocol, session, None);
+        }
+        return Ok(false);
+    };
+    if session.host() && transfers.scope() != Some(scope) {
+        let generated = host_generated_manifest(game_config, runtime, session)?;
+        if let Some(total) = transfers.select(runtime, session, scope, generated)? {
+            super::set_network_map_progress(protocol, session, Some((0, total)));
+        }
+    }
+    if transfers.scope().is_some_and(|current| current != scope) {
+        transfers.cancel();
+        super::set_network_map_progress(protocol, session, None);
+    }
+    Ok(true)
+}
+
+/// A failed LAN map transfer stops, and the room's progress clears.
+pub fn fail_transfer(
+    transfers: &mut Transfers,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    session: &MatchSession,
+) {
+    transfers.fail();
+    super::set_network_map_progress(protocol, session, None);
+}
+
+#[cfg(all(test, tests_app_online))]
 mod tests {
     use super::*;
     #[test]

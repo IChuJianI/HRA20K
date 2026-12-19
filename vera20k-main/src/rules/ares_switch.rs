@@ -112,7 +112,7 @@ fn launch_ships_ares() -> bool {
 /// cold-started owner) stands for a game that ships `ares.mix` exactly when
 /// its thread reads the Ares way, so an Ares test opens [`read_ares_way`]
 /// first.
-pub(crate) fn ares_way() -> bool {
+pub fn ares_way() -> bool {
     RECORDER
         .with_borrow(|recorder| recorder.ares_way)
         .unwrap_or_else(launch_ships_ares)
@@ -145,10 +145,10 @@ impl Drop for AresWay {
 /// body that reads through the stock readers opens one; the `read_ares_*`
 /// parsers open their own.
 #[must_use = "the scope ends when the guard drops"]
-pub(crate) struct AresReads(OnThisThread);
+pub struct AresReads(OnThisThread);
 
 /// Open an Ares reader scope (see [`AresReads`]).
-pub(crate) fn ares_reads() -> AresReads {
+pub fn ares_reads() -> AresReads {
     RECORDER.with_borrow_mut(|recorder| recorder.ares_depth += 1);
     AresReads(PhantomData)
 }
@@ -266,28 +266,84 @@ thread_local! {
     static RECORDER: RefCell<Recorder> = RefCell::default();
 }
 
+/// Note a Phobos input that is not an INI key, such as a semantic `Locomotor=`
+/// alias. It is recorded only inside a [`record`] run, under the Phobos reader
+/// scope, exactly as an INI lookup would be.
+pub(crate) fn note_phobos_key(section: &str, key: &str) {
+    let _phobos = phobos_reads();
+    note_found(section, key);
+}
+
+impl Recorder {
+    /// Who asks for a key now. A not-Ares scope wins over the reader that
+    /// opened it. Kratos readers parse with Ares' and Phobos' readers, so they
+    /// win over both.
+    fn reader(&self) -> Reader {
+        if self.not_ares_depth > 0 {
+            Reader::Stock
+        } else if self.kratos_depth > 0 {
+            Reader::Kratos
+        } else if self.phobos_depth > 0 {
+            Reader::Phobos
+        } else if self.npatch_depth > 0 {
+            Reader::Npatch
+        } else if self.ares_depth > 0 {
+            Reader::Ares
+        } else {
+            Reader::Stock
+        }
+    }
+}
+
 /// A reader found `key` in `section`. Called by the INI store's reader
 /// lookups only.
 pub(crate) fn note_found(section: &str, key: &str) {
     RECORDER.with_borrow_mut(|recorder| {
-        // A not-Ares scope wins over the reader that opened it. Kratos readers
-        // parse with Ares' and Phobos' readers, so they win over both.
-        let reader = if recorder.not_ares_depth > 0 {
-            Reader::Stock
-        } else if recorder.kratos_depth > 0 {
-            Reader::Kratos
-        } else if recorder.phobos_depth > 0 {
-            Reader::Phobos
-        } else if recorder.npatch_depth > 0 {
-            Reader::Npatch
-        } else if recorder.ares_depth > 0 {
-            Reader::Ares
-        } else {
-            Reader::Stock
-        };
+        let reader = recorder.reader();
         if let Some(reads) = recorder.active.as_mut() {
             reads.note(reader, section, key);
         }
+    });
+}
+
+/// Test builds only: the keys an extension reader asked for, found or not,
+/// as `(reader, section, key)`.
+#[cfg(any(test, feature = "test-support"))]
+pub type AskedKeys = BTreeSet<(&'static str, String, String)>;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// The innermost [`record_asked`] run's keys, if one is open.
+    static ASKED: RefCell<Option<AskedKeys>> = const { RefCell::new(None) };
+}
+
+/// Test builds only: run `run` with every key an Ares, Phobos, Kratos or
+/// NPatch reader asks for on this thread recorded, whether the section holds
+/// it or not, so a test can tell which keys the readers read.
+#[cfg(any(test, feature = "test-support"))]
+pub fn record_asked<T>(run: impl FnOnce() -> T) -> (T, AskedKeys) {
+    let outer = ASKED.with_borrow_mut(|asked| asked.replace(AskedKeys::new()));
+    let result = run();
+    let asked = ASKED.with_borrow_mut(|asked| std::mem::replace(asked, outer));
+    (result, asked.unwrap_or_default())
+}
+
+/// Test builds only: a reader asked for `key` in `section`. Called by the INI
+/// store's reader lookups only; noted only inside a [`record_asked`] run.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn note_asked(section: &str, key: &str) {
+    ASKED.with_borrow_mut(|asked| {
+        let Some(asked) = asked else {
+            return;
+        };
+        let reader = match RECORDER.with_borrow(Recorder::reader) {
+            Reader::Stock => return,
+            Reader::Ares => "ares",
+            Reader::Phobos => "phobos",
+            Reader::Kratos => "kratos",
+            Reader::Npatch => "npatch",
+        };
+        asked.insert((reader, section.to_owned(), key.to_owned()));
     });
 }
 
@@ -303,7 +359,7 @@ enum Reader {
 
 /// The present keys one recorded run's readers found, split by who asked.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct KeyReads {
+pub struct KeyReads {
     ares: SectionKeys,
     phobos: SectionKeys,
     kratos: SectionKeys,
@@ -333,7 +389,7 @@ impl KeyReads {
     }
 
     /// Fold a later run (the next Rules pass) into these reads.
-    pub(crate) fn absorb(&mut self, later: KeyReads) {
+    pub fn absorb(&mut self, later: KeyReads) {
         for (map, later) in [
             (&mut self.ares, later.ares),
             (&mut self.phobos, later.phobos),
@@ -408,7 +464,7 @@ impl KeyReads {
 
 /// Run `run` with its reader lookups recorded on this thread. A run inside
 /// another keeps its reads to itself.
-pub(crate) fn record<T>(run: impl FnOnce() -> T) -> (T, KeyReads) {
+pub fn record<T>(run: impl FnOnce() -> T) -> (T, KeyReads) {
     let outer = RECORDER.with_borrow_mut(|recorder| recorder.active.replace(KeyReads::default()));
     let result = run();
     let reads = RECORDER.with_borrow_mut(|recorder| {
@@ -431,7 +487,7 @@ pub(crate) struct AresInputs {
 }
 
 impl AresInputs {
-    pub(crate) fn from_passes(reads: &KeyReads, ships_ares: bool, keys_off: bool) -> Self {
+    pub fn from_passes(reads: &KeyReads, ships_ares: bool, keys_off: bool) -> Self {
         Self {
             // Kept under the setting Off too, which only stops them from
             // turning Ares on ([`Self::kept_off`]).
@@ -465,7 +521,7 @@ impl AresInputs {
     /// then the keys. `Ares=no` keeps the keys' answer off but cannot unmount
     /// a mix, whose INIs are already read the Ares way. The deciding input goes
     /// to the log, so a modder can see why.
-    pub(crate) fn decide(&self, global: Option<bool>, projection: &KeyReads) -> bool {
+    pub fn decide(&self, global: Option<bool>, projection: &KeyReads) -> bool {
         if self.ships_ares {
             log::info!("Ares plays in this game: ares.mix is installed or the Ares setting is On");
             return true;

@@ -7,6 +7,7 @@ use crate::rules::retail_ini_fixture::{
     retail_battle_rules, retail_battle_rules_for_map_with_patch,
 };
 use crate::rules::ruleset::RuleSet;
+use crate::sim::vision_fixtures::FogStateFixtures;
 use crate::sim::world::{FrameEffects, SimFireEvent, SimFrameOutput, Simulation, TickLane};
 
 fn advance(sim: &mut Simulation, rules: &RuleSet) -> SimFrameOutput {
@@ -154,10 +155,10 @@ fn ctrl_click_fires_at_the_players_own_airborne_unit() {
                 target_id: kirov
             }]
         );
-        let health = sim.entities().get(kirov).unwrap().health.current();
+        let health = sim.entities().health(kirov).unwrap().current();
         assert!(sim.apply_command("Americans", &click[0], Some(rules)));
         assert_eq!(
-            sim.entities().get(defense).unwrap().attack_target.target(),
+            sim.entities().attack_target_of(defense),
             Some(target),
             "{kind} must retain the manual target"
         );
@@ -165,13 +166,13 @@ fn ctrl_click_fires_at_the_players_own_airborne_unit() {
         assert_eq!(shot.target, target);
         assert_eq!(sim.interner().resolve(shot.weapon_id), weapon);
         for _ in 0..90 {
-            if sim.entities().get(kirov).unwrap().health.current() < health {
+            if sim.entities().health(kirov).unwrap().current() < health {
                 break;
             }
             advance(&mut sim, rules);
         }
         assert!(
-            sim.entities().get(kirov).unwrap().health.current() < health,
+            sim.entities().health(kirov).unwrap().current() < health,
             "{kind} must damage the friendly Kirov"
         );
     }
@@ -428,9 +429,9 @@ fn turreted_bunker_skips_flak_against_steel_and_keeps_its_ground_healing_gun() {
     let patient = sim
         .spawn_object("MTNK", "Americans", 18, 16, 0, rules)
         .unwrap();
-    sim.entity_mut_for_test(patient)
+    sim.entities_mut_for_test()
+        .health_mut_for_test(patient)
         .unwrap()
-        .health
         .set_for_test(100);
     assert_eq!(
         sim.direct_greatest_threat_for_test(

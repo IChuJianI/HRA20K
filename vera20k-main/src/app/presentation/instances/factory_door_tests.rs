@@ -108,6 +108,7 @@ fn selected_art_of(
         rules,
         &ObjectRecord::of_test_sim(sim, rules, factory),
         art,
+        factory_type,
     )
     .map(|art| {
         assert_eq!(art.palette, ShpPaletteContext::SelectedScheme);
@@ -158,8 +159,8 @@ fn disk_unload_keeps_roof_art_after_contact_release() {
 
     for frame in 0..300 {
         sim.advance_tick(&[], Some(rules), None, None, 67);
-        let entity = sim.entities().get(factory).unwrap();
-        if entity.mission.effective().known() != Some(MissionType::Unload) {
+        let (entity, hot) = sim.entities().get_with_hot(factory).unwrap();
+        if hot.mission().effective().known() != Some(MissionType::Unload) {
             break;
         }
         released |= entity.seldom.radio_contacts.slot(0).is_none();
@@ -175,6 +176,7 @@ fn disk_unload_keeps_roof_art_after_contact_release() {
 
 fn entry(page: u8) -> ShpSpriteEntry {
     ShpSpriteEntry {
+        custom_palette: false,
         uv_origin: [0.0; 2],
         uv_size: [1.0; 2],
         pixel_size: [8.0; 2],
@@ -211,9 +213,9 @@ fn the_under_door_draws_its_damage_frame_and_shadow_after_the_bib() {
     let object = rules.object("GAWEAP").unwrap();
     for (health, frame) in [(object.strength, 0), (object.strength / 2, 1)] {
         let (mut sim, factory) = unloading_factory(rules, "MTNK", true);
-        sim.entity_mut_for_test(factory)
+        sim.entities_mut_for_test()
+            .health_mut_for_test(factory)
             .unwrap()
-            .health
             .set_for_test(health);
         let mut pieces = Vec::new();
         emit_factory_under_door(
@@ -277,7 +279,11 @@ fn a_damaged_factory_draws_its_damaged_bib_and_its_shadow() {
         .unwrap();
     assert_eq!(art.bib_shape.as_deref(), Some("GAWEAPBB"));
     let key = |frame| ShpSpriteKey {
-        palette_context: crate::render::sprite_atlas::building_art_palette_context(art),
+        palette_context: crate::render::sprite_atlas::building_art_palette_context(
+            art,
+            Some(rules),
+            "GAWEAP",
+        ),
         type_id: "GAWEAPBB".into(),
         facing: 0,
         frame,
@@ -290,13 +296,16 @@ fn a_damaged_factory_draws_its_damaged_bib_and_its_shadow() {
     atlas.set_object_shp_frame_count_for_test("GAWEAPBB", 4);
     for (health, frame) in [(object.strength, 0), (object.strength / 2, 1)] {
         let (mut sim, factory) = unloading_factory(rules, "MTNK", false);
-        sim.entity_mut_for_test(factory)
+        sim.entities_mut_for_test()
+            .health_mut_for_test(factory)
             .unwrap()
-            .health
             .set_for_test(health);
-        let entity = sim.entities().get(factory).unwrap();
+        let (entity, hot) = sim.entities().get_with_hot(factory).unwrap();
         let current = crate::sim::building_art::current_body_frame(
             entity,
+            hot.health(),
+            hot.mission(),
+            sim.entities().construction_stage_value(factory).unwrap(),
             object,
             rules,
             sim.object_tech_level(object),
@@ -309,6 +318,7 @@ fn a_damaged_factory_draws_its_damaged_bib_and_its_shadow() {
             Some(art),
             BibDraw {
                 entity: &ObjectRecord::of_test_sim(&sim, rules, factory),
+                rules: Some(rules),
                 decision: DrawDecision {
                     visible: true,
                     state: DrawState::default(),

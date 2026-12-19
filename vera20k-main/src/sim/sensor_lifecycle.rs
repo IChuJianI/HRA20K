@@ -31,58 +31,7 @@ use crate::sim::world::building_operational_state_ignoring_construction;
 use crate::sim::world::entity_object_type;
 use crate::sim::world::lifecycle::LifecycleOutput;
 use crate::sim::world::lifecycle::object_placement_scope_active;
-
-/// Ares BuildingExt+4C SensorArrayActiveCounter: Activate (10016D60) counts
-/// every call and adds the sensors only from zero; Deactivate (10016DB0)
-/// removes them only while the count is positive, then clears it.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(transparent)]
-pub(crate) struct SensorArrayCounter(i32);
-
-impl SensorArrayCounter {
-    /// Counts one activation; true when it was the first, so the sensors go up.
-    fn activate(&mut self) -> bool {
-        let was = self.0;
-        self.0 = was.wrapping_add(1);
-        was == 0
-    }
-
-    /// True when the count was positive, so the sensors come down; the count
-    /// is then cleared. A zero or wrapped negative count is kept.
-    fn deactivate(&mut self) -> bool {
-        if self.0 <= 0 {
-            return false;
-        }
-        self.0 = 0;
-        true
-    }
-
-    pub(crate) fn is_active(self) -> bool {
-        self.0 > 0
-    }
-
-    pub(crate) fn is_zero(self) -> bool {
-        self.0 == 0
-    }
-
-    #[cfg(test)]
-    fn count(self) -> i32 {
-        self.0
-    }
-}
-
-/// NPATCH (#2972): the circle a building's opening actually stamped, so the
-/// limbo removal debits exactly that owner, centre and radius pair. Native
-/// re-reads the live owner and `CloakRadiusInCells=` at removal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(crate) struct BuildingSensorDeposit {
-    owner: InternedId,
-    center: (u16, u16),
-    sight: Option<u16>,
-    detect_radius: Option<u16>,
-}
+pub(crate) use vera20k_sim_world::sim::sensor_lifecycle_state::BuildingSensorDeposit;
 
 fn building_sensor_deposit(fog: &FogState, id: u64) -> Option<BuildingSensorDeposit> {
     fog.npatch_sensor_deposit(id)
@@ -464,7 +413,7 @@ pub(crate) fn add_building_sensor_circles_at_opening(
     // mission the build path still holds, so the circle was never stamped.
     // Stamp both circles here, ignoring only that mission, and remember the
     // deposit for the paired removal.
-    if rules.npatch_fixes() {
+    if rules.stamps_built_sensor_array() {
         if building_sensor_deposit(fog, stable_id).is_some()
             || (sight.is_none() && detect_radius.is_none())
         {
@@ -501,12 +450,7 @@ pub(crate) fn add_building_sensor_circles_at_opening(
         }
         fog.set_npatch_sensor_deposit(
             stable_id,
-            BuildingSensorDeposit {
-                owner,
-                center,
-                sight,
-                detect_radius,
-            },
+            BuildingSensorDeposit::new(owner, center, sight, detect_radius),
         );
         return;
     }
@@ -607,11 +551,11 @@ pub(crate) fn remove_building_sensor_before_limbo(
     // captor instead of the builder). A building that stamped nothing
     // removes nothing. The builder keeps its circle after a capture —
     // the native owner asymmetry, recorded as a residual.
-    if rules.npatch_fixes() {
+    if rules.stamps_built_sensor_array() {
         let Some(deposit) = building_sensor_deposit(fog, stable_id) else {
             return;
         };
-        if let Some(radius) = deposit.sight {
+        if let Some(radius) = deposit.sight() {
             apply_building_sensor_remove(
                 occupancy,
                 entities,
@@ -620,21 +564,21 @@ pub(crate) fn remove_building_sensor_before_limbo(
                 fog,
                 lifecycle_outputs,
                 houses,
-                deposit.owner,
-                deposit.center,
+                deposit.owner(),
+                deposit.center(),
                 radius,
                 registry,
             );
         }
-        if let Some(radius) = deposit.detect_radius {
-            fog.disguise_detect_remove_at(deposit.owner, deposit.center, radius);
+        if let Some(radius) = deposit.detect_radius() {
+            fog.disguise_detect_remove_at(deposit.owner(), deposit.center(), radius);
         }
         fog.clear_npatch_sensor_deposit(stable_id);
         return;
     }
     let Some((owner, center, cloak_radius, detect_radius)) =
-        entities.get(stable_id).and_then(|entity| {
-            if entity.category() != EntityCategory::Structure || entity.lifecycle.in_limbo() {
+        entities.get_with_status(stable_id).and_then(|(entity, status)| {
+            if entity.category() != EntityCategory::Structure || status.in_limbo() {
                 return None;
             }
             let object = interner.object_type(entity.type_ref(), rules)?;
@@ -713,7 +657,7 @@ pub(crate) fn ares_sensor_array_activate(
 ) {
     // NPATCH (#2972) owns the building array's circles through its stamped
     // deposit; do not also run Ares' counted slot.
-    if rules.npatch_fixes() {
+    if rules.stamps_built_sensor_array() {
         return;
     }
     if building_operational_state(
@@ -727,10 +671,10 @@ pub(crate) fn ares_sensor_array_activate(
     {
         return;
     }
-    let Some(entity) = entities.get_mut(stable_id) else {
+    let Some((entity, status)) = entities.get_mut_with_status(stable_id) else {
         return;
     };
-    if entity.deactivated.is_offline() {
+    if status.is_offline() {
         return;
     }
     if !entity.seldom.ares.sensor_array_counter.activate() {
@@ -780,7 +724,7 @@ pub(crate) fn ares_sensor_array_deactivate(
 ) {
     // NPATCH (#2972): the building removes through its stamped deposit in
     // limbo; the Ares counted slot is not in use.
-    if rules.npatch_fixes() {
+    if rules.stamps_built_sensor_array() {
         return;
     }
     let Some(entity) = entities.get_mut(stable_id) else {
@@ -834,7 +778,7 @@ pub(crate) fn update_ares_sensor_array(
     rules: &RuleSet,
     registry: Option<&OverlayTypeRegistry>,
 ) {
-    let Some(entity) = entities.get(stable_id) else {
+    let Some((entity, status)) = entities.get_with_status(stable_id) else {
         return;
     };
     if entity.category() != EntityCategory::Structure
@@ -845,7 +789,7 @@ pub(crate) fn update_ares_sensor_array(
         return;
     }
     let was_active = entity.seldom.ares.sensor_array_counter.is_active();
-    let active = !entity.deactivated.is_offline()
+    let active = !status.is_offline()
         && building_operational_state(
             &*entities,
             interner,
@@ -998,13 +942,12 @@ pub(crate) fn refresh_airborne_sensor_at_cell_change(
     registry: Option<&OverlayTypeRegistry>,
 ) {
     if !entities
-        .get(stable_id)
-        .is_some_and(|entity| !entity.lifecycle.in_limbo() && is_jumpjet_unit(entity))
+        .get_with_status(stable_id)
+        .is_some_and(|(entity, status)| !status.in_limbo() && is_jumpjet_unit(entity))
     {
         return;
     }
-    let Some((_, current, _)) = unit_sensor_parameters(entities, interner, stable_id, rules)
-    else {
+    let Some((_, current, _)) = unit_sensor_parameters(entities, interner, stable_id, rules) else {
         return;
     };
     let Some(old) = unit_sensor_deposit_cell(entities, fog, stable_id) else {
@@ -1068,6 +1011,9 @@ pub(crate) fn refresh_unit_sensor_at_per_cell(
     let Some(entity) = entities.get(stable_id) else {
         return;
     };
+    if unit_sensor_parameters(&*entities, interner, stable_id, rules).is_none() {
+        return;
+    }
     let old = if is_jumpjet_unit(entity) {
         let current = (entity.position.rx() as i16, entity.position.ry() as i16);
         match unit_sensor_deposit_cell(&*entities, &*fog, stable_id) {
@@ -1112,6 +1058,7 @@ mod tests {
     use crate::map::entities::{EntityCategory, MapEntity};
     use crate::map::playfield::PlayfieldBounds;
     use crate::rules::ini_parser::IniFile;
+    use crate::sim::game_entity::EntityStoreFixtures;
 
     fn rules() -> RuleSet {
         RuleSet::from_ini_with_fixed_art_for_test(
@@ -1455,6 +1402,7 @@ mod tests {
         sim.fog.mark_visible_for_owner(soviet, 40, 30);
         for id in [older, newer] {
             sim.substrate
+                .entities
                 .update_cloak(id, |cloak| cloak.set_state_for_test(0));
         }
 
@@ -1496,6 +1444,7 @@ mod tests {
 
         for id in [older, newer] {
             sim.substrate
+                .entities
                 .update_cloak(id, |cloak| cloak.set_state_for_test(0));
         }
         let removed = resident_callbacks(|| {
@@ -1635,10 +1584,10 @@ mod tests {
         // ReadScenario/FullInit keep A8E7AC nonzero through authored
         // readers, so Object5F4F1B skips the ordinary class gate. The
         // successful Techno6F6CFE tail still establishes mode-one membership.
-        let authored_outside = sim.substrate.entities.get(2).unwrap();
+        let authored_outside = sim.substrate.entities.status(2).unwrap();
         assert!(!authored_outside.in_playfield());
-        assert!(!authored_outside.lifecycle.in_limbo());
-        assert!(authored_outside.lifecycle.cell_marked());
+        assert!(!authored_outside.in_limbo());
+        assert!(authored_outside.cell_marked());
 
         let inside = sim
             .spawn_object_at_height("SUB", "Soviet", inside.0, inside.1, 0, 0, &rules)
@@ -1660,19 +1609,19 @@ mod tests {
         // the authored one. This map-less fixture skips class admission; with
         // terrain, a Unit whose +3D5 is clear also passes its Can_Enter_Cell
         // boundary test (`0x0073F37B`).
-        let outside = sim.substrate.entities.get(outside.unwrap()).unwrap();
+        let outside = sim.substrate.entities.status(outside.unwrap()).unwrap();
         assert!(!outside.in_playfield());
-        assert!(outside.lifecycle.cell_marked());
+        assert!(outside.cell_marked());
     }
 
     /// NPATCH #2972: a player-built NAPSIS stamps its SensorsSight and
     /// DetectDisguise circles at opening despite the Construction mission,
     /// and limbo removes exactly that deposit — no negative fringe and no
     /// `CloakRadiusInCells=` debit.
-    #[test]
-    fn npatch_a_built_napsis_stamps_and_removes_the_same_circles() {
+    fn npatch_a_built_napsis_stamps_and_removes_the_same_circles_with(npatch: bool, fix: bool) {
         let mut rules = rules();
-        rules.set_npatch_fixes_for_test(true);
+        rules.set_npatch_fixes_for_test(npatch);
+        rules.general.fix_original_bugs = fix;
         let mut sim = sim_with_map_authority();
         sim.spawn_object_at_height("NAPOWR", "Soviet", 30, 40, 0, 0, &rules)
             .unwrap();
@@ -1680,14 +1629,11 @@ mod tests {
             .spawn_object_limbo_at_height("NAPSIS", "Soviet", 40, 40, 0, 0, &rules)
             .unwrap();
         let owner = sim.substrate.entities.get(id).unwrap().owner();
-        sim.substrate
-            .entities
-            .get_mut(id)
-            .unwrap()
-            .install_building_up(
-                crate::sim::building_construction::BuildingUp::completing_in_ticks(1, 0),
-                0,
-            );
+        sim.substrate.entities.install_building_up_for_test(
+            id,
+            crate::sim::building_construction::BuildingUp::completing_in_ticks(1, 0),
+            0,
+        );
         assert!(
             sim.reveal_constructed_object_at_height(
                 id,
@@ -1717,5 +1663,16 @@ mod tests {
         assert_eq!(sim.fog.disguise_detect_by_house()[&owner][row + 41], 0);
         assert_eq!(sim.fog.disguise_detect_by_house()[&owner][row + 55], 0);
         assert!(sim.fog.npatch_sensor_deposit(id).is_none());
+    }
+
+    #[test]
+    fn npatch_a_built_napsis_stamps_and_removes_the_same_circles() {
+        npatch_a_built_napsis_stamps_and_removes_the_same_circles_with(true, false);
+    }
+
+    /// Fix Original Gameplay Bugs plays the same fix without NPatch.
+    #[test]
+    fn fix_original_bugs_a_built_napsis_stamps_and_removes_the_same_circles() {
+        npatch_a_built_napsis_stamps_and_removes_the_same_circles_with(false, true);
     }
 }

@@ -32,7 +32,7 @@ use crate::sim::pathfinding::zone_map::ZoneQueryCell;
 use crate::sim::power_system::PowerStates;
 use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::vision::FogState;
 use crate::sim::voxel_anim::VoxelAnimStore;
@@ -46,20 +46,6 @@ use crate::sim::world::techno_ai::target_scan::greatest_threat_represented;
 #[cfg(all(test, tests_sim_world_techno))]
 #[path = "foot_patrol_tests.rs"]
 mod tests;
-
-/// Foot+5DC. Constructor4D3314 stores NULL; Load4DB5DA swizzles the saved
-/// Cell pointer. A mission change alone never clears it. The shared Dummy
-/// remains the same allocation when later map queries change its coordinates.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PatrolPost {
-    cell: Option<NativeCellIdentity>,
-}
-
-impl PatrolPost {
-    pub(crate) const fn cell(self) -> Option<NativeCellIdentity> {
-        self.cell
-    }
-}
 
 pub(super) fn mission_patrol(
     sim: &mut Simulation,
@@ -85,17 +71,13 @@ pub(super) fn mission_patrol(
     //reader4DC8C9 belongs to the old WaypointPath producer502160, for which
     //no enabled fresh-skirmish call has been established. That separate
     //legacy planning chain remains outside this handler's represented state.
-    let state = sim
-        .substrate
-        .entities
-        .get(id)
-        .unwrap()
-        .mission
-        .handler_state();
+    let state = sim.substrate.entities.mission(id).unwrap().handler_state();
     match state {
         0 => {
+            let (entity, status) = sim.substrate.entities.get_with_status(id).unwrap();
             let point = ground_pose::object_location(
-                sim.substrate.entities.get(id).unwrap(),
+                entity,
+                status.on_bridge(),
                 sim.map.resolved_terrain.as_ref(),
             );
             let candidate = scan(
@@ -111,7 +93,7 @@ pub(super) fn mission_patrol(
                 &sim.fog,
                 &sim.house_alliances,
                 &sim.active_wave_links,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.zone_grid.as_ref(),
                 sim.map.path_grid.as_deref(),
@@ -140,6 +122,7 @@ pub(super) fn mission_patrol(
                     sim.playfield_bounds(),
                     &sim.substrate.occupancy,
                     &sim.substrate.entities,
+                    &sim.substrate.spawn_managers,
                     &sim.bombs,
                     &sim.substrate.voxel_anims,
                     &sim.interner,
@@ -148,7 +131,7 @@ pub(super) fn mission_patrol(
                     &sim.fog,
                     &sim.house_alliances,
                     &sim.active_wave_links,
-                    &sim.team_script_vm,
+                    &*sim.team_script_vm,
                     &sim.houses,
                     sim.map.zone_grid.as_ref(),
                     sim.map.resolved_terrain.as_ref(),
@@ -178,7 +161,7 @@ pub(super) fn mission_patrol(
                     .unwrap()
                     .seldom
                     .patrol_post
-                    .cell = Some(post);
+                    .take_post(post);
                 if cell_bridge(sim.map.resolved_terrain.as_ref(), post)
                     && !should_bridge(
                         &sim.substrate.entities,
@@ -213,7 +196,7 @@ pub(super) fn mission_patrol(
                             .unwrap()
                             .seldom
                             .patrol_post
-                            .cell = None;
+                            .leave_post();
                         return 60;
                     };
                     post = found;
@@ -223,7 +206,7 @@ pub(super) fn mission_patrol(
                         .unwrap()
                         .seldom
                         .patrol_post
-                        .cell = Some(post);
+                        .take_post(post);
                 }
                 let actor = sim.substrate.entities.get(id).unwrap();
                 if actor.archive_target().is_none() {
@@ -256,13 +239,7 @@ pub(super) fn mission_patrol(
             }
         }
         1 => {
-            let held = sim
-                .substrate
-                .entities
-                .get(id)
-                .unwrap()
-                .attack_target
-                .target();
+            let held = sim.substrate.entities.attack_target_of(id);
             let object = held
                 .filter(|target| is_object(&sim.substrate.entities, &sim.terrain_objects, *target));
             let weapon = target_scan::select_weapon(
@@ -291,6 +268,7 @@ pub(super) fn mission_patrol(
                     sim.playfield_bounds(),
                     &sim.substrate.occupancy,
                     &sim.substrate.entities,
+                    &sim.substrate.spawn_managers,
                     &sim.bombs,
                     &sim.substrate.voxel_anims,
                     &sim.interner,
@@ -299,7 +277,7 @@ pub(super) fn mission_patrol(
                     &sim.fog,
                     &sim.house_alliances,
                     &sim.active_wave_links,
-                    &sim.team_script_vm,
+                    &*sim.team_script_vm,
                     &sim.houses,
                     sim.map.zone_grid.as_ref(),
                     sim.map.resolved_terrain.as_ref(),
@@ -313,15 +291,7 @@ pub(super) fn mission_patrol(
                     rules,
                 ) {
                     sim.approach_target(id, rules, ctx.overlay_registry, &mut ctx.effects);
-                    if sim
-                        .substrate
-                        .entities
-                        .get(id)
-                        .unwrap()
-                        .attack_target
-                        .target()
-                        .is_none()
-                    {
+                    if sim.substrate.entities.attack_target_of(id).is_none() {
                         let archive = sim.substrate.entities.get(id).unwrap().archive_target();
                         let _ = sim.assign_destination_represented(
                             id,
@@ -329,10 +299,11 @@ pub(super) fn mission_patrol(
                             rules,
                             &mut ctx.effects,
                         );
-                        let actor = sim.substrate.entities.get_mut(id).unwrap();
+                        let (actor, mission) =
+                            sim.substrate.entities.get_mut_with_mission(id).unwrap();
                         actor.set_archive_target(None);
-                        actor.seldom.patrol_post.cell = None;
-                        actor.mission.set_handler_state(0);
+                        actor.seldom.patrol_post.leave_post();
+                        mission.set_handler_state(0);
                         return 45;
                     }
                     return cadence(&sim.substrate, &mut sim.scenario_rng, id, rules);
@@ -340,15 +311,7 @@ pub(super) fn mission_patrol(
             }
             //4D465F rereads the raw pointer: an out-of-leash held target
             //does not scan, but an engineer setter which cleared it does.
-            if sim
-                .substrate
-                .entities
-                .get(id)
-                .unwrap()
-                .attack_target
-                .target()
-                .is_none()
-            {
+            if sim.substrate.entities.attack_target_of(id).is_none() {
                 let point = post_coords(
                     &sim.substrate.entities,
                     sim.map.resolved_terrain.as_ref(),
@@ -367,7 +330,7 @@ pub(super) fn mission_patrol(
                     &sim.fog,
                     &sim.house_alliances,
                     &sim.active_wave_links,
-                    &sim.team_script_vm,
+                    &*sim.team_script_vm,
                     &sim.houses,
                     sim.map.zone_grid.as_ref(),
                     sim.map.path_grid.as_deref(),
@@ -396,6 +359,7 @@ pub(super) fn mission_patrol(
                         sim.playfield_bounds(),
                         &sim.substrate.occupancy,
                         &sim.substrate.entities,
+                        &sim.substrate.spawn_managers,
                         &sim.bombs,
                         &sim.substrate.voxel_anims,
                         &sim.interner,
@@ -404,7 +368,7 @@ pub(super) fn mission_patrol(
                         &sim.fog,
                         &sim.house_alliances,
                         &sim.active_wave_links,
-                        &sim.team_script_vm,
+                        &*sim.team_script_vm,
                         &sim.houses,
                         sim.map.zone_grid.as_ref(),
                         sim.map.resolved_terrain.as_ref(),
@@ -471,7 +435,7 @@ pub(super) fn mission_patrol(
                 sim.playfield_bounds(),
                 &sim.substrate.entities,
                 &sim.interner,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.zone_grid.as_ref(),
                 sim.map.resolved_terrain.as_ref(),
@@ -486,7 +450,7 @@ pub(super) fn mission_patrol(
                 sim.playfield_bounds(),
                 &sim.substrate.entities,
                 &sim.interner,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.zone_grid.as_ref(),
                 sim.map.resolved_terrain.as_ref(),
@@ -529,7 +493,7 @@ pub(super) fn mission_patrol(
                 &sim.fog,
                 &sim.house_alliances,
                 &sim.active_wave_links,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.zone_grid.as_ref(),
                 sim.map.path_grid.as_deref(),
@@ -558,6 +522,7 @@ pub(super) fn mission_patrol(
                     sim.playfield_bounds(),
                     &sim.substrate.occupancy,
                     &sim.substrate.entities,
+                    &sim.substrate.spawn_managers,
                     &sim.bombs,
                     &sim.substrate.voxel_anims,
                     &sim.interner,
@@ -566,7 +531,7 @@ pub(super) fn mission_patrol(
                     &sim.fog,
                     &sim.house_alliances,
                     &sim.active_wave_links,
-                    &sim.team_script_vm,
+                    &*sim.team_script_vm,
                     &sim.houses,
                     sim.map.zone_grid.as_ref(),
                     sim.map.resolved_terrain.as_ref(),
@@ -605,10 +570,10 @@ pub(super) fn mission_patrol(
                     rules,
                     &mut ctx.effects,
                 );
-                let actor = sim.substrate.entities.get_mut(id).unwrap();
+                let (actor, mission) = sim.substrate.entities.get_mut_with_mission(id).unwrap();
                 actor.set_archive_target(None);
-                actor.seldom.patrol_post.cell = None;
-                actor.mission.set_handler_state(0);
+                actor.seldom.patrol_post.leave_post();
+                mission.set_handler_state(0);
             }
         }
         3 => {
@@ -636,7 +601,7 @@ fn post_of(entities: &EntityStore, id: u64) -> NativeCellIdentity {
         .unwrap()
         .seldom
         .patrol_post
-        .cell
+        .cell()
         .expect("Patrol states1/2 require the retained post")
 }
 
@@ -687,7 +652,7 @@ fn scan(
     fog: &FogState,
     alliances: &HouseAlliances,
     active_wave_links: &ActiveWaveLinks,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid: Option<&PathGrid>,
@@ -739,21 +704,20 @@ fn threat_range(
     let object = interner
         .object_type(actor.type_ref(), rules)
         .expect("Patrol type");
-    let ranges = if object.guard_range.is_none_or(|range| range.to_bits() == 0) {
-        std::array::from_fn(|index| {
-            crate::sim::combat::combat_weapon::weapon_range(
-                actor,
-                object,
-                index as i32,
-                entities,
-                rules,
-                interner,
-            )
-        })
+    let weapon_range = if crate::sim::combat::threat_range::guard_range_leptons(object, false) == 0
+    {
+        crate::sim::combat::threat_range::guard_weapon_range(
+            actor, object, entities, rules, interner,
+        )
     } else {
-        [0, 0]
+        0
     };
-    crate::sim::combat::threat_range::threat_range_leptons(object, 2, ranges)
+    crate::sim::combat::threat_range::threat_range_leptons(
+        object,
+        2,
+        weapon_range,
+        Some(crate::sim::mission::MissionType::Patrol),
+    )
 }
 
 /// Virtual+BC with null requester: a tube Foot returns before either ground
@@ -800,7 +764,7 @@ fn should_bridge(
         &cells,
         navigation,
         current,
-        actor.is_some_and(|a| a.on_bridge()),
+        entities.on_bridge(id),
         false,
     )
     .expect("Patrol bridge ground")
@@ -810,6 +774,7 @@ fn qualifies(
     playfield_bounds: Option<PlayfieldBounds>,
     occupancy: &OccupancyGrid,
     entities: &EntityStore,
+    spawn_managers: &crate::sim::spawn_manager::SpawnManagerStore,
     bombs: &crate::sim::bomb::BombList,
     voxel_anims: &VoxelAnimStore,
     interner: &StringInterner,
@@ -818,7 +783,7 @@ fn qualifies(
     fog: &FogState,
     alliances: &HouseAlliances,
     active_wave_links: &ActiveWaveLinks,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     terrain: Option<&ResolvedTerrainGrid>,
@@ -834,6 +799,7 @@ fn qualifies(
     if target_scan::can_fire_at(
         occupancy,
         entities,
+        spawn_managers,
         bombs,
         voxel_anims,
         interner,
@@ -929,7 +895,7 @@ fn zone_cost(
     playfield_bounds: Option<PlayfieldBounds>,
     entities: &EntityStore,
     interner: &StringInterner,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     terrain: Option<&ResolvedTerrainGrid>,
@@ -1040,9 +1006,9 @@ fn healthy_allied_building_for_engineer(
     let TargetKind::Entity(target) = target else {
         return false;
     };
-    let Some(building) = entities
-        .get(target)
-        .filter(|t| t.category() == EntityCategory::Structure)
+    let Some((building, building_core)) = entities
+        .get_with_core(target)
+        .filter(|(t, _)| t.category() == EntityCategory::Structure)
     else {
         return false;
     };
@@ -1058,18 +1024,14 @@ fn healthy_allied_building_for_engineer(
         .object_type(building.type_ref(), rules)
         .expect("Patrol building type")
         .strength;
-    building
-        .health
+    building_core
+        .health()
         .compare_ratio(strength, rules.general.condition_red)
         == crate::util::native_x87::MaskedX87Ordering::Greater
 }
 
 fn set_state(entities: &mut EntityStore, id: u64, state: u32) {
-    entities
-        .get_mut(id)
-        .unwrap()
-        .mission
-        .set_handler_state(state);
+    entities.mission_mut(id).unwrap().set_handler_state(state);
 }
 
 /// Enter_Idle_Mode, then state 3 on whatever mission it leaves, left for

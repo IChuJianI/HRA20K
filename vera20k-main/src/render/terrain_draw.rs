@@ -5,7 +5,9 @@
 //! destination.
 //! Live tactical Depth32Float remains the only Z authority. wgpu 27 requires
 //! full-size depth copies, so scissored MRT passes snapshot conservative rects
-//! into integer color and float depth scratch while live Z is not attached.
+//! into integer color and depth scratch while live Z is not attached. The depth
+//! scratch is R32Uint holding the float's bits: OpenGL compatibility mode
+//! offers no float colour target, and the bits round-trip exactly.
 //! Terrain edits use dependency waves, in which an edit replays the earlier
 //! edits it overlaps per pixel where it can do so exactly. Read-only Bullet
 //! edits, and read-write intervals that would need more waves, draw in command
@@ -29,30 +31,33 @@ mod packed;
 #[path = "terrain_submission.rs"]
 mod submission;
 #[path = "terrain_surface_lines.rs"]
-mod surface_lines;
-pub(crate) use batching::TerrainBatchStats;
+pub mod surface_lines;
+#[path = "terrain_translucent.rs"]
+mod translucent;
+pub use batching::TerrainBatchStats;
 use batching::{TerrainBatches, TerrainCommand, WINDOW};
-pub(crate) use ion_blasts::IonBlastDraw;
-pub(crate) use packed::{
-    PackedComposite, PackedCompositePiece, PackedSpriteKind, packed_joins_waves,
-};
+pub use ion_blasts::IonBlastDraw;
+#[cfg(any(test, feature = "test-support", feature = "perf"))]
+pub use packed::PackedFrameStats;
+pub use packed::{PackedComposite, PackedCompositePiece, PackedSpriteKind};
 use submission::PassSubmission;
-pub(crate) use submission::SHARED_MEMORY_PASSES_PER_SUBMISSION;
-pub(crate) use surface_lines::SurfaceLineBatch;
+pub use submission::SHARED_MEMORY_PASSES_PER_SUBMISSION;
+pub use surface_lines::SurfaceLineBatch;
+pub use translucent::{TranslucentShpCommand, translucent_shp_eligible};
 
 // WebGL2's reduction: high16 bits select the final admitted body; low16 retain
 // its native word.
 const READ_ONLY_COMMAND_LIMIT: usize = u16::MAX as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TerrainPiece {
+pub enum TerrainPiece {
     Body,
     Shadow,
 }
 
 /// Frame-local draw data; atlas identity never participates in ordering.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct DestinationEditCommand {
+pub struct DestinationEditCommand {
     pub index: u32,
     pub piece: TerrainPiece,
     pub render_z: RenderZPolicy,
@@ -138,7 +143,187 @@ fn replays<'a>(
         && atlas(earlier.atlas_slot).is_some_and(texel_per_pixel)
 }
 
-struct Targets {
+/// Reusable screen-tile grid backing `ObjectStages` and status batching across
+/// Display layers and frames. Uses `u16` cells and a dirty row span so both
+/// scans auto-vectorize with zero `touched`-list bookkeeping.
+pub struct StageTileGrid {
+    columns: u32,
+    rows: u32,
+    grid: Vec<u16>,
+    dirty_y0: usize,
+    dirty_y1: usize,
+}
+
+impl Default for StageTileGrid {
+    fn default() -> Self {
+        Self {
+            columns: 0,
+            rows: 0,
+            grid: Vec::new(),
+            dirty_y0: usize::MAX,
+            dirty_y1: 0,
+        }
+    }
+}
+
+impl StageTileGrid {
+    /// Prepare a zeroed grid for attachment `size` at `tile`-pixel resolution.
+    pub fn prepare(&mut self, size: [u32; 2], tile: u32) -> (u32, u32, &mut [u16]) {
+        self.clear_dirty();
+        let columns = size[0].div_ceil(tile).max(1);
+        let rows = size[1].div_ceil(tile).max(1);
+        if self.columns != columns || self.rows != rows {
+            self.columns = columns;
+            self.rows = rows;
+            let cells = (columns as usize)
+                .checked_mul(rows as usize)
+                .expect("stage tile grid fits address space");
+            self.grid.clear();
+            self.grid.resize(cells, 0);
+        }
+        (self.columns, self.rows, &mut self.grid)
+    }
+
+    pub fn prepare_raw(&mut self) -> (u32, u32, &mut [u16]) {
+        (self.columns, self.rows, &mut self.grid)
+    }
+
+    pub fn mark_dirty_rows(&mut self, y0: usize, y1: usize) {
+        if self.dirty_y0 > self.dirty_y1 {
+            self.dirty_y0 = y0;
+            self.dirty_y1 = y1;
+        } else {
+            self.dirty_y0 = self.dirty_y0.min(y0);
+            self.dirty_y1 = self.dirty_y1.max(y1);
+        }
+    }
+
+    pub fn clear_dirty(&mut self) {
+        if self.dirty_y0 <= self.dirty_y1 && !self.grid.is_empty() {
+            let cols = self.columns as usize;
+            let start = self.dirty_y0 * cols;
+            let end = ((self.dirty_y1 + 1) * cols).min(self.grid.len());
+            if start < end {
+                self.grid[start..end].fill(0);
+            }
+        }
+        self.dirty_y0 = usize::MAX;
+        self.dirty_y1 = 0;
+    }
+}
+
+/// One pixel-aligned rectangle converted to NDC (`[left, top, right, bottom]`)
+/// for instanced snapshot, clear, and resolve quad passes.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct NdcRect {
+    bounds: [f32; 4],
+}
+
+pub(super) const NDC_RECT_ATTRIBUTES: [wgpu::VertexAttribute; 1] =
+    wgpu::vertex_attr_array![0 => Float32x4];
+
+pub(super) fn ndc_rect_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<NdcRect>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &NDC_RECT_ATTRIBUTES,
+    }
+}
+
+pub(super) fn pixel_rect_ndc([x, y, width, height]: [u32; 4], [sw, sh]: [u32; 2]) -> NdcRect {
+    let inv_w = 2.0 / sw.max(1) as f32;
+    let inv_h = 2.0 / sh.max(1) as f32;
+    NdcRect {
+        bounds: [
+            x as f32 * inv_w - 1.0,
+            1.0 - y as f32 * inv_h,
+            (x + width) as f32 * inv_w - 1.0,
+            1.0 - (y + height) as f32 * inv_h,
+        ],
+    }
+}
+
+/// Per-frame chunked vertex buffer pool; each `push` receives a unique slice
+/// that remains immutable until the next `begin_frame` after submission.
+pub(super) struct InstanceChunkBuffer<T> {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    label: &'static str,
+    chunk_capacity: usize,
+    chunks: Vec<(wgpu::Buffer, usize)>,
+    chunk: usize,
+    cursor: usize,
+    _marker: std::marker::PhantomData<T>,
+}
+
+impl<T: bytemuck::Pod> InstanceChunkBuffer<T> {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &'static str,
+        chunk_capacity: usize,
+    ) -> Self {
+        Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            label,
+            chunk_capacity: chunk_capacity.max(1),
+            chunks: Vec::new(),
+            chunk: 0,
+            cursor: 0,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.chunk = 0;
+        self.cursor = 0;
+    }
+
+    pub(super) fn push(&mut self, items: &[T]) -> (usize, std::ops::Range<u32>) {
+        if items.is_empty() {
+            return (0, 0..0);
+        }
+        let needed = items.len();
+        loop {
+            if self.chunk == self.chunks.len() {
+                let cap = needed.max(self.chunk_capacity);
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(self.label),
+                    size: (cap * std::mem::size_of::<T>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.chunks.push((buffer, cap));
+                self.cursor = 0;
+                break;
+            }
+            let cap = self.chunks[self.chunk].1;
+            if cap - self.cursor >= needed {
+                break;
+            }
+            self.chunk += 1;
+            self.cursor = 0;
+        }
+        let start = self.cursor;
+        let end = start + needed;
+        let offset = (start * std::mem::size_of::<T>()) as u64;
+        self.queue.write_buffer(
+            &self.chunks[self.chunk].0,
+            offset,
+            bytemuck::cast_slice(items),
+        );
+        self.cursor = end;
+        (self.chunk, start as u32..end as u32)
+    }
+
+    pub(super) fn buffer(&self, chunk: usize) -> &wgpu::Buffer {
+        &self.chunks[chunk].0
+    }
+}
+
+pub(super) struct Targets {
     source_color: wgpu::Texture,
     source_depth: wgpu::TextureView,
     _encoded_source: wgpu::TextureView,
@@ -186,6 +371,7 @@ struct DepthEditPipelines {
 /// WebGL2's read-only intervals (`TerrainDrawRenderer::reduce_read_only`).
 struct ReadOnlyReduction {
     snapshot: wgpu::RenderPipeline,
+    smooth_snapshot: wgpu::RenderPipeline,
     body: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
     resolve: wgpu::RenderPipeline,
@@ -196,21 +382,28 @@ struct ReadOnlyReduction {
 /// Derived destination scratch for another native surface. The surface owner
 /// retains this beside its attachments; switching outputs never replaces the
 /// tactical scratch or creates a second destination-edit renderer.
-pub(crate) struct PackedSurface {
+pub struct PackedSurface {
     targets: Targets,
     stencil: packed::Stencil,
+    /// Cached bind group over `targets` and `stencil` for packed resolves.
+    packed_bind_group: wgpu::BindGroup,
     /// Surface pixels per camera pixel. Whole for the sidebars drawn at a
     /// whole multiple; the sidebar's Large size is 1.5, whose pieces straddle
     /// fractional surface pixels, so their rectangles round outward.
     scale: f32,
 }
 
-pub(crate) struct TerrainDrawRenderer {
+pub struct TerrainDrawRenderer {
     snapshot_pipeline: wgpu::RenderPipeline,
+    smooth_snapshot_pipeline: wgpu::RenderPipeline,
     /// The same snapshot into attachments 2 and 3 of the packed source pass,
     /// beside its stencil (`packed::PackedSpriteGpu`). `None` on WebGL2,
     /// which snapshots in a pass of its own.
     packed_snapshot_pipeline: Option<wgpu::RenderPipeline>,
+    smooth_packed_snapshot_pipeline: Option<wgpu::RenderPipeline>,
+    /// Whether tactical destination snapshots preserve 24-bit RGB888 words
+    /// instead of quantizing through RGB565 (active only with smooth lighting).
+    smooth_lighting: bool,
     body_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     /// The browser WebGL2 fallback's read-only reduction.
@@ -233,13 +426,21 @@ pub(crate) struct TerrainDrawRenderer {
     /// negative candidates and also draws its wrapped variant.
     depth_commands: Vec<(TerrainCommand, bool)>,
     submission: PassSubmission,
+    /// Per-frame instanced rect pool shared by snapshot, clear and resolve passes.
+    rects: InstanceChunkBuffer<NdcRect>,
+    rect_scratch: Vec<NdcRect>,
+    /// Reusable `ObjectStages` tile grid owned across Display layers and frames.
+    stage_grid: StageTileGrid,
     surface_lines: surface_lines::SurfaceLineGpu,
     ion_blasts: ion_blasts::IonBlastGpu,
     packed: packed::PackedSpriteGpu,
+    translucent: translucent::TranslucentShpGpu,
+    #[cfg(any(test, feature = "test-support", feature = "perf"))]
+    packed_stats: PackedFrameStats,
 }
 
 impl TerrainDrawRenderer {
-    pub(crate) fn new(
+    pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
@@ -282,7 +483,7 @@ impl TerrainDrawRenderer {
             label: Some("Terrain immutable piece snapshot"),
             entries: &[
                 entry(0, wgpu::TextureSampleType::Uint),
-                entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                entry(1, wgpu::TextureSampleType::Uint),
             ],
         });
         let webgl = super::gpu::webgl_fallback(device);
@@ -305,7 +506,7 @@ impl TerrainDrawRenderer {
         };
         let snapshot_targets = [
             target(wgpu::TextureFormat::R32Uint),
-            target(wgpu::TextureFormat::R32Float),
+            target(wgpu::TextureFormat::R32Uint),
             target(wgpu::TextureFormat::R32Uint),
             target(wgpu::TextureFormat::R8Unorm),
         ];
@@ -319,10 +520,11 @@ impl TerrainDrawRenderer {
         // The packed stencil words and candidates stay as its draws left them.
         let packed_snapshot_targets = [
             kept(wgpu::TextureFormat::R32Uint),
-            kept(wgpu::TextureFormat::R32Float),
+            kept(wgpu::TextureFormat::R32Uint),
             target(wgpu::TextureFormat::R32Uint),
-            target(wgpu::TextureFormat::R32Float),
+            target(wgpu::TextureFormat::R32Uint),
         ];
+        let rect_buffers = [Some(ndc_rect_layout())];
         let snapshot_pipeline = |fragment, layout: &wgpu::PipelineLayout, targets| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("Terrain piece snapshot"),
@@ -330,7 +532,7 @@ impl TerrainDrawRenderer {
                 vertex: wgpu::VertexState {
                     module: &snapshot_shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[],
+                    buffers: &rect_buffers,
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -352,9 +554,7 @@ impl TerrainDrawRenderer {
             device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("Terrain signed Z and packed destination edit"),
-                source: wgpu::ShaderSource::Wgsl(
-                    super::webgl::camera_source(device, edit_source(webgl)).into(),
-                ),
+                source: wgpu::ShaderSource::Wgsl(edit_source(webgl).into()),
             },
         );
         let edit_records = super::uniform_windows::UniformWindows::new(
@@ -493,6 +693,11 @@ impl TerrainDrawRenderer {
                     &snapshot_pipeline_layout,
                     &snapshot_targets[..],
                 ),
+                smooth_snapshot: snapshot_pipeline(
+                    "fs_read_only_smooth",
+                    &snapshot_pipeline_layout,
+                    &snapshot_targets[..],
+                ),
                 body: reduction(
                     "fs_read_only_body",
                     &body_layout,
@@ -520,7 +725,7 @@ impl TerrainDrawRenderer {
                     vertex: wgpu::VertexState {
                         module: &resolve_shader,
                         entry_point: Some("vs_main"),
-                        buffers: &[],
+                        buffers: &rect_buffers,
                         compilation_options: Default::default(),
                     },
                     fragment: Some(wgpu::FragmentState {
@@ -640,7 +845,7 @@ impl TerrainDrawRenderer {
                 vertex: wgpu::VertexState {
                     module: &resolve_shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[],
+                    buffers: &rect_buffers,
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -689,6 +894,11 @@ impl TerrainDrawRenderer {
                 &snapshot_pipeline_layout,
                 &snapshot_targets[..2],
             ),
+            smooth_snapshot_pipeline: snapshot_pipeline(
+                "fs_main_smooth",
+                &snapshot_pipeline_layout,
+                &snapshot_targets[..2],
+            ),
             packed_snapshot_pipeline: (!webgl).then(|| {
                 snapshot_pipeline(
                     "fs_packed_snapshot",
@@ -696,6 +906,14 @@ impl TerrainDrawRenderer {
                     &packed_snapshot_targets,
                 )
             }),
+            smooth_packed_snapshot_pipeline: (!webgl).then(|| {
+                snapshot_pipeline(
+                    "fs_packed_snapshot_smooth",
+                    &snapshot_pipeline_layout,
+                    &packed_snapshot_targets,
+                )
+            }),
+            smooth_lighting: false,
             body_pipeline: pipeline("fs_body", true),
             shadow_pipeline: pipeline("fs_shadow", true),
             read_only,
@@ -712,6 +930,15 @@ impl TerrainDrawRenderer {
             ),
             ion_blasts: ion_blasts::IonBlastGpu::new(device, format, &snapshot_layout),
             packed: packed::PackedSpriteGpu::new(device, queue, format, batch),
+            translucent: translucent::TranslucentShpGpu::new(
+                device,
+                queue,
+                format,
+                batch,
+                &snapshot_layout,
+            ),
+            #[cfg(any(test, feature = "test-support", feature = "perf"))]
+            packed_stats: PackedFrameStats::default(),
             source_layout,
             snapshot_layout,
             targets: None,
@@ -721,6 +948,9 @@ impl TerrainDrawRenderer {
             depth,
             depth_commands: Vec::new(),
             submission: PassSubmission::new(device, queue),
+            rects: InstanceChunkBuffer::new(device, queue, "Terrain rect instances", 2048),
+            rect_scratch: Vec::new(),
+            stage_grid: StageTileGrid::default(),
             camera: CameraUniform {
                 screen_size: [1.0, 1.0],
                 camera_pos: [0.0, 0.0],
@@ -731,14 +961,66 @@ impl TerrainDrawRenderer {
 
                 native_z_origin_y: 0.0,
                 native_z_pan: 0.0,
+                subpixel_offset: [0.0; 2],
             },
         }
+    }
+
+    /// Enable or disable band-free 24-bit RGB888 tactical snapshots for shadows
+    /// and translucent replays. Classic retail mode keeps this `false`.
+    pub fn set_smooth_lighting(&mut self, enabled: bool) {
+        self.smooth_lighting = enabled;
+    }
+
+    pub(super) fn tactical_snapshot_pipeline(&self) -> &wgpu::RenderPipeline {
+        if self.smooth_lighting {
+            &self.smooth_snapshot_pipeline
+        } else {
+            &self.snapshot_pipeline
+        }
+    }
+
+    pub(super) fn active_packed_snapshot_pipeline(
+        &self,
+        is_ui_surface: bool,
+    ) -> Option<&wgpu::RenderPipeline> {
+        if self.smooth_lighting && !is_ui_surface {
+            self.smooth_packed_snapshot_pipeline.as_ref()
+        } else {
+            self.packed_snapshot_pipeline.as_ref()
+        }
+    }
+
+    /// Reusable screen-tile grid for `ObjectStages` planning.
+    pub fn stage_tile_grid_mut(&mut self) -> &mut StageTileGrid {
+        &mut self.stage_grid
+    }
+
+    pub(super) fn push_ndc_rects(
+        &mut self,
+        size: [u32; 2],
+        rects: impl IntoIterator<Item = [u32; 4]>,
+    ) -> (usize, std::ops::Range<u32>) {
+        self.rect_scratch.clear();
+        self.rect_scratch
+            .extend(rects.into_iter().map(|rect| pixel_rect_ndc(rect, size)));
+        self.rects.push(&self.rect_scratch)
+    }
+
+    pub(super) fn target_size(&self) -> [u32; 2] {
+        let size = self
+            .targets
+            .as_ref()
+            .expect("terrain prepare precedes drawing")
+            .source_color
+            .size();
+        [size.width, size.height]
     }
 
     /// Every pixel one ordinary sprite or destination edit reads or writes:
     /// its quad as the sprite vertex shaders place it, clipped to `tactical`.
     /// `None` when it draws nothing.
-    pub(crate) fn piece_footprint(
+    pub fn piece_footprint(
         &self,
         instance: &SpriteInstance,
         tactical: [u32; 4],
@@ -748,44 +1030,46 @@ impl TerrainDrawRenderer {
 
     /// App-owned ordinary passes share the same bounded submission budget.
     /// The caller must have ended its render pass; attachments resume with Load.
-    pub(crate) fn note_external_passes(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        passes: usize,
-    ) {
+    pub fn note_external_passes(&mut self, encoder: &mut wgpu::CommandEncoder, passes: usize) {
         self.submission.note_closed_passes(encoder, passes);
     }
 
     /// Wall time of the bounded submissions made since the last `prepare`.
-    pub(crate) fn frame_submit_time(&self) -> crate::util::time::Duration {
+    pub fn frame_submit_time(&self) -> crate::util::time::Duration {
         self.submission.submit_time()
     }
 
     /// Mark the GPU's spans in the command buffers the bounded submissions
     /// split off, so a split frame's GPU time adds up all of them.
-    pub(crate) fn set_gpu_timer(&mut self, timer: crate::render::gpu_timer::GpuTimer) {
+    pub fn set_gpu_timer(&mut self, timer: crate::render::gpu_timer::GpuTimer) {
         self.submission.timer = timer;
     }
 
     /// Closed passes per command buffer (`terrain_submission`): fewer on a GPU
     /// that draws from the system's memory, so Windows' timeout judges short
     /// buffers.
-    pub(crate) fn set_passes_per_submission(&mut self, passes: usize) {
+    pub fn set_passes_per_submission(&mut self, passes: usize) {
         self.submission.set_passes_per_submission(passes);
     }
 
-    pub(crate) fn submissions(&self) -> usize {
+    pub fn submissions(&self) -> usize {
         self.submission.submissions()
     }
 
     /// Every pass closed since the last `prepare`, ordinary passes included.
-    pub(crate) fn closed_passes(&self) -> usize {
+    pub fn closed_passes(&self) -> usize {
         self.submission.closed_passes()
+    }
+
+    /// Tactical packed composite counters accumulated since the last `prepare`.
+    #[cfg(any(test, feature = "test-support", feature = "perf"))]
+    pub fn packed_frame_stats(&self) -> PackedFrameStats {
+        self.packed_stats
     }
 
     /// Called after composition resize and after the optional upscale depth
     /// swap. Bindings track both concrete source handles, not only dimensions.
-    pub(crate) fn prepare(
+    pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         color: &wgpu::Texture,
@@ -793,7 +1077,13 @@ impl TerrainDrawRenderer {
         camera: CameraUniform,
     ) {
         self.submission.reset_frame();
+        self.rects.begin_frame();
         self.packed.begin_frame();
+        self.translucent.begin_frame();
+        #[cfg(any(test, feature = "test-support", feature = "perf"))]
+        {
+            self.packed_stats = PackedFrameStats::default();
+        }
         self.edit_records.begin_frame();
         self.camera = camera;
         if self
@@ -803,24 +1093,29 @@ impl TerrainDrawRenderer {
         {
             return;
         }
-        self.packed.prepare(color.size());
-        self.targets = Some(self.create_targets(device, color, depth));
+        let targets = self.create_targets(device, color, depth);
+        self.packed.prepare(color.size(), &targets);
+        self.targets = Some(targets);
     }
 
     /// Attach output-local derived scratch without changing the tactical
     /// camera, frame counters or primary target. Recreate only on resize.
     /// `scale` is the surface's pixels per camera pixel (the sidebar's at the
     /// window's pixels, `SidebarFrame::in_window`).
-    pub(crate) fn create_packed_surface(
+    pub fn create_packed_surface(
         &self,
         device: &wgpu::Device,
         color: &wgpu::Texture,
         depth: &wgpu::TextureView,
         scale: f32,
     ) -> PackedSurface {
+        let targets = self.create_targets(device, color, depth);
+        let stencil = self.packed.create_stencil(color.size());
+        let packed_bind_group = self.packed.create_transaction_bind_group(&targets, &stencil);
         PackedSurface {
-            targets: self.create_targets(device, color, depth),
-            stencil: self.packed.create_stencil(color.size()),
+            targets,
+            stencil,
+            packed_bind_group,
             scale: scale.max(1.0),
         }
     }
@@ -862,7 +1157,7 @@ impl TerrainDrawRenderer {
                 .create_view(&Default::default())
         };
         let words = scratch(wgpu::TextureFormat::R32Uint);
-        let scratch_depth = scratch(wgpu::TextureFormat::R32Float);
+        let scratch_depth = scratch(wgpu::TextureFormat::R32Uint);
         let binding = |binding, view| wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
@@ -923,7 +1218,7 @@ impl TerrainDrawRenderer {
 
     /// Whether edits can draw against the live depth test: read-write
     /// intervals needing two or more waves, and [`Self::draw_interval_tail`].
-    pub(crate) fn depth_tested_edits(&self) -> bool {
+    pub fn depth_tested_edits(&self) -> bool {
         self.depth.is_some()
     }
 
@@ -935,7 +1230,7 @@ impl TerrainDrawRenderer {
     /// (`draw_read_write`). A maximal ReadOnly interval draws against the
     /// live depth test too, which it leaves as it found it (`draw_read_only`);
     /// command sequence, never instance/atlas index, selects its order.
-    pub(crate) fn draw_span<'a>(
+    pub fn draw_span<'a>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
@@ -958,7 +1253,7 @@ impl TerrainDrawRenderer {
 
     /// [`Self::draw_span`], leaving the draws of its last pass, which only
     /// write the live attachments, for the caller's next pass over them.
-    pub(crate) fn draw_span_tail<'a>(
+    pub fn draw_span_tail<'a>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
@@ -984,7 +1279,7 @@ impl TerrainDrawRenderer {
             if draw.render_z == RenderZPolicy::ReadOnly {
                 if self.batches.stats().pieces != 0 {
                     stats.accumulate(self.draw_read_write(
-                        encoder, color, depth, batch, atlas, buffer, instances, &mut tail,
+                        encoder, color, depth, batch, atlas, buffer, instances, tactical, &mut tail,
                     ));
                     self.batches.begin_span(size);
                 }
@@ -992,15 +1287,15 @@ impl TerrainDrawRenderer {
                 if self.read_only.is_some()
                     && self.read_only_commands.len() == READ_ONLY_COMMAND_LIMIT
                 {
-                    stats.accumulate(
-                        self.draw_read_only(encoder, color, depth, batch, atlas, buffer, &mut tail),
-                    );
+                    stats.accumulate(self.draw_read_only(
+                        encoder, color, depth, batch, atlas, buffer, tactical, &mut tail,
+                    ));
                 }
                 continue;
             }
-            stats.accumulate(
-                self.draw_read_only(encoder, color, depth, batch, atlas, buffer, &mut tail),
-            );
+            stats.accumulate(self.draw_read_only(
+                encoder, color, depth, batch, atlas, buffer, tactical, &mut tail,
+            ));
             let camera = self.camera;
             if self.batches.push_replaying(command, |earlier, later| {
                 replays(&camera, instances, atlas, earlier, later)
@@ -1013,7 +1308,7 @@ impl TerrainDrawRenderer {
                 // scissor exceeds the prepared attachment; do not index a grid
                 // or let a malformed input weaken any overlap dependency.
                 stats.accumulate(self.draw_read_write(
-                    encoder, color, depth, batch, atlas, buffer, instances, &mut tail,
+                    encoder, color, depth, batch, atlas, buffer, instances, tactical, &mut tail,
                 ));
                 stats.passes += self.draw_wave(
                     encoder,
@@ -1023,6 +1318,7 @@ impl TerrainDrawRenderer {
                     atlas,
                     buffer,
                     vec![command],
+                    tactical,
                     |command| EditRecord::new(&instances[command.draw.index as usize], command),
                     &mut tail,
                 );
@@ -1032,11 +1328,11 @@ impl TerrainDrawRenderer {
             }
         }
         stats.accumulate(self.draw_read_write(
-            encoder, color, depth, batch, atlas, buffer, instances, &mut tail,
+            encoder, color, depth, batch, atlas, buffer, instances, tactical, &mut tail,
         ));
-        stats.accumulate(
-            self.draw_read_only(encoder, color, depth, batch, atlas, buffer, &mut tail),
-        );
+        stats.accumulate(self.draw_read_only(
+            encoder, color, depth, batch, atlas, buffer, tactical, &mut tail,
+        ));
         (stats, tail)
     }
 
@@ -1046,7 +1342,7 @@ impl TerrainDrawRenderer {
     /// body edit does (`fs_counted`), so the words snapshot and resolve leave
     /// what the original sequence of stores and halvings leaves. VERA
     /// scheduling only: `draw_body` records the caller's body `u32`.
-    pub(crate) fn draw_interval_tail<'a>(
+    pub fn draw_interval_tail<'a>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
@@ -1076,7 +1372,8 @@ impl TerrainDrawRenderer {
             batch,
             atlas,
             buffer,
-            steps.iter().copied(),
+            &steps,
+            tactical,
             draw_body,
             &mut tail,
         );
@@ -1129,10 +1426,12 @@ impl TerrainDrawRenderer {
         atlas: &impl Fn(usize) -> Option<&'texture BatchTexture>,
         buffer: &wgpu::Buffer,
         instances: &[SpriteInstance],
+        tactical: [u32; 4],
         tail: &mut Option<LiveTail>,
     ) -> TerrainBatchStats {
         let stats = if self.batches.stats().waves > 1 && !self.depth_commands.is_empty() {
             let commands = std::mem::take(&mut self.depth_commands);
+            let steps: Vec<_> = edit_steps(&commands).collect();
             let stats = self.draw_depth_run(
                 encoder,
                 color,
@@ -1140,14 +1439,17 @@ impl TerrainDrawRenderer {
                 batch,
                 atlas,
                 buffer,
-                edit_steps(&commands),
+                &steps,
+                tactical,
                 no_bodies,
                 tail,
             );
             self.depth_commands = commands;
             stats
         } else {
-            self.draw_scheduled(encoder, color, depth, batch, atlas, buffer, instances, tail)
+            self.draw_scheduled(
+                encoder, color, depth, batch, atlas, buffer, instances, tactical, tail,
+            )
         };
         self.depth_commands.clear();
         stats
@@ -1160,6 +1462,7 @@ impl TerrainDrawRenderer {
     /// a words snapshot of the result and the resolve tail then halve each
     /// pixel once per shadow admitted after its last admitted body, which is
     /// what the original sequence of body stores and halvings leaves.
+    #[allow(clippy::too_many_arguments)]
     fn draw_depth_run<'texture>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1168,7 +1471,8 @@ impl TerrainDrawRenderer {
         batch: &BatchRenderer,
         atlas: &impl Fn(usize) -> Option<&'texture BatchTexture>,
         buffer: &wgpu::Buffer,
-        steps: impl Iterator<Item = DepthStep> + Clone,
+        steps: &[DepthStep],
+        tactical: [u32; 4],
         mut draw_body: impl FnMut(&mut wgpu::RenderPass<'_>, u32),
         tail: &mut Option<LiveTail>,
     ) -> TerrainBatchStats {
@@ -1177,19 +1481,17 @@ impl TerrainDrawRenderer {
         if let Some(previous) = tail.take() {
             passes += self.flush_tail(encoder, color, depth, previous, batch, atlas, buffer);
         }
-        let gpu = self
-            .depth
-            .as_ref()
-            .expect("depth-tested edits have pipelines");
-        let targets = self
-            .targets
-            .as_ref()
-            .expect("prepare precedes destination drawing");
-        let (counts, _) = targets
-            .shadow_counts
-            .as_ref()
-            .expect("depth-tested edits have shadow counts");
-        let attachment = |view, load| {
+        let size = self.target_size();
+        let max_w = size[0].min(self.camera.screen_size[0].max(0.0) as u32);
+        let max_h = size[1].min(self.camera.screen_size[1].max(0.0) as u32);
+        let clip_x = tactical[0].min(max_w);
+        let clip_y = tactical[1].min(max_h);
+        let clip_w = tactical[2].min(max_w.saturating_sub(clip_x));
+        let clip_h = tactical[3].min(max_h.saturating_sub(clip_y));
+        fn depth_attachment<'v>(
+            view: &'v wgpu::TextureView,
+            load: wgpu::LoadOp<wgpu::Color>,
+        ) -> Option<wgpu::RenderPassColorAttachment<'v>> {
             Some(wgpu::RenderPassColorAttachment {
                 view,
                 resolve_target: None,
@@ -1199,13 +1501,25 @@ impl TerrainDrawRenderer {
                     store: wgpu::StoreOp::Store,
                 },
             })
-        };
+        }
         {
+            let gpu = self
+                .depth
+                .as_ref()
+                .expect("depth-tested edits have pipelines");
+            let targets = self
+                .targets
+                .as_ref()
+                .expect("prepare precedes destination drawing");
+            let (counts, _) = targets
+                .shadow_counts
+                .as_ref()
+                .expect("depth-tested edits have shadow counts");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Terrain depth-tested edits"),
                 color_attachments: &[
-                    attachment(color, wgpu::LoadOp::Load),
-                    attachment(counts, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+                    depth_attachment(color, wgpu::LoadOp::Load),
+                    depth_attachment(counts, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
@@ -1221,13 +1535,19 @@ impl TerrainDrawRenderer {
             });
             pass.set_bind_group(0, batch.camera_bind_group(), &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.set_scissor_rect(clip_x, clip_y, clip_w, clip_h);
             let mut bound_atlas = None;
-            for step in steps.clone() {
-                let (command, wraps) = match step {
+            let mut bound_pipeline: Option<(RenderZPolicy, TerrainPiece, bool)> = None;
+            let mut i = 0;
+            while i < steps.len() {
+                let (command, wraps) = match steps[i] {
                     DepthStep::Edit(command, wraps) => (command, wraps),
                     DepthStep::Body(body) => {
                         draw_body(&mut pass, body);
+                        pass.set_scissor_rect(clip_x, clip_y, clip_w, clip_h);
                         bound_atlas = None;
+                        bound_pipeline = None;
+                        i += 1;
                         continue;
                     }
                 };
@@ -1238,8 +1558,6 @@ impl TerrainDrawRenderer {
                     pass.set_bind_group(1, &texture.bind_group, &[]);
                     bound_atlas = Some(draw.atlas_slot);
                 }
-                let [x, y, width, height] = command.rect;
-                pass.set_scissor_rect(x, y, width, height);
                 let pipelines = if draw.render_z == RenderZPolicy::ReadOnly {
                     &gpu.read_only
                 } else {
@@ -1249,52 +1567,82 @@ impl TerrainDrawRenderer {
                     TerrainPiece::Body => (&pipelines.body, &pipelines.body_wrapped),
                     TerrainPiece::Shadow => (&pipelines.shadow, &pipelines.shadow_wrapped),
                 };
-                pass.set_pipeline(pipeline);
-                pass.draw(0..6, draw.index..draw.index + 1);
-                // The two variants admit disjoint rows of the same piece.
-                if wraps {
-                    pass.set_pipeline(wrapped);
+                if !wraps {
+                    let start = draw.index;
+                    let mut count = 1u32;
+                    while let Some(&DepthStep::Edit(next_cmd, false)) = steps.get(i + count as usize)
+                    {
+                        let next = next_cmd.draw;
+                        if next.render_z == draw.render_z
+                            && next.piece == draw.piece
+                            && next.atlas_slot == draw.atlas_slot
+                            && next.index == start + count
+                        {
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let key = (draw.render_z, draw.piece, false);
+                    if bound_pipeline != Some(key) {
+                        pass.set_pipeline(pipeline);
+                        bound_pipeline = Some(key);
+                    }
+                    pass.draw(0..6, start..start + count);
+                    i += count as usize;
+                } else {
+                    let key = (draw.render_z, draw.piece, false);
+                    if bound_pipeline != Some(key) {
+                        pass.set_pipeline(pipeline);
+                    }
                     pass.draw(0..6, draw.index..draw.index + 1);
+                    pass.set_pipeline(wrapped);
+                    bound_pipeline = Some((draw.render_z, draw.piece, true));
+                    pass.draw(0..6, draw.index..draw.index + 1);
+                    i += 1;
                 }
             }
         }
         self.submission.note_closed_passes(encoder, 1);
         passes += 1;
-        let shadows: Vec<_> = steps
-            .clone()
-            .filter_map(|step| match step {
+        let (rect_chunk, rect_range) = self.push_ndc_rects(
+            size,
+            steps.iter().filter_map(|&step| match step {
                 DepthStep::Edit(command, _) if command.draw.piece == TerrainPiece::Shadow => {
                     Some(command.rect)
                 }
                 _ => None,
-            })
-            .collect();
-        if !shadows.is_empty() {
+            }),
+        );
+        if !rect_range.is_empty() {
+            let targets = self
+                .targets
+                .as_ref()
+                .expect("prepare precedes destination drawing");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Terrain depth-tested shadow words"),
                 color_attachments: &[
-                    attachment(&targets.words, wgpu::LoadOp::Load),
-                    attachment(&targets.depth, wgpu::LoadOp::Load),
+                    depth_attachment(&targets.words, wgpu::LoadOp::Load),
+                    depth_attachment(&targets.depth, wgpu::LoadOp::Load),
                 ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.snapshot_pipeline);
+            pass.set_pipeline(self.tactical_snapshot_pipeline());
             pass.set_bind_group(0, &targets.source, &[]);
-            for &[x, y, width, height] in &shadows {
-                pass.set_scissor_rect(x, y, width, height);
-                pass.draw(0..3, 0..1);
-            }
+            pass.set_vertex_buffer(0, self.rects.buffer(rect_chunk).slice(..));
+            pass.draw(0..6, rect_range.clone());
             drop(pass);
             self.submission.note_closed_passes(encoder, 1);
             passes += 1;
             // Repeated clipped rectangles write the same immutable result.
-            *tail = Some(LiveTail(Tail::Shadows(shadows)));
+            *tail = Some(LiveTail(Tail::Shadows(rect_chunk, rect_range)));
         }
         TerrainBatchStats {
             pieces: steps
+                .iter()
                 .filter(|step| matches!(step, DepthStep::Edit(..)))
                 .count(),
             waves: 1,
@@ -1303,6 +1651,7 @@ impl TerrainDrawRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_scheduled<'a>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1312,6 +1661,7 @@ impl TerrainDrawRenderer {
         atlas: &impl Fn(usize) -> Option<&'a BatchTexture>,
         buffer: &wgpu::Buffer,
         instances: &[SpriteInstance],
+        tactical: [u32; 4],
         tail: &mut Option<LiveTail>,
     ) -> TerrainBatchStats {
         let batches = std::mem::take(&mut self.batches);
@@ -1326,6 +1676,7 @@ impl TerrainDrawRenderer {
                 atlas,
                 buffer,
                 wave.copied().collect(),
+                tactical,
                 |command| EditRecord::new(&instances[command.draw.index as usize], command),
                 tail,
             );
@@ -1337,6 +1688,7 @@ impl TerrainDrawRenderer {
     /// One maximal read-only interval, which leaves the pending commands
     /// empty. Its pieces never change Z, so the live depth test admits each
     /// as a snapshot of the Z it began with would.
+    #[allow(clippy::too_many_arguments)]
     fn draw_read_only<'texture>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1345,6 +1697,7 @@ impl TerrainDrawRenderer {
         batch: &BatchRenderer,
         atlas: &impl Fn(usize) -> Option<&'texture BatchTexture>,
         buffer: &wgpu::Buffer,
+        tactical: [u32; 4],
         tail: &mut Option<LiveTail>,
     ) -> TerrainBatchStats {
         if self.read_only_commands.is_empty() {
@@ -1354,6 +1707,7 @@ impl TerrainDrawRenderer {
         let stats = if self.read_only.is_some() {
             self.reduce_read_only(encoder, color, depth, batch, atlas, buffer, &commands, tail)
         } else {
+            let steps: Vec<_> = edit_steps(&commands).collect();
             self.draw_depth_run(
                 encoder,
                 color,
@@ -1361,7 +1715,8 @@ impl TerrainDrawRenderer {
                 batch,
                 atlas,
                 buffer,
-                edit_steps(&commands),
+                &steps,
+                tactical,
                 no_bodies,
                 tail,
             )
@@ -1392,6 +1747,9 @@ impl TerrainDrawRenderer {
         if let Some(previous) = tail.take() {
             passes += self.flush_tail(encoder, color, depth, previous, batch, atlas, buffer);
         }
+        let size = self.target_size();
+        let (rect_chunk, rect_range) =
+            self.push_ndc_rects(size, commands.iter().map(|(command, _)| command.rect));
         let gpu = self.read_only.as_ref().expect("the WebGL2 reduction");
         let targets = self
             .targets
@@ -1424,13 +1782,14 @@ impl TerrainDrawRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&gpu.snapshot);
+            pass.set_pipeline(if self.smooth_lighting {
+                &gpu.smooth_snapshot
+            } else {
+                &gpu.snapshot
+            });
             pass.set_bind_group(0, &targets.source, &[]);
-            for (command, _) in commands {
-                let [x, y, width, height] = command.rect;
-                pass.set_scissor_rect(x, y, width, height);
-                pass.draw(0..3, 0..1);
-            }
+            pass.set_vertex_buffer(0, self.rects.buffer(rect_chunk).slice(..));
+            pass.draw(0..6, rect_range.clone());
         }
         for (piece, pipeline, output) in [
             (TerrainPiece::Body, &gpu.body, bodies),
@@ -1472,8 +1831,7 @@ impl TerrainDrawRenderer {
         }
         self.submission.note_closed_passes(encoder, 3);
         // Repeated clipped rectangles write the same immutable result.
-        let rects = commands.iter().map(|(command, _)| command.rect).collect();
-        *tail = Some(LiveTail(Tail::ReadOnly(rects)));
+        *tail = Some(LiveTail(Tail::ReadOnly(rect_chunk, rect_range)));
         TerrainBatchStats {
             pieces: commands.len(),
             waves: 1,
@@ -1485,7 +1843,7 @@ impl TerrainDrawRenderer {
     /// Sequential validation reference shares the exact clip and pipelines
     /// with batching; native leaf goldens exercise these shaders.
     #[cfg(test)]
-    pub(crate) fn draw_piece(
+    pub fn draw_piece(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
@@ -1511,6 +1869,7 @@ impl TerrainDrawRenderer {
             &atlas,
             buffer,
             commands,
+            tactical,
             |command| EditRecord::new(instance, command),
             &mut tail,
         );
@@ -1526,6 +1885,7 @@ impl TerrainDrawRenderer {
     /// records ([`TerrainCommand::earlier`]); the rest are disjoint.
     /// Snapshot and edit use the identical cached absolute scissor; clipping
     /// never resets the SHP row/gradient origin. Returns the passes closed.
+    #[allow(clippy::too_many_arguments)]
     fn draw_wave<'texture>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1535,6 +1895,7 @@ impl TerrainDrawRenderer {
         atlas: &impl Fn(usize) -> Option<&'texture BatchTexture>,
         buffer: &wgpu::Buffer,
         commands: Vec<TerrainCommand>,
+        tactical: [u32; 4],
         record: impl Fn(&TerrainCommand) -> EditRecord,
         tail: &mut Option<LiveTail>,
     ) -> usize {
@@ -1542,6 +1903,9 @@ impl TerrainDrawRenderer {
         if let Some(previous) = tail.take() {
             passes += self.flush_tail(encoder, color, depth, previous, batch, atlas, buffer);
         }
+        let size = self.target_size();
+        let (rect_chunk, rect_range) =
+            self.push_ndc_rects(size, commands.iter().map(|command| command.rect));
         let targets = self
             .targets
             .as_ref()
@@ -1566,13 +1930,10 @@ impl TerrainDrawRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.snapshot_pipeline);
+            pass.set_pipeline(self.tactical_snapshot_pipeline());
             pass.set_bind_group(0, &targets.source, &[]);
-            for command in &commands {
-                let [x, y, width, height] = command.rect;
-                pass.set_scissor_rect(x, y, width, height);
-                pass.draw(0..3, 0..1);
-            }
+            pass.set_vertex_buffer(0, self.rects.buffer(rect_chunk).slice(..));
+            pass.draw(0..6, rect_range);
         }
         self.submission.note_closed_passes(encoder, 1);
         let windows = commands
@@ -1586,13 +1947,19 @@ impl TerrainDrawRenderer {
                 self.edit_records.write(bytemuck::cast_slice(&records))
             })
             .collect();
-        *tail = Some(LiveTail(Tail::Edits(commands, windows)));
+        let clip = [
+            tactical[0].min(size[0]),
+            tactical[1].min(size[1]),
+            tactical[2].min(size[0].saturating_sub(tactical[0].min(size[0]))),
+            tactical[3].min(size[1].saturating_sub(tactical[1].min(size[1]))),
+        ];
+        *tail = Some(LiveTail(Tail::Edits(commands, windows, clip)));
         passes + 1
     }
 
     /// Record `tail` into `pass`, which has the live colour and depth
     /// attached: the tail's draws come first, as in a pass of their own.
-    pub(crate) fn record_tail<'texture>(
+    pub fn record_tail<'texture>(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         tail: &LiveTail,
@@ -1606,14 +1973,21 @@ impl TerrainDrawRenderer {
             .expect("terrain prepare precedes drawing");
         match &tail.0 {
             Tail::Packed(resolve) => self.record_packed_resolve(pass, resolve),
-            Tail::Edits(commands, windows) => {
+            Tail::Translucent(resolve) => {
+                self.record_translucent_resolve(pass, resolve, batch, atlas);
+            }
+            Tail::Edits(commands, windows, clip) => {
                 pass.set_bind_group(0, batch.camera_bind_group(), &[]);
                 pass.set_bind_group(2, &targets.snapshot, &[]);
                 pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.set_scissor_rect(clip[0], clip[1], clip[2], clip[3]);
                 let mut bound_atlas = None;
+                let mut bound_pipeline: Option<(TerrainPiece, RenderZPolicy)> = None;
                 for (window, (records, offset)) in commands.chunks(WINDOW).zip(windows) {
                     pass.set_bind_group(3, records, &[*offset]);
-                    for (slot, command) in window.iter().enumerate() {
+                    let mut slot = 0;
+                    while slot < window.len() {
+                        let command = &window[slot];
                         let draw = command.draw;
                         if bound_atlas != Some(draw.atlas_slot) {
                             let texture =
@@ -1621,32 +1995,61 @@ impl TerrainDrawRenderer {
                             pass.set_bind_group(1, &texture.bind_group, &[]);
                             bound_atlas = Some(draw.atlas_slot);
                         }
-                        let [x, y, width, height] = command.rect;
-                        pass.set_scissor_rect(x, y, width, height);
-                        pass.set_pipeline(match (draw.piece, draw.render_z) {
-                            (TerrainPiece::Body, RenderZPolicy::ReadWrite) => &self.body_pipeline,
-                            (TerrainPiece::Shadow, RenderZPolicy::ReadWrite) => {
-                                &self.shadow_pipeline
+                        let pipe_key = (draw.piece, draw.render_z);
+                        if bound_pipeline != Some(pipe_key) {
+                            pass.set_pipeline(match pipe_key {
+                                (TerrainPiece::Body, RenderZPolicy::ReadWrite) => {
+                                    &self.body_pipeline
+                                }
+                                (TerrainPiece::Shadow, RenderZPolicy::ReadWrite) => {
+                                    &self.shadow_pipeline
+                                }
+                                #[cfg(test)]
+                                (TerrainPiece::Body, RenderZPolicy::ReadOnly) => {
+                                    &self.reference_body_pipeline
+                                }
+                                #[cfg(test)]
+                                (TerrainPiece::Shadow, RenderZPolicy::ReadOnly) => {
+                                    &self.reference_shadow_pipeline
+                                }
+                                _ => {
+                                    unreachable!(
+                                        "destination depth policy validated before scheduling"
+                                    )
+                                }
+                            });
+                            bound_pipeline = Some(pipe_key);
+                        }
+                        if command.earlier == 0 {
+                            // No earlier edit overlaps this draw: slot 0 skips
+                            // `replay_earlier`'s loop and contiguous runs coalesce.
+                            let start = draw.index;
+                            let mut count = 1u32;
+                            while let Some(next_cmd) = window.get(slot + count as usize) {
+                                let next = next_cmd.draw;
+                                if next_cmd.earlier == 0
+                                    && next.piece == draw.piece
+                                    && next.render_z == draw.render_z
+                                    && next.atlas_slot == draw.atlas_slot
+                                    && next.index == start + count
+                                {
+                                    count += 1;
+                                } else {
+                                    break;
+                                }
                             }
-                            #[cfg(test)]
-                            (TerrainPiece::Body, RenderZPolicy::ReadOnly) => {
-                                &self.reference_body_pipeline
-                            }
-                            #[cfg(test)]
-                            (TerrainPiece::Shadow, RenderZPolicy::ReadOnly) => {
-                                &self.reference_shadow_pipeline
-                            }
-                            _ => {
-                                unreachable!("destination depth policy validated before scheduling")
-                            }
-                        });
-                        // The vertex range carries the edit's window slot.
-                        let vertex = slot as u32 * 6;
-                        pass.draw(vertex..vertex + 6, draw.index..draw.index + 1);
+                            pass.draw(0..6, start..start + count);
+                            slot += count as usize;
+                        } else {
+                            // The vertex range carries the edit's window slot.
+                            let vertex = slot as u32 * 6;
+                            pass.draw(vertex..vertex + 6, draw.index..draw.index + 1);
+                            slot += 1;
+                        }
                     }
                 }
             }
-            Tail::Shadows(rects) => {
+            Tail::Shadows(chunk, range) => {
                 let gpu = self
                     .depth
                     .as_ref()
@@ -1655,32 +2058,32 @@ impl TerrainDrawRenderer {
                     .shadow_counts
                     .as_ref()
                     .expect("depth-tested edits have shadow counts");
+                let size = targets.source_color.size();
+                pass.set_scissor_rect(0, 0, size.width, size.height);
                 pass.set_pipeline(&gpu.resolve);
                 pass.set_bind_group(0, &targets.snapshot, &[]);
                 pass.set_bind_group(1, counts, &[]);
+                pass.set_vertex_buffer(0, self.rects.buffer(*chunk).slice(..));
                 // Pixels without a counted shadow discard, keeping live bytes.
-                for &[x, y, width, height] in rects {
-                    pass.set_scissor_rect(x, y, width, height);
-                    pass.draw(0..3, 0..1);
-                }
+                pass.draw(0..6, range.clone());
             }
-            Tail::ReadOnly(rects) => {
+            Tail::ReadOnly(chunk, range) => {
                 let gpu = self.read_only.as_ref().expect("the WebGL2 reduction");
                 let scratch = targets.read_only.as_ref().expect("the WebGL2 scratch");
+                let size = targets.source_color.size();
+                pass.set_scissor_rect(0, 0, size.width, size.height);
                 pass.set_pipeline(&gpu.resolve);
                 pass.set_bind_group(0, &targets.snapshot, &[]);
                 pass.set_bind_group(1, &scratch.resolve, &[]);
+                pass.set_vertex_buffer(0, self.rects.buffer(*chunk).slice(..));
                 // Pixels with no admitted operation discard, preserving live bytes.
-                for &[x, y, width, height] in rects {
-                    pass.set_scissor_rect(x, y, width, height);
-                    pass.draw(0..3, 0..1);
-                }
+                pass.draw(0..6, range.clone());
             }
         }
     }
 
     /// Draw `tail` in a pass of its own. Returns the passes closed (one).
-    pub(crate) fn flush_tail<'texture>(
+    pub fn flush_tail<'texture>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
@@ -1692,9 +2095,12 @@ impl TerrainDrawRenderer {
     ) -> usize {
         let label = match &tail.0 {
             Tail::Packed(resolve) => return self.resolve_packed(encoder, color, depth, resolve),
+            Tail::Translucent(resolve) => {
+                return self.resolve_translucent(encoder, color, depth, resolve, batch, atlas);
+            }
             Tail::Edits(..) => "Terrain native wave edits",
-            Tail::Shadows(_) => "Terrain depth-tested shadow halves",
-            Tail::ReadOnly(_) => "Read-only final ordered destination words",
+            Tail::Shadows(..) => "Terrain depth-tested shadow halves",
+            Tail::ReadOnly(..) => "Read-only final ordered destination words",
         };
         self.live_pass(encoder, color, depth, label, |renderer, pass| {
             renderer.record_tail(pass, &tail, batch, atlas, buffer);
@@ -1744,7 +2150,7 @@ impl TerrainDrawRenderer {
 
 /// One draw of [`TerrainDrawRenderer::draw_interval_tail`], in parent order.
 #[derive(Clone, Copy)]
-pub(crate) enum IntervalDraw {
+pub enum IntervalDraw {
     Edit(DestinationEditCommand),
     /// An opaque body the caller records, by its own number.
     Body(u32),
@@ -1777,18 +2183,20 @@ fn no_bodies(_: &mut wgpu::RenderPass<'_>, _: u32) {
 /// ([`TerrainDrawRenderer::flush_tail`]). Draws keep their order inside a
 /// pass, so either way the pixels are the same. VERA scheduling only.
 #[must_use = "a tail draws only when recorded or flushed"]
-pub(crate) struct LiveTail(Tail);
+pub struct LiveTail(Tail);
 
 enum Tail {
     /// A packed transaction's resolve.
     Packed(packed::PackedResolve),
+    /// One translucent SHP replay wave's live draws, after its snapshot.
+    Translucent(translucent::TranslucentResolve),
     /// One read-write wave's edits, after their snapshot, with the binding
-    /// and offset of each window's records.
-    Edits(Vec<TerrainCommand>, Vec<(wgpu::BindGroup, u32)>),
-    /// One depth-tested interval's shadow halves, per shadow rectangle.
-    Shadows(Vec<[u32; 4]>),
-    /// WebGL2's read-only final words, per rectangle.
-    ReadOnly(Vec<[u32; 4]>),
+    /// and offset of each window's records and clamped tactical clip.
+    Edits(Vec<TerrainCommand>, Vec<(wgpu::BindGroup, u32)>, [u32; 4]),
+    /// One depth-tested interval's shadow halves (chunk, range in `rects`).
+    Shadows(usize, std::ops::Range<u32>),
+    /// WebGL2's read-only final words (chunk, range in `rects`).
+    ReadOnly(usize, std::ops::Range<u32>),
 }
 
 /// Snapshot module source. The WebGL2 fallback loads the scene through its
@@ -1814,8 +2222,8 @@ fn snapshot_source(webgl: bool) -> String {
                 "var live_depth: texture_2d<f32>;",
             ),
             (
-                "output.depth = textureLoad(live_depth, p, 0);",
-                "output.depth = textureLoad(live_depth, p, 0).r;",
+                "output.depth = bitcast<u32>(textureLoad(live_depth, p, 0));",
+                "output.depth = bitcast<u32>(textureLoad(live_depth, p, 0).r);",
             ),
         ],
     )
@@ -1824,13 +2232,18 @@ fn snapshot_source(webgl: bool) -> String {
 /// WebGL2 read-only reset: the covered pixels' last body and shadow count.
 const WEBGL_READ_ONLY_SNAPSHOT: &str = "struct FallbackReadOnlySnapshot {
     @location(0) word: u32,
-    @location(1) depth: f32,
+    @location(1) depth: u32,
     @location(2) body: u32,
     @location(3) shadows: vec4f,
 };
 @fragment
 fn fs_read_only(@builtin(position) position: vec4f) -> FallbackReadOnlySnapshot {
-    let snapshot = snapshot_at(position);
+    let snapshot = snapshot_at(position, false);
+    return FallbackReadOnlySnapshot(snapshot.word, snapshot.depth, 0u, vec4f(0.0));
+}
+@fragment
+fn fs_read_only_smooth(@builtin(position) position: vec4f) -> FallbackReadOnlySnapshot {
+    let snapshot = snapshot_at(position, true);
     return FallbackReadOnlySnapshot(snapshot.word, snapshot.depth, 0u, vec4f(0.0));
 }";
 
@@ -1896,20 +2309,31 @@ fn piece_scissor(
     tactical: [u32; 4],
 ) -> Option<[u32; 4]> {
     // Include the same half-screen-pixel zoom padding as the SHP vertex path.
-    // Zoomed in (`docs/en/zoom-one-pass.md`), the blitters snap each vertex to a
-    // world pixel, `floor(pos - camera_pos + 0.5) * zoom`, up to half a world
-    // pixel (`zoom / 2` target pixels) outside the unsnapped edge.
-    let pad = if (camera.zoom - 1.0).abs() >= 0.001 {
+    // Zoomed (`camera.zoom != 1.0`, `docs/en/zoom-one-pass.md`), the blitters
+    // snap each vertex to a world pixel plus `ZOOM_BLOCK_SHIFT`, up to half a
+    // world pixel (`zoom / 2` target pixels) outside the unsnapped edge. Match
+    // `world_block_corner`'s exact `!= 1.0` switch so zooms near 1.0 never
+    // escape the conservative footprint.
+    let pad = if camera.zoom != 1.0 {
         0.5 * camera.zoom.max(1.0)
     } else {
         0.0
     };
-    let left = ((instance.position[0] - camera.camera_pos[0]) * camera.zoom - pad).floor() as i32;
-    let top = ((instance.position[1] - camera.camera_pos[1]) * camera.zoom - pad).floor() as i32;
+    let shift = if camera.zoom != 1.0 {
+        camera.subpixel_offset
+    } else {
+        [0.0, 0.0]
+    };
+    let left = ((instance.position[0] - camera.camera_pos[0]) * camera.zoom + shift[0] - pad)
+        .floor() as i32;
+    let top = ((instance.position[1] - camera.camera_pos[1]) * camera.zoom + shift[1] - pad)
+        .floor() as i32;
     let right = ((instance.position[0] + instance.size[0] - camera.camera_pos[0]) * camera.zoom
+        + shift[0]
         + pad)
         .ceil() as i32;
     let bottom = ((instance.position[1] + instance.size[1] - camera.camera_pos[1]) * camera.zoom
+        + shift[1]
         + pad)
         .ceil() as i32;
     let x = left.max(tactical[0] as i32).max(0);
@@ -1929,7 +2353,7 @@ mod projectile_gpu_tests;
 
 #[cfg(all(test, tests_render_s_z))]
 mod webgl_shader_tests {
-    use crate::render::{batch, tactical_shader, webgl::pad_camera_structs};
+    use crate::render::{batch, tactical_shader};
 
     /// Every module the browser WebGL2 fallback compiles, as it compiles it.
     fn fallback_sources() -> Vec<(&'static str, String)> {
@@ -1939,46 +2363,38 @@ mod webgl_shader_tests {
             include_str!("zsprite_shader.wgsl")
         );
         vec![
-            (
-                "batch",
-                pad_camera_structs(&tactical_shader::sprite_source(batch::BATCH_SHADER)),
-            ),
+            ("batch", tactical_shader::sprite_source(batch::BATCH_SHADER)),
             (
                 "z depth",
-                pad_camera_structs(&tactical_shader::world_source(batch::ZDEPTH_SHADER)),
+                tactical_shader::world_source(batch::ZDEPTH_SHADER),
             ),
             (
                 "z sprite",
-                pad_camera_structs(&tactical_shader::sprite_source(batch::ZSPRITE_SHADER)),
+                tactical_shader::sprite_source(batch::ZSPRITE_SHADER),
             ),
             (
                 "voxel sprite",
-                pad_camera_structs(&tactical_shader::world_source(batch::VOXEL_SPRITE_SHADER)),
+                tactical_shader::world_source(batch::VOXEL_SPRITE_SHADER),
             ),
             (
                 "surface strokes",
-                pad_camera_structs(&tactical_shader::world_source(batch::SURFACE_STROKE_SHADER)),
+                tactical_shader::world_source(batch::SURFACE_STROKE_SHADER),
             ),
             ("terrain snapshot", super::snapshot_source(true)),
-            (
-                "terrain edit",
-                pad_camera_structs(&super::edit_source(true)),
-            ),
+            ("terrain edit", super::edit_source(true)),
             ("read-only resolve", super::resolve_source()),
             ("packed composite", super::packed::packed_source()),
+            ("translucent SHP", super::translucent::shader_source()),
             (
                 "packed SHP",
-                pad_camera_structs(&super::packed::raster_source(
-                    &sprite,
-                    include_str!("terrain_packed_shp.wgsl"),
-                )),
+                super::packed::raster_source(&sprite, include_str!("terrain_packed_shp.wgsl")),
             ),
             (
                 "packed voxel",
-                pad_camera_structs(&super::packed::raster_source(
+                super::packed::raster_source(
                     include_str!("sprite_voxel_shader.wgsl"),
                     include_str!("terrain_packed_voxel.wgsl"),
-                )),
+                ),
             ),
             ("surface lines", super::surface_lines::shader_source(true)),
             (
@@ -1996,7 +2412,7 @@ mod webgl_shader_tests {
             ),
             (
                 "combat light",
-                pad_camera_structs(&crate::render::combat_light::shader_source(true)),
+                crate::render::combat_light::shader_source(true),
             ),
             (
                 "shroud compose",
@@ -2157,7 +2573,75 @@ mod webgl_shader_tests {
                     "{name} {}: {slots} vertex inputs, WebGL2 links at most {limit}",
                     entry.name
                 );
+                if let Some(result) = &entry.function.result {
+                    let varyings = match &module.types[result.ty].inner {
+                        naga::TypeInner::Struct { members, .. } => members
+                            .iter()
+                            .filter(|member| matches!(member.binding, Some(naga::Binding::Location { .. })))
+                            .count(),
+                        _ => usize::from(matches!(result.binding, Some(naga::Binding::Location { .. }))),
+                    };
+                    let varying_limit = wgpu::Limits::downlevel_webgl2_defaults()
+                        .max_inter_stage_shader_variables as usize;
+                    assert!(
+                        varyings <= varying_limit,
+                        "{name} {}: {varyings} vertex outputs, WebGL2 links at most {varying_limit}",
+                        entry.name
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn webgl_camera_uniforms_are_16_byte_aligned() {
+        let camera_size = std::mem::size_of::<crate::render::batch::CameraUniform>() as u32;
+        assert_eq!(camera_size, 48);
+        assert_eq!(camera_size % 16, 0);
+        let mut checked_cameras = 0;
+        for (name, source) in fallback_sources() {
+            let module = naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(&source)));
+            for (_, ty) in module.types.iter() {
+                if ty.name.as_deref() == Some("Camera") {
+                    let naga::TypeInner::Struct { span, .. } = &ty.inner else {
+                        panic!("{name}: Camera is not a struct");
+                    };
+                    assert_eq!(*span, camera_size, "{name}: Camera WGSL span mismatch");
+                    assert_eq!(span % 16, 0, "{name}: Camera not 16-byte aligned");
+                    checked_cameras += 1;
+                }
+            }
+        }
+        assert!(checked_cameras >= 9, "expected all Camera shaders checked");
+    }
+
+    #[test]
+    fn piece_scissor_tracks_subpixel_offset() {
+        let instance = crate::render::batch::SpriteInstance {
+            position: [110.0, 220.0],
+            size: [10.0, 12.0],
+            ..Default::default()
+        };
+        let mut cam = crate::render::batch::CameraUniform {
+            screen_size: [400.0, 300.0],
+            camera_pos: [100.0, 200.0],
+            zoom: 3.0,
+            world_origin_y: 0.0,
+            world_height: 1.0,
+            _pad: 0.0,
+            native_z_origin_y: 0.0,
+            native_z_pan: 0.0,
+            subpixel_offset: [0.0, 0.0],
+        };
+        let tactical = [0, 0, 400, 300];
+        let base = super::piece_scissor(&instance, cam, tactical).unwrap();
+        cam.subpixel_offset = [2.0, -3.0];
+        let shifted = super::piece_scissor(&instance, cam, tactical).unwrap();
+        assert_eq!(shifted, [base[0] + 2, base[1] - 3, base[2], base[3]]);
+
+        cam.zoom = 1.0;
+        let at_one = super::piece_scissor(&instance, cam, tactical).unwrap();
+        assert_eq!(at_one, [10, 20, 10, 12]);
     }
 }

@@ -9,7 +9,7 @@
 //! - audio/ does NOT depend on: render/, ui/, net/
 
 pub mod arbiter;
-pub(crate) mod custom_music;
+pub mod custom_music;
 pub mod events;
 pub mod movie_stream;
 pub mod music;
@@ -19,9 +19,20 @@ pub mod ohos_output;
     not(target_env = "ohos"),
     not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))
 ))]
-pub(crate) mod output_health;
+pub mod output_health;
 pub mod sfx;
-pub(crate) mod theme;
+/// Whether the player hears the match: the window and the dashboard decide.
+pub mod speaker_gate;
+/// Native output that both players share and the dashboard taps.
+///
+/// OpenHarmony has no cpal backend (rodio is built without `playback` there
+/// and OHAudio plays the mix), so the port keeps its own `ohos_output` sinks.
+#[cfg(all(
+    not(target_env = "ohos"),
+    not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))
+))]
+pub mod tap_output;
+pub mod theme;
 pub mod voice_queue;
 pub mod vox;
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]

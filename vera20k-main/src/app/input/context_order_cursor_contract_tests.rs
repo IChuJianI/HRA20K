@@ -3,6 +3,7 @@ use super::*;
 use crate::app::input::cursor::{capability_cursor_for_hover, cursor_id_for_feedback};
 use crate::app::types::CursorId;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::vision_fixtures::FogStateFixtures;
 use crate::sim::world::Simulation;
 
 fn arena(rules: &RuleSet) -> Simulation {
@@ -463,7 +464,7 @@ fn rhino_chase(start: (u16, u16), goal: (u16, u16), head_start: u32, computer: b
             matches!(e, SimSoundEvent::EntityCrushed {crush_sound_id,..}
             if sim.interner().resolve(*crush_sound_id).eq_ignore_ascii_case("InfantrySquish"))
         }) {
-            assert!(sim.entities().get(gi).is_none_or(|e| !e.is_active()));
+            assert!(sim.entities().status(gi).is_none_or(|s| !s.is_active()));
             return;
         }
     }

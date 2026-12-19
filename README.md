@@ -42,6 +42,14 @@
    hvigorw assembleHap --mode module -p product=default -p module=entry@default -p buildMode=debug
    ```
 
+4. 本地安装包（Developer ID 签名、非应用市场分发，工程已配置 `installerMode`）：
+
+   ```sh
+   hvigorw assembleApp --mode project -p product=default -p buildMode=release
+   ```
+
+   产物为 `build/outputs/default/HRA20K-default-signed.app`。
+
 ## 目录
 
 - `AppScope/` — 应用级配置与分层图标
@@ -62,6 +70,7 @@ HRA20K 以 GNU GPL v3 发布，全文见 [LICENSE](LICENSE)。本仓库即其对
 | Ares | 可选 Ares 支持的代码来源 | Ares Contributors 许可 | https://github.com/Ares-Developers/Ares |
 | Phobos | 可选 Phobos 支持的代码来源 | GPLv3 | https://github.com/Phobos-developers/Phobos |
 | Kratos PP | 可选 Kratos 支持的代码来源 | LGPLv3 | https://github.com/ChrisLv-CN/KratosPP |
+| OpenCC | 繁简转换词典数据 | Apache-2.0 | https://github.com/BYVoid/OpenCC |
 | FFmpeg | Bink 视频解码器与 xBR 缩放器 | GPLv3 | https://ffmpeg.org |
 | Noto / GNU Unifont | 界面字体 | SIL OFL 1.1 | https://github.com/notofonts · https://unifoundry.com/unifont/ |
 | Rust（含 LLVM libunwind） | 引擎运行时（静态链入 .so，不含独立二进制） | MIT / Apache-2.0 WITH LLVM-exception | https://www.rust-lang.org · https://llvm.org/LICENSE.txt |

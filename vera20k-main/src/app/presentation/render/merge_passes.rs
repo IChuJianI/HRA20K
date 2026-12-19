@@ -10,7 +10,8 @@ use crate::render::palette_textures::PaletteSet;
 use crate::render::sprite_atlas::SpriteAtlas;
 use crate::render::terrain_draw::{
     DestinationEditCommand, IntervalDraw, PackedComposite, PackedCompositePiece, PackedSpriteKind,
-    SurfaceLineBatch, TerrainBatchStats, TerrainDrawRenderer, packed_joins_waves,
+    SurfaceLineBatch, TerrainBatchStats, TerrainDrawRenderer, TranslucentShpCommand,
+    translucent_shp_eligible,
 };
 use crate::render::unit_atlas::UnitAtlas;
 use crate::render::unit_pose_cache::VxlPoseFrameCache;
@@ -31,12 +32,14 @@ pub(super) enum ObjectDrawPhase {
 
 /// One planned draw. An ordinary item is one instance of `runs[run]`;
 /// adjacent instances of one run re-coalesce into a single range at replay.
-enum StageItem<'a> {
+enum StageItem {
     Ordinary {
         run: usize,
         index: u32,
     },
-    Packed(PackedComposite<'a>),
+    /// Index into the frame-local `packed_composites` side vector.
+    Packed(usize),
+    TranslucentShp(TranslucentShpCommand),
     Edit(DestinationEditCommand),
     /// A record of this frame's prepared combat-light renderer.
     Light(usize),
@@ -62,7 +65,7 @@ pub(super) fn draw_native_object_pass<'a>(
     tactical: [u32; 4],
     batch: &'a BatchRenderer,
     buffer: Option<(&'a wgpu::Buffer, u32)>,
-    ground: &ObjectLayerPass,
+    ground: &'a ObjectLayerPass,
     overlay_atlas: Option<&'a OverlayAtlas>,
     unit_atlas: Option<&'a UnitAtlas>,
     pose_cache: Option<&'a VxlPoseFrameCache>,
@@ -83,7 +86,7 @@ pub(super) fn draw_native_object_pass<'a>(
     );
     let packed_binding = |target| match target {
         ObjectTexture::UnitAtlasPage(page) => unit_atlas
-            .and_then(|atlas| atlas.page_texture(page))
+            .and_then(|atlas| atlas.pages().get(page))
             .zip(palette_set)
             .map(|(texture, palette)| {
                 (
@@ -103,16 +106,12 @@ pub(super) fn draw_native_object_pass<'a>(
                 )
             }),
         ObjectTexture::ShpPage(page) => sprite_atlas
-            .and_then(|atlas| atlas.page(page))
-            .map(|page| (&page.texture.bind_group, zshape, PackedSpriteKind::Shp)),
+            .and_then(|atlas| atlas.pages().get(page))
+            .map(|page| (&page.bind_group, zshape, PackedSpriteKind::Shp)),
         ObjectTexture::SpriteAtlasEdit(page, crate::render::terrain_draw::TerrainPiece::Shadow) => {
-            sprite_atlas.and_then(|atlas| atlas.page(page)).map(|page| {
-                (
-                    &page.texture.bind_group,
-                    zshape,
-                    PackedSpriteKind::IndexMask,
-                )
-            })
+            sprite_atlas
+                .and_then(|atlas| atlas.pages().get(page))
+                .map(|page| (&page.bind_group, zshape, PackedSpriteKind::IndexMask))
         }
         ObjectTexture::TerrainShp(crate::render::terrain_draw::TerrainPiece::Body) => {
             overlay_atlas.map(|atlas| (&atlas.texture.bind_group, zshape, PackedSpriteKind::Shp))
@@ -126,6 +125,9 @@ pub(super) fn draw_native_object_pass<'a>(
         ObjectDrawPhase::BuildingBase => &ground.building_base_runs,
         ObjectDrawPhase::Display => &ground.runs,
     };
+    if runs.is_empty() {
+        return stats;
+    }
     let camera = batch.camera_uniform();
     let replay = StageReplay {
         color,
@@ -143,8 +145,92 @@ pub(super) fn draw_native_object_pass<'a>(
         zshape,
         extras,
     };
-    let mut stages =
-        ObjectStages::new([camera.screen_size[0] as u32, camera.screen_size[1] as u32]);
+    #[cfg(test)]
+    let allow_ordinary_fast_path = !super::object_stages::SERIAL.get();
+    #[cfg(not(test))]
+    let allow_ordinary_fast_path = true;
+    if allow_ordinary_fast_path
+        && is_pure_ordinary_layer(
+            runs,
+            ground,
+            terrain,
+            tactical,
+            extras.is_some(),
+            lights.as_deref(),
+            camera,
+        )
+    {
+        if layer_has_visible_ordinary(runs, ground, terrain, tactical, extras.is_some()) {
+            let mut pass = crate::app::presentation::sidebar_render::begin_main_load_pass(
+                encoder, color, depth,
+            );
+            let [x, y, width, height] = tactical;
+            pass.set_scissor_rect(x, y, width, height);
+            let mut pass_state = crate::render::batch::SpritePassState::default();
+            let mut i = 0;
+            while i < runs.len() {
+                let run = &runs[i];
+                if run.packed_parent.is_some() {
+                    i += 1;
+                    continue;
+                }
+                match run.target {
+                    ObjectTexture::SurfaceLines(_)
+                    | ObjectTexture::CombatLight(_)
+                    | ObjectTexture::TerrainShp(_)
+                    | ObjectTexture::SpriteAtlasEdit(_, _) => {
+                        i += 1;
+                    }
+                    ObjectTexture::Status(index) => {
+                        if let Some((overlay, extras_buffer, font)) = extras {
+                            super::object_extras::draw_status_run(
+                                &mut pass,
+                                batch,
+                                overlay,
+                                extras_buffer,
+                                font,
+                                &ground.extras_instances,
+                                &ground.extras_runs[index],
+                                1,
+                            );
+                            pass_state.reset();
+                        }
+                        i += 1;
+                    }
+                    _ => {
+                        let buf = buffer
+                            .expect("a sprite run has an uploaded instance buffer")
+                            .0;
+                        let start = run.start;
+                        let mut count = run.count;
+                        i += 1;
+                        while let Some(next) = runs.get(i) {
+                            if next.packed_parent.is_none()
+                                && next.target == run.target
+                                && next.render_z == run.render_z
+                                && next.start == start + count
+                            {
+                                count += next.count;
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        replay.draw_ordinary(&mut pass, &mut pass_state, run, buf, start, count);
+                    }
+                }
+            }
+            drop(pass);
+            terrain.note_external_passes(encoder, 1);
+        }
+        return stats;
+    }
+    let mut stage_grid = std::mem::take(terrain.stage_tile_grid_mut());
+    let mut packed_composites: Vec<Option<PackedComposite<'a>>> = Vec::new();
+    let mut stages = ObjectStages::with_grid(
+        &mut stage_grid,
+        [camera.screen_size[0] as u32, camera.screen_size[1] as u32],
+    );
     // The strict-order test reference keeps every family apart.
     #[cfg(test)]
     let intervals = terrain.depth_tested_edits() && !super::object_stages::SERIAL.get();
@@ -183,6 +269,7 @@ pub(super) fn draw_native_object_pass<'a>(
                         terrain,
                         lights.as_deref_mut(),
                         stages.take(),
+                        &mut packed_composites,
                     ));
                     super::object_extras::draw_status_runs(
                         encoder,
@@ -217,25 +304,26 @@ pub(super) fn draw_native_object_pass<'a>(
             // See procedural_drawing_oracle/translucent_blitter_a.md.
             let start = cursor;
             cursor = packed_span_end(runs, cursor);
-            let pieces: Vec<_> = runs[start..cursor]
-                .iter()
-                .flat_map(|run| {
-                    let binding = packed_binding(run.target);
-                    (run.start..run.start + run.count).filter_map(move |index| {
-                        let (source, material, kind) = binding?;
-                        Some(PackedCompositePiece {
-                            index,
-                            instance: &ground.instances[index as usize],
-                            source,
-                            material,
-                            kind,
+            if is_voxel_target(run.target) {
+                let pieces: Vec<_> = runs[start..cursor]
+                    .iter()
+                    .flat_map(|run| {
+                        let binding = packed_binding(run.target);
+                        (run.start..run.start + run.count).filter_map(move |index| {
+                            let (source, material, kind) = binding?;
+                            Some(PackedCompositePiece {
+                                index,
+                                instance: &ground.instances[index as usize],
+                                source,
+                                material,
+                                kind,
+                            })
                         })
                     })
-                })
-                .collect();
-            if is_voxel_target(run.target) {
+                    .collect();
                 plan_packed(
                     &mut stages,
+                    &mut packed_composites,
                     terrain,
                     tactical,
                     PackedComposite {
@@ -243,18 +331,56 @@ pub(super) fn draw_native_object_pass<'a>(
                         render_z: run.render_z,
                     },
                 );
-            } else {
+            } else if let Some((source, material, kind)) = packed_binding(run.target) {
+                let translucent_slot = match run.target {
+                    ObjectTexture::ShpPage(page) => Some(page + 1),
+                    ObjectTexture::TerrainShp(crate::render::terrain_draw::TerrainPiece::Body) => {
+                        Some(0)
+                    }
+                    _ => None,
+                };
+                #[cfg(test)]
+                let fast_translucent = !super::object_stages::SERIAL.get();
+                #[cfg(not(test))]
+                let fast_translucent = true;
                 // Every SHP instance remains its own original source blit.
-                for piece in pieces {
-                    plan_packed(
-                        &mut stages,
-                        terrain,
-                        tactical,
-                        PackedComposite {
-                            pieces: vec![piece],
-                            render_z: run.render_z,
-                        },
-                    );
+                for index in run.start..run.start + run.count {
+                    let instance = &ground.instances[index as usize];
+                    if fast_translucent
+                        && let Some(atlas_slot) = translucent_slot
+                        && kind == PackedSpriteKind::Shp
+                        && translucent_shp_eligible(instance, run.render_z)
+                    {
+                        if let Some(rect) = terrain.piece_footprint(instance, tactical) {
+                            stages.push(
+                                StageKind::TranslucentShp,
+                                rect,
+                                StageItem::TranslucentShp(TranslucentShpCommand {
+                                    index,
+                                    render_z: run.render_z,
+                                    atlas_slot,
+                                }),
+                            );
+                        }
+                    } else {
+                        let piece = PackedCompositePiece {
+                            index,
+                            instance,
+                            source,
+                            material,
+                            kind,
+                        };
+                        plan_packed(
+                            &mut stages,
+                            &mut packed_composites,
+                            terrain,
+                            tactical,
+                            PackedComposite {
+                                pieces: vec![piece],
+                                render_z: run.render_z,
+                            },
+                        );
+                    }
                 }
             }
             continue;
@@ -306,7 +432,13 @@ pub(super) fn draw_native_object_pass<'a>(
                         pieces: vec![piece],
                         render_z: run.render_z,
                     };
-                    plan_packed(&mut stages, terrain, tactical, composite);
+                    plan_packed(
+                        &mut stages,
+                        &mut packed_composites,
+                        terrain,
+                        tactical,
+                        composite,
+                    );
                 }
             } else if let Some(rect) = terrain.piece_footprint(instance, tactical) {
                 let kind = if intervals && restarts_shadow_count(run, instance) {
@@ -319,13 +451,153 @@ pub(super) fn draw_native_object_pass<'a>(
         }
         cursor += 1;
     }
-    stats.accumulate(replay.draw(encoder, terrain, lights, stages.take()));
+    let planned = stages.take();
+    drop(stages);
+    *terrain.stage_tile_grid_mut() = stage_grid;
+    stats.accumulate(replay.draw(encoder, terrain, lights, planned, &mut packed_composites));
     stats
+}
+
+/// Whether every visible run in `runs` is an ordinary sprite or non-pulse
+/// status draw requiring no manual depth replay, destination edit, light, line,
+/// or packed transaction. Offscreen non-ordinary runs contribute no pixels and
+/// do not prevent the single-pass fast path.
+fn is_pure_ordinary_layer(
+    runs: &[ObjectDrawRun],
+    ground: &ObjectLayerPass,
+    terrain: &TerrainDrawRenderer,
+    tactical: [u32; 4],
+    has_extras: bool,
+    lights: Option<&crate::render::combat_light::CombatLightRenderer>,
+    camera: crate::render::batch::CameraUniform,
+) -> bool {
+    for run in runs {
+        if run.packed_parent.is_some() {
+            for index in run.start..run.start + run.count {
+                if terrain
+                    .piece_footprint(&ground.instances[index as usize], tactical)
+                    .is_some()
+                {
+                    return false;
+                }
+            }
+            continue;
+        }
+        match run.target {
+            ObjectTexture::SurfaceLines(index) => {
+                if terrain
+                    .surface_line_footprint(ground.line_batches[index])
+                    .is_some()
+                {
+                    return false;
+                }
+            }
+            ObjectTexture::CombatLight(index) => {
+                let record = ground.light_record_base + index;
+                if lights.is_none_or(|l| l.footprint(record, tactical).is_some()) {
+                    return false;
+                }
+            }
+            ObjectTexture::TerrainShp(_) | ObjectTexture::SpriteAtlasEdit(_, _) => {
+                for index in run.start..run.start + run.count {
+                    if terrain
+                        .piece_footprint(&ground.instances[index as usize], tactical)
+                        .is_some()
+                    {
+                        return false;
+                    }
+                }
+            }
+            ObjectTexture::Status(index) => {
+                if has_extras
+                    && super::object_extras::has_pulse_marker(
+                        &ground.extras_runs[index],
+                        &ground.extras_instances,
+                    )
+                {
+                    return false;
+                }
+            }
+            ObjectTexture::UnitAtlasPage(_) | ObjectTexture::UnitPosePage(_) => {
+                if is_opaque_voxel_run(run) {
+                    for index in run.start..run.start + run.count {
+                        let instance = &ground.instances[index as usize];
+                        if voxel_needs_manual_depth(instance, camera)
+                            && terrain.piece_footprint(instance, tactical).is_some()
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            ObjectTexture::ShpPage(_) => {
+                if run.render_z == RenderZPolicy::ReadWrite {
+                    for index in run.start..run.start + run.count {
+                        let instance = &ground.instances[index as usize];
+                        if shp_needs_manual_depth(run, instance, camera)
+                            && terrain.piece_footprint(instance, tactical).is_some()
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// True as soon as any ordinary run in a pure-ordinary layer has at least one
+/// visible footprint inside `tactical` (matching `ObjectStages` skipping an
+/// empty pass).
+fn layer_has_visible_ordinary(
+    runs: &[ObjectDrawRun],
+    ground: &ObjectLayerPass,
+    terrain: &TerrainDrawRenderer,
+    tactical: [u32; 4],
+    has_extras: bool,
+) -> bool {
+    for run in runs {
+        if run.packed_parent.is_some() {
+            continue;
+        }
+        match run.target {
+            ObjectTexture::SurfaceLines(_)
+            | ObjectTexture::CombatLight(_)
+            | ObjectTexture::TerrainShp(_)
+            | ObjectTexture::SpriteAtlasEdit(_, _) => continue,
+            ObjectTexture::Status(index) => {
+                if has_extras
+                    && super::object_extras::status_footprint(
+                        terrain,
+                        tactical,
+                        &ground.extras_runs[index],
+                        &ground.extras_instances,
+                    )
+                    .is_some()
+                {
+                    return true;
+                }
+            }
+            _ => {
+                for index in run.start..run.start + run.count {
+                    if terrain
+                        .piece_footprint(&ground.instances[index as usize], tactical)
+                        .is_some()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// A composite with no visible pixels draws nothing and is not planned.
 fn plan_packed<'a>(
-    stages: &mut ObjectStages<StageItem<'a>>,
+    stages: &mut ObjectStages<'_, StageItem>,
+    packed_composites: &mut Vec<Option<PackedComposite<'a>>>,
     terrain: &TerrainDrawRenderer,
     tactical: [u32; 4],
     composite: PackedComposite<'a>,
@@ -333,12 +605,9 @@ fn plan_packed<'a>(
     let Some(rect) = terrain.packed_footprint(&composite, tactical) else {
         return;
     };
-    let kind = if packed_joins_waves(&composite) {
-        StageKind::Packed
-    } else {
-        StageKind::PackedAlone
-    };
-    stages.push(kind, rect, StageItem::Packed(composite));
+    let slot = packed_composites.len();
+    packed_composites.push(Some(composite));
+    stages.push(StageKind::Packed, rect, StageItem::Packed(slot));
 }
 
 /// The frame state every stage replays against.
@@ -365,12 +634,13 @@ struct StageReplay<'a> {
 
 impl StageReplay<'_> {
     /// Replay `stages`; `lights` edits the light stages' records.
-    fn draw(
+    fn draw<'a>(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         terrain: &mut TerrainDrawRenderer,
         mut lights: Option<&mut crate::render::combat_light::CombatLightRenderer>,
-        stages: Vec<(StageKind, Vec<StageItem<'_>>)>,
+        stages: Vec<(StageKind, Vec<StageItem>)>,
+        packed_composites: &mut [Option<PackedComposite<'a>>],
     ) -> TerrainBatchStats {
         let mut stats = TerrainBatchStats::default();
         let buffer = || {
@@ -382,9 +652,7 @@ impl StageReplay<'_> {
             if slot == 0 {
                 overlay_atlas.map(|atlas| &atlas.texture)
             } else {
-                sprite_atlas
-                    .and_then(|atlas| atlas.page(slot - 1))
-                    .map(|page| &page.texture)
+                sprite_atlas.and_then(|atlas| atlas.pages().get(slot - 1))
             }
         };
         // A destination edit's last pass only draws into the live colour and
@@ -425,6 +693,7 @@ impl StageReplay<'_> {
                     }
                     let [x, y, width, height] = self.tactical;
                     pass.set_scissor_rect(x, y, width, height);
+                    let mut pass_state = crate::render::batch::SpritePassState::default();
                     let mut items = items.iter().peekable();
                     while let Some(item) = items.next() {
                         let &StageItem::Ordinary { run, index: start } = item else {
@@ -443,19 +712,24 @@ impl StageReplay<'_> {
                                 &self.ground.extras_runs[index],
                                 1,
                             );
+                            pass_state.reset();
                             continue;
                         };
+                        let first_run = &self.runs[run];
                         let mut count = 1;
                         while items
                             .next_if(|next| {
                                 matches!(next, StageItem::Ordinary { run: next_run, index }
-                                    if *next_run == run && *index == start + count)
+                                    if (*next_run == run
+                                        || (self.runs[*next_run].target == first_run.target
+                                            && self.runs[*next_run].render_z == first_run.render_z))
+                                        && *index == start + count)
                             })
                             .is_some()
                         {
                             count += 1;
                         }
-                        self.draw_ordinary(&mut pass, &self.runs[run], buffer(), start, count);
+                        self.draw_ordinary(&mut pass, &mut pass_state, first_run, buffer(), start, count);
                     }
                     // Ordinary draws are submission boundaries as well as
                     // ordering fences. Many alternating Bullet/Anim parents must
@@ -464,21 +738,45 @@ impl StageReplay<'_> {
                     drop(pass);
                     terrain.note_external_passes(encoder, 1);
                 }
-                StageKind::Packed | StageKind::PackedAlone => {
+                StageKind::Packed => {
                     let composites: Vec<_> = items
                         .into_iter()
                         .map(|item| match item {
-                            StageItem::Packed(composite) => composite,
+                            StageItem::Packed(slot) => packed_composites[slot]
+                                .take()
+                                .expect("each planned packed composite replays once"),
                             _ => unreachable!("a packed stage holds packed composites"),
                         })
                         .collect();
-                    let (span, span_tail) = terrain.draw_packed_span(
+                    let (span, span_tail) = terrain.draw_packed_disjoint(
                         encoder,
                         self.color,
                         self.depth,
                         self.batch,
                         buffer(),
                         &composites,
+                        self.tactical,
+                    );
+                    stats.accumulate(span);
+                    tail = span_tail;
+                }
+                StageKind::TranslucentShp => {
+                    let commands: Vec<_> = items
+                        .into_iter()
+                        .map(|item| match item {
+                            StageItem::TranslucentShp(command) => command,
+                            _ => unreachable!("a translucent SHP stage holds translucent commands"),
+                        })
+                        .collect();
+                    let (span, span_tail) = terrain.draw_translucent_span(
+                        encoder,
+                        self.color,
+                        self.depth,
+                        self.batch,
+                        &atlas,
+                        buffer(),
+                        &self.ground.instances,
+                        &commands,
                         self.tactical,
                     );
                     stats.accumulate(span);
@@ -551,7 +849,7 @@ impl StageReplay<'_> {
         terrain: &mut TerrainDrawRenderer,
         atlas: &impl Fn(usize) -> Option<&'a crate::render::batch::BatchTexture>,
         buffer: &wgpu::Buffer,
-        items: Vec<StageItem<'_>>,
+        items: Vec<StageItem>,
     ) -> (
         TerrainBatchStats,
         Option<crate::render::terrain_draw::LiveTail>,
@@ -592,11 +890,11 @@ impl StageReplay<'_> {
                 let ObjectTexture::ShpPage(page) = run.target else {
                     unreachable!("only SHP pages hold opaque bodies");
                 };
-                if let Some(page) = self.sprite_atlas.and_then(|atlas| atlas.page(page)) {
+                if let Some(page) = self.sprite_atlas.and_then(|atlas| atlas.pages().get(page)) {
                     pass.set_scissor_rect(x, y, width, height);
                     self.batch.draw_zsprite_counted_range(
                         pass,
-                        &page.texture,
+                        page,
                         self.zshape,
                         buffer,
                         start,
@@ -611,6 +909,7 @@ impl StageReplay<'_> {
     fn draw_ordinary<'pass>(
         &'pass self,
         pass: &mut wgpu::RenderPass<'pass>,
+        pass_state: &mut crate::render::batch::SpritePassState,
         run: &ObjectDrawRun,
         buffer: &'pass wgpu::Buffer,
         start: u32,
@@ -629,10 +928,11 @@ impl StageReplay<'_> {
             ObjectTexture::UnitAtlasPage(page) => {
                 if let (Some(palette), Some(texture)) = (
                     self.palette_set,
-                    self.unit_atlas.and_then(|atlas| atlas.page_texture(page)),
+                    self.unit_atlas.and_then(|atlas| atlas.pages().get(page)),
                 ) {
-                    batch.draw_voxel_sprites_range(
+                    batch.draw_voxel_sprites_range_cached(
                         pass,
+                        pass_state,
                         texture,
                         &palette.bind_group,
                         buffer,
@@ -647,8 +947,9 @@ impl StageReplay<'_> {
                     self.pose_cache.and_then(|cache| cache.page_texture(page)),
                     self.palette_set,
                 ) {
-                    batch.draw_voxel_sprites_range(
+                    batch.draw_voxel_sprites_range_cached(
                         pass,
+                        pass_state,
                         texture,
                         &palette.bind_group,
                         buffer,
@@ -659,21 +960,18 @@ impl StageReplay<'_> {
                 }
             }
             ObjectTexture::ShpPage(page) => {
-                if let Some(texture) = self.sprite_atlas.and_then(|atlas| atlas.page(page)) {
+                if let Some(texture) = self.sprite_atlas.and_then(|atlas| atlas.pages().get(page)) {
                     // The plan's Z policy selects the native leaf family:
                     // buildings write (`0x6E00` -> `0x004990e0`), everything
                     // else tests only (`0x2E00` -> `0x00494b60`).
                     match run.render_z {
-                        RenderZPolicy::None => batch.draw_passthrough_range(
-                            pass,
-                            &texture.texture,
-                            buffer,
-                            start,
-                            count,
+                        RenderZPolicy::None => batch.draw_passthrough_range_cached(
+                            pass, pass_state, texture, buffer, start, count,
                         ),
-                        RenderZPolicy::ReadOnly => batch.draw_zsprite_range(
+                        RenderZPolicy::ReadOnly => batch.draw_zsprite_range_cached(
                             pass,
-                            &texture.texture,
+                            pass_state,
+                            texture,
                             self.zshape,
                             buffer,
                             start,
@@ -681,9 +979,10 @@ impl StageReplay<'_> {
                             false,
                         ),
                         RenderZPolicy::ReadWrite | RenderZPolicy::AlphaReadWrite => batch
-                            .draw_zsprite_range(
+                            .draw_zsprite_range_cached(
                                 pass,
-                                &texture.texture,
+                                pass_state,
+                                texture,
                                 self.zshape,
                                 buffer,
                                 start,
@@ -699,7 +998,7 @@ impl StageReplay<'_> {
 
 /// Whether a depth-tested stage is all edits of one Z policy, which
 /// [`TerrainDrawRenderer::draw_span_tail`] schedules by itself.
-fn one_edit_family(items: &[StageItem<'_>]) -> bool {
+fn one_edit_family(items: &[StageItem]) -> bool {
     let mut policy = None;
     items.iter().all(|item| match item {
         StageItem::Edit(command) => *policy.get_or_insert(command.render_z) == command.render_z,
@@ -786,12 +1085,26 @@ fn voxel_needs_manual_depth(
     } else {
         [instance.position[1], instance.size[1]]
     };
+    let rect_top = rect[0].round() as i32;
+    let rect_height = (rect[1].round() as i32).max(1);
+    let mut clip = camera.view_rows(instance.draw_state.fx_params[3]);
+    if instance.draw_state.fx_flags & crate::render::draw_state::FX_SINKING_CLIP != 0 {
+        clip[1] = clip[1].min(instance.draw_state.sinking_row.round_ties_even() as i32);
+    }
+    if instance.z_gradient
+        & (crate::render::native_z::Z_GRADIENT_VOXEL_VIEW_CLIP_FLAG
+            | crate::render::native_z::Z_GRADIENT_VOXEL_BRIDGE_SPLIT_FLAG)
+        != 0
+        && (clip[1] <= clip[0] || clip[1] <= rect_top)
+    {
+        return false;
+    }
     crate::render::native_z::voxel_depth_range(
-        [rect[0].round() as i32, (rect[1].round() as i32).max(1)],
+        [rect_top, rect_height],
         instance.z_gradient,
         instance.z_adjust.round() as i32,
         camera.native_z_origin_row(),
-        camera.view_rows(instance.draw_state.fx_params[3]),
+        clip,
     )
     .is_none_or(|[min, max]| min < 0 || max > i32::from(u16::MAX))
 }
@@ -890,6 +1203,43 @@ mod tests {
         assert!(
             voxel_needs_manual_depth(&safe, camera),
             "the shared composite rect owns row Z"
+        );
+
+        // Sinking waterline clip feeds the bottom-seeded Z walk: an unclipped
+        // sunken bottom reaching negative Z stays safely non-negative once
+        // clamped to its retained waterline.
+        let mut sinking = SpriteInstance {
+            position: [0.0, 20.0],
+            size: [16.0, 40.0],
+            alpha: 1.0,
+            tint: crate::map::lighting::DEFAULT_TINT,
+            palette_light: crate::render::palette_light::PaletteLight::new(
+                [1000; 3], 53, 1000, true,
+            ),
+            draw_state: DrawState::default(),
+            z_adjust: -32705.0,
+            z_gradient: crate::render::native_z::pack_voxel_z_gradient(
+                crate::render::native_z::ZGradient::Vertical,
+                false,
+            ),
+            zshape_origin: [20.0, 40.0],
+            ..Default::default()
+        };
+        assert!(
+            voxel_needs_manual_depth(&sinking, camera),
+            "unclipped bottom 60 reaches negative Z with z_adjust -32705"
+        );
+        crate::render::sinking::apply_waterline_clip(&mut sinking.draw_state, Some(45));
+        assert!(
+            !voxel_needs_manual_depth(&sinking, camera),
+            "waterline clip at row 45 keeps bottom-seeded Z non-negative"
+        );
+        // Once fully submerged at or below the waterline, every fragment is
+        // clipped away and does not need a manual-depth replay pass.
+        crate::render::sinking::apply_waterline_clip(&mut sinking.draw_state, Some(20));
+        assert!(
+            !voxel_needs_manual_depth(&sinking, camera),
+            "fully submerged sinking unit skips manual-depth replay"
         );
     }
 

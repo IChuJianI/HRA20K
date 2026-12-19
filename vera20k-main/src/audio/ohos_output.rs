@@ -150,6 +150,18 @@ impl OhosAudioSink {
         &self.mixer
     }
 
+    /// The OHAudio sink is never a generation of the desktop shared tap, so
+    /// the players have no newer output to follow.
+    pub fn newer_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// The telemetry dashboard's PCM tap (`audio::tap_output`) has no OHAudio
+    /// equivalent; this sink is a standalone device output.
+    pub fn uses_tapped_output(&self) -> bool {
+        false
+    }
+
     /// Restart a renderer the system stopped without a later resume hint.
     /// Another app taking the media focus sends STOP and no RESUME, so the
     /// window's activation edge is where the game wins its output back.

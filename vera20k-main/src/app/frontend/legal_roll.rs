@@ -22,7 +22,7 @@ const CENTERED: u32 = 0x148;
 const LEFT: u32 = 0x48;
 
 /// The page's lines, from the top of the roll's off-screen start.
-pub(crate) fn legal_lines(font: &BitFont, surface_height: i32) -> Vec<CreditLine> {
+pub fn legal_lines(font: &BitFont, surface_height: i32) -> Vec<CreditLine> {
     let mut lines = Vec::new();
     let mut y = surface_height + 2;
     let centered = |lines: &mut Vec<CreditLine>, y: &mut i32, text: &str| {

@@ -8,27 +8,25 @@ use super::{
     cell_guard_area_action_with, cell_harvest_order, cursor_owner, disarm_bomb_engineers,
     engineer_capture_orders, entry_orders, finish_order, friendly_ivans, garrison_entry_orders,
     healer_terrain_key_order, infantry_arm_attacks_with, infantry_c4_action_with,
-    infiltrator_capture_orders, locked_move_cells, lone_self_foot_release, lone_self_healer_guard,
+    infantry_garrisons_with, infiltrator_capture_orders, locked_move_cells,
+    lone_self_foot_release, lone_self_healer_guard,
     move_click_command, object_action_answers_friendly, object_attack_click_command_with,
     object_click_release, object_key_action_with, object_key_target, projected_order_selection,
     push_move_flash, resolve_order_modifiers, selection_can_attack_move, self_answers_no_deploy,
-    self_click_command, self_detonates, terrain_forced, unit_repair_branch_orders,
-    vehicle_capture_action,
+    self_click_command, self_detonates, stock_vehicle_thief_selects, terrain_forced,
+    unit_repair_branch_orders, vehicle_capture_action,
 };
-use crate::app::PlatformState;
-use crate::app::diagnostics::state::DiagnosticsState;
-use crate::app::frontend::state::FrontendState;
-use crate::app::input::commands::preferred_local_owner;
+use crate::app::input::commands::{CommandBus, preferred_local_owner};
 use crate::app::input::dispatch::{
     is_alt_held, is_ctrl_held, is_shift_held, selected_stable_ids_in_order,
 };
 use crate::app::input::entity_pick::{HoverObject, HoverTargetKindWithId, hover_object_at_point};
+use crate::app::input::state::MatchInputState;
+use crate::app::match_audio::MatchAudioState;
 use crate::app::match_runtime::sim_host::SimWrite;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::options_profile::RetailOptionsProfile;
-use crate::app::renderer_state::RendererState;
+use crate::app::match_runtime::tactical_queries::TargetLineState;
 use crate::app::strings::Strings;
-use crate::app::types::{HoverTargetKind, OrderMode};
+use crate::app::types::{HoverTargetKind, OrderMode, PaintedAnchors};
 use crate::app::ui_sound::UiSounds;
 use crate::map::entities::EntityCategory;
 use crate::sim::combat::TargetKind;
@@ -88,11 +86,7 @@ pub(super) fn left_release(
         ReleaseAction::Other => return LeftRelease::Dispatch,
         ReleaseAction::Select => target.is_some(),
         ReleaseAction::Zero => target.is_some_and(|id| {
-            sim.object_is_selectable(id, rules)
-                && sim
-                    .entities()
-                    .get(id)
-                    .is_some_and(|object| !object.seldom.selection.is_selected())
+            sim.object_is_selectable(id, rules) && !sim.entities().is_selected(id)
         }),
     };
     if selects {
@@ -129,13 +123,16 @@ pub(super) fn head_release(
     {
         return Some(HeadRelease::Hook(release));
     }
+    let detonates = hover
+        .is_some_and(|target| self_detonates(sim, rules, current_objects, target.stable_id));
     let trench = || {
         hover.is_some_and(|target| {
             cursor_owner(sim, rules, current_objects, target.stable_id)
                 .is_some_and(|best| ares_trench_enter(sim, rules, best, target.stable_id))
         })
     };
-    (shift == Some(ObjectKeyAction::ToggleSelect) && !trench()).then_some(HeadRelease::ToggleSelect)
+    (shift == Some(ObjectKeyAction::ToggleSelect) && !trench() && !detonates)
+        .then_some(HeadRelease::ToggleSelect)
 }
 
 /// The left release for a selection whose every object is berserk.
@@ -214,14 +211,14 @@ pub(super) fn berserk_selection_click(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum ContextOrderTarget {
+pub enum ContextOrderTarget {
     ScreenPoint(f32, f32),
     Radar(crate::render::radar::NativeRadarInputTarget),
 }
 
 /// What a click that reached the context order leaves to the selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContextClick {
+pub enum ContextClick {
     /// The context dispatch consumed the click, including a refused event.
     Consumed,
     /// The selection's click pick takes the click as the held keys make it:
@@ -238,34 +235,31 @@ pub(crate) enum ContextClick {
 /// When `select_friendly_clicks` is true, clicks on friendly units/structures
 /// fall through to the selection so the caller can treat them as selection
 /// clicks instead.
-pub(crate) fn try_queue_context_order(
-    platform: &PlatformState,
+#[allow(clippy::too_many_arguments, reason = "disjoint narrow borrows for context order")]
+pub fn try_queue_context_order(
     config: &crate::app::config::Config,
-    renderer: &RendererState,
-    diag: &DiagnosticsState,
-    frontend: &FrontendState,
-    match_state: &mut MatchState,
-    rules_source: crate::app::shell_rules::RulesSource,
-    shell_rules: &crate::app::shell_rules::ShellRules,
+    input: &mut MatchInputState,
+    painted_anchors: &PaintedAnchors,
+    sandbox_full_visibility: bool,
+    bus: &mut CommandBus<'_>,
+    match_audio: &mut MatchAudioState,
+    target_lines: &mut TargetLineState,
     strings: &Strings,
     sounds: &mut UiSounds,
-    settings: &RetailOptionsProfile,
     target: ContextOrderTarget,
     select_friendly_clicks: bool,
 ) -> ContextClick {
     let mut selects = false;
     if queue_context_order(
-        platform,
         config,
-        renderer,
-        diag,
-        frontend,
-        match_state,
-        rules_source,
-        shell_rules,
+        input,
+        painted_anchors,
+        sandbox_full_visibility,
+        bus,
+        match_audio,
+        target_lines,
         strings,
         sounds,
-        settings,
         target,
         select_friendly_clicks,
         &mut selects,
@@ -281,35 +275,34 @@ pub(crate) fn try_queue_context_order(
 /// [`try_queue_context_order`]: `true` when the dispatch consumed the click,
 /// `false` when the selection takes it, with `selects` set when DetermineAction
 /// answered Select or 0 ([`LeftRelease::Select`]).
+#[allow(clippy::too_many_arguments, reason = "disjoint narrow borrows for context order")]
 fn queue_context_order(
-    platform: &PlatformState,
     config: &crate::app::config::Config,
-    renderer: &RendererState,
-    diag: &DiagnosticsState,
-    frontend: &FrontendState,
-    match_state: &mut MatchState,
-    rules_source: crate::app::shell_rules::RulesSource,
-    shell_rules: &crate::app::shell_rules::ShellRules,
+    input: &mut MatchInputState,
+    painted_anchors: &PaintedAnchors,
+    sandbox_full_visibility: bool,
+    bus: &mut CommandBus<'_>,
+    match_audio: &mut MatchAudioState,
+    target_lines: &mut TargetLineState,
     strings: &Strings,
     sounds: &mut UiSounds,
-    settings: &RetailOptionsProfile,
     target: ContextOrderTarget,
     select_friendly_clicks: bool,
     selects: &mut bool,
 ) -> bool {
-    if !match_state.sim_runtime.is_installed() {
+    if !bus.sim_runtime.is_installed() {
         return false;
     }
     let (target_rx, target_ry) = match target {
         ContextOrderTarget::ScreenPoint(x, y) => {
-            crate::app::match_runtime::sim_tick::screen_point_to_world_cell(match_state, x, y)
+            crate::app::input::camera::screen_point_to_world_cell(input, bus.sim_runtime, x, y)
         }
         ContextOrderTarget::Radar(target) => target.cell,
     };
     let world_point = match target {
-        ContextOrderTarget::ScreenPoint(x, y) => Some(
-            crate::app::match_runtime::sim_tick::screen_point_to_world(&match_state.input, x, y),
-        ),
+        ContextOrderTarget::ScreenPoint(x, y) => {
+            Some(crate::app::input::camera::screen_point_to_world(input, x, y))
+        }
         ContextOrderTarget::Radar(_) => None,
     };
     // Retail modifier map: Ctrl = force fire, Alt = force move,
@@ -317,30 +310,31 @@ fn queue_context_order(
     // Cell's What_Action answer Move — see `OrderModifier` for the full
     // derivation.
     let mut modifier = resolve_order_modifiers(
-        is_ctrl_held(&match_state.input),
-        is_shift_held(&match_state.input),
-        is_alt_held(&match_state.input),
+        is_ctrl_held(input),
+        is_shift_held(input),
+        is_alt_held(input),
     );
     // The object receiver 4D74E0 reads the force-move key itself
     // (`0x004D79EC..0x004D7A14`), whatever chord it is part of.
-    let force_move_key = is_alt_held(&match_state.input);
+    let force_move_key = is_alt_held(input);
     // Ares' Ivan rung reads the force-fire key the same way
     // ([`super::ares_ivan_grinds`]).
-    let force_fire_key = is_ctrl_held(&match_state.input);
-    let order_mode = match_state.input.queued_order_mode;
-    let Some(owner) = preferred_local_owner(match_state) else {
+    let force_fire_key = is_ctrl_held(input);
+    let order_mode = input.queued_order_mode();
+    let Some(owner) = preferred_local_owner(bus.sim_runtime) else {
         return false;
     };
-    let owner_id: InternedId = match_state
+    let owner_id: InternedId = bus
         .sim_runtime
         .runtime()
         .map(|rt| &rt.simulation)
         .and_then(|s| s.interner().get(&owner))
         .unwrap_or_default();
-    let translucent_viewer = match_state.sim_runtime.runtime().and_then(|rt| {
-        crate::app::presentation::instances::translucent_fog_viewer(
+    let translucent_viewer = bus.sim_runtime.runtime().and_then(|rt| {
+        crate::app::match_runtime::tactical_queries::translucent_fog_viewer_for(
             config,
-            match_state,
+            sandbox_full_visibility,
+            bus.sim_runtime.local_player_owner(),
             &rt.simulation,
         )
     });
@@ -350,19 +344,19 @@ fn queue_context_order(
     // entry of the selection array speak.
     let mut speaker_id: Option<u64> = None;
     let selected_ids = selected_stable_ids_in_order(
-        match_state.sim_runtime.runtime().map(|rt| &rt.simulation),
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
-        &match_state.input.selection_order,
-        match_state.input.selection_order_pending,
+        bus.sim_runtime.runtime().map(|rt| &rt.simulation),
+        bus.rules(),
+        input.selection_order(),
+        input.selection_order_pending(),
     );
     // `EVA_NewRallyPointEstablished` is spoken by the click handler itself,
     // after the sim borrow below ends.
     let mut rally_announce = false;
     let mut consumed_attack_action = false;
     let mut planning_cell = None;
-    let planning = match_state.input.planning.active();
+    let planning = input.planning().active();
 
-    if let Some(rt) = match_state.sim_runtime.write_sim(SimWrite::Command) {
+    if let Some(rt) = bus.sim_runtime.write_sim(SimWrite::Command) {
         let resources = &rt.resources;
         let overlay_registry = resources.rules.overlay_registry();
         let sim = &mut rt.simulation;
@@ -375,14 +369,14 @@ fn queue_context_order(
                     crate::app::input::entity_pick::PresentedWorld {
                         sim,
                         rules: Some(&resources.rules),
-                        unit_motion: Some(&match_state.match_presentation.unit_motion),
+                        painted_anchors: Some(painted_anchors),
                         translucent_viewer,
                         high_terrain: config.high_terrain_building_lift(),
                     },
                     world_x,
                     world_y,
                     &owner,
-                    match_state.sandbox_full_visibility,
+                    sandbox_full_visibility,
                 )
             }
             // Radar653C6A asks What_Action for the tracker identity returned
@@ -460,7 +454,7 @@ fn queue_context_order(
         // Attack becomes Move or NoMove, which the Move rungs below answer; a
         // Building keeps it (`0x00447540`). Nothing is shrouded under the
         // sandbox's full visibility, as for the cursor.
-        let full_visibility = match_state.sandbox_full_visibility;
+        let full_visibility = sandbox_full_visibility;
         let foot_shrouded = |id: u64| {
             !full_visibility
                 && sim
@@ -534,16 +528,12 @@ fn queue_context_order(
                         ));
                     }
                     finish_order(
-                        platform,
-                        renderer,
-                        diag,
-                        frontend,
-                        match_state,
-                        rules_source,
-                        shell_rules,
+                        input,
+                        bus,
+                        match_audio,
+                        target_lines,
                         strings,
                         sounds,
-                        settings,
                         queued,
                         None,
                         rally_announce,
@@ -579,16 +569,12 @@ fn queue_context_order(
                         );
                     }
                     finish_order(
-                        platform,
-                        renderer,
-                        diag,
-                        frontend,
-                        match_state,
-                        rules_source,
-                        shell_rules,
+                        input,
+                        bus,
+                        match_audio,
+                        target_lines,
                         strings,
                         sounds,
-                        settings,
                         queued,
                         speaker_id,
                         rally_announce,
@@ -603,6 +589,28 @@ fn queue_context_order(
             };
         }
         if selected_ids.is_empty() {
+            if let Some(target) = hover.as_ref()
+                && self_detonates(sim, &resources.rules, &current_objects, target.stable_id)
+                && let Some(record) = sim.encode_detonate_record(target.stable_id)
+            {
+                queued.push(CommandEnvelope::new(
+                    owner_id,
+                    execute_tick,
+                    Command::SynchronizedRecord { record },
+                ));
+                return finish_order(
+                    input,
+                    bus,
+                    match_audio,
+                    target_lines,
+                    strings,
+                    sounds,
+                    queued,
+                    None,
+                    rally_announce,
+                    None,
+                );
+            }
             return match berserk_selection_click(
                 sim,
                 &resources.rules,
@@ -612,16 +620,12 @@ fn queue_context_order(
                 owner_id,
             ) {
                 LeftRelease::Dispatch => finish_order(
-                    platform,
-                    renderer,
-                    diag,
-                    frontend,
-                    match_state,
-                    rules_source,
-                    shell_rules,
+                    input,
+                    bus,
+                    match_audio,
+                    target_lines,
                     strings,
                     sounds,
-                    settings,
                     queued,
                     speaker_id,
                     rally_announce,
@@ -636,6 +640,9 @@ fn queue_context_order(
         }
 
         let mut selected_ids = selected_ids;
+        let hover_self_detonates = hover.as_ref().is_some_and(|target| {
+            self_detonates(sim, &resources.rules, &current_objects, target.stable_id)
+        });
         let repair_dispatch = hover.as_ref().map(|target| {
             unit_repair_branch_orders(
                 sim,
@@ -665,16 +672,12 @@ fn queue_context_order(
             selected_ids.retain(|id| !repair_dispatch.receivers.contains(id));
             if selected_ids.is_empty() {
                 let sent = finish_order(
-                    platform,
-                    renderer,
-                    diag,
-                    frontend,
-                    match_state,
-                    rules_source,
-                    shell_rules,
+                    input,
+                    bus,
+                    match_audio,
+                    target_lines,
                     strings,
                     sounds,
-                    settings,
                     queued,
                     speaker_id,
                     rally_announce,
@@ -691,7 +694,7 @@ fn queue_context_order(
         // their own orders below. Over a friend the rest have nothing to do,
         // and the dispatch happens only when the object that owns the cursor
         // is one of the Engineers; otherwise the click selects.
-        if modifier != OrderModifier::Shift
+        if (modifier != OrderModifier::Shift || hover_self_detonates)
             && let Some(target) = hover.as_ref()
         {
             let friendly = matches!(
@@ -724,22 +727,68 @@ fn queue_context_order(
                 selected_ids.retain(|id| !engineers.contains(id));
                 if friendly || selected_units.is_empty() {
                     return finish_order(
-                        platform,
-                        renderer,
-                        diag,
-                        frontend,
-                        match_state,
-                        rules_source,
-                        shell_rules,
+                        input,
+                        bus,
+                        match_audio,
+                        target_lines,
                         strings,
                         sounds,
-                        settings,
                         queued,
                         speaker_id,
                         rally_announce,
                         None,
                     );
                 }
+            }
+        }
+
+        // Attached-bomb self-detonation applies to all four object categories
+        // (including selected enemy targets carrying the player's bomb) ahead
+        // of attack/entry dispatch, after healer-vehicle, engineer-disarm, and
+        // healer-infantry self overrides.
+        if hover_self_detonates
+            && let Some(target) = hover.as_ref()
+        {
+            if let Some(order) = lone_self_healer_guard(
+                sim,
+                &control,
+                &resources.rules,
+                &current_objects,
+                target.stable_id,
+            ) {
+                queued
+                    .extend(order.map(|order| CommandEnvelope::new(owner_id, execute_tick, order)));
+                return finish_order(
+                    input,
+                    bus,
+                    match_audio,
+                    target_lines,
+                    strings,
+                    sounds,
+                    queued,
+                    speaker_id,
+                    rally_announce,
+                    None,
+                );
+            }
+            if let Some(record) = sim.encode_detonate_record(target.stable_id) {
+                queued.push(CommandEnvelope::new(
+                    owner_id,
+                    execute_tick,
+                    Command::SynchronizedRecord { record },
+                ));
+                return finish_order(
+                    input,
+                    bus,
+                    match_audio,
+                    target_lines,
+                    strings,
+                    sounds,
+                    queued,
+                    None,
+                    rally_announce,
+                    None,
+                );
             }
         }
 
@@ -769,16 +818,12 @@ fn queue_context_order(
                 });
                 if selected_ids.is_empty() {
                     return finish_order(
-                        platform,
-                        renderer,
-                        diag,
-                        frontend,
-                        match_state,
-                        rules_source,
-                        shell_rules,
+                        input,
+                        bus,
+                        match_audio,
+                        target_lines,
                         strings,
                         sounds,
-                        settings,
                         queued,
                         speaker_id,
                         rally_announce,
@@ -789,8 +834,54 @@ fn queue_context_order(
         }
 
         if let Some(target) = hover.as_ref() {
+            if cursor_owner(sim, &resources.rules, &current_objects, target.stable_id).is_some_and(
+                |best| {
+                    !infantry_garrisons_with(
+                        sim,
+                        &control,
+                        &resources.rules,
+                        best,
+                        target.stable_id,
+                        modifier,
+                        force_move_key,
+                    ) && stock_vehicle_thief_selects(
+                        sim,
+                        &control,
+                        &resources.rules,
+                        best,
+                        target.stable_id,
+                        modifier,
+                        force_move_key,
+                    )
+                },
+            ) {
+                *selects = true;
+                return false;
+            }
             let mut consumed = false;
             selected_units.retain(|&id| {
+                if infantry_garrisons_with(
+                    sim,
+                    &control,
+                    &resources.rules,
+                    id,
+                    target.stable_id,
+                    modifier,
+                    force_move_key,
+                ) {
+                    return true;
+                }
+                if stock_vehicle_thief_selects(
+                    sim,
+                    &control,
+                    &resources.rules,
+                    id,
+                    target.stable_id,
+                    modifier,
+                    force_move_key,
+                ) {
+                    return false;
+                }
                 if !vehicle_capture_action(
                     sim,
                     &control,
@@ -831,16 +922,12 @@ fn queue_context_order(
                 });
                 if selected_ids.is_empty() {
                     return finish_order(
-                        platform,
-                        renderer,
-                        diag,
-                        frontend,
-                        match_state,
-                        rules_source,
-                        shell_rules,
+                        input,
+                        bus,
+                        match_audio,
+                        target_lines,
                         strings,
                         sounds,
-                        settings,
                         queued,
                         speaker_id,
                         rally_announce,
@@ -886,11 +973,18 @@ fn queue_context_order(
             (_, Some(id)) => TargetKind::Entity(id),
             _ => TargetKind::Cell(target_rx, target_ry),
         };
-        let enemy_object = hover.as_ref().is_some_and(|target| {
-            matches!(
-                target.kind,
-                HoverTargetKind::EnemyUnit | HoverTargetKind::EnemyStructure
-            )
+        let enemy_object = hover.as_ref().is_some_and(|target| match target.kind {
+            HoverTargetKind::EnemyUnit => true,
+            // A campaign can give control without an outgoing alliance. Let
+            // the selected building answer its own click before its garrison
+            // can consume the click as an attack on itself.
+            HoverTargetKind::EnemyStructure => {
+                current_objects.as_ref() != [target.stable_id]
+                    || !sim.entities().get(target.stable_id).is_some_and(|entity| {
+                        super::super::transport_orders::controlled_garrison(&control, entity)
+                    })
+            }
+            _ => false,
         });
         let cell_shot = force_fire && matches!(attack_target, TargetKind::Cell(..));
         let attack_dispatch = if force_fire
@@ -1008,16 +1102,12 @@ fn queue_context_order(
             .collect();
         if selected_ids.is_empty() {
             let sent = finish_order(
-                platform,
-                renderer,
-                diag,
-                frontend,
-                match_state,
-                rules_source,
-                shell_rules,
+                input,
+                bus,
+                match_audio,
+                target_lines,
                 strings,
                 sounds,
-                settings,
                 queued,
                 speaker_id,
                 rally_announce,
@@ -1107,21 +1197,56 @@ fn queue_context_order(
                 }
                 if consumed_building_action && selected_units.is_empty() {
                     return finish_order(
-                        platform,
-                        renderer,
-                        diag,
-                        frontend,
-                        match_state,
-                        rules_source,
-                        shell_rules,
+                        input,
+                        bus,
+                        match_audio,
+                        target_lines,
                         strings,
                         sounds,
-                        settings,
                         queued,
                         speaker_id,
                         rally_announce,
                         None,
                     );
+                }
+            }
+
+            // Infantry garrison precedes transport, hospital, armory, and grinder
+            // entry actions, and also runs under Alt ([`infantry_garrisons`]).
+            if let Some(target) = hover.as_ref() {
+                let orders = garrison_entry_orders(
+                    sim,
+                    &resources.rules,
+                    &selected_units,
+                    target.stable_id,
+                    key_modifier,
+                    force_move_key,
+                );
+                if !orders.is_empty() {
+                    selected_units.retain(|&id| {
+                        !orders.iter().any(|order| {
+                            matches!(order, Command::CaptureBuilding { engineer_id, .. } if *engineer_id == id)
+                        })
+                    });
+                    queued.extend(
+                        orders
+                            .into_iter()
+                            .map(|command| CommandEnvelope::new(owner_id, execute_tick, command)),
+                    );
+                    if !force_move || selected_units.is_empty() {
+                        return finish_order(
+                            input,
+                            bus,
+                            match_audio,
+                            target_lines,
+                            strings,
+                            sounds,
+                            queued,
+                            speaker_id,
+                            rally_announce,
+                            None,
+                        );
+                    }
                 }
             }
 
@@ -1151,64 +1276,17 @@ fn queue_context_order(
                 );
                 if selected_units.is_empty() {
                     return finish_order(
-                        platform,
-                        renderer,
-                        diag,
-                        frontend,
-                        match_state,
-                        rules_source,
-                        shell_rules,
+                        input,
+                        bus,
+                        match_audio,
+                        target_lines,
                         strings,
                         sounds,
-                        settings,
                         queued,
                         speaker_id,
                         rally_announce,
                         None,
                     );
-                }
-            }
-
-            // The garrison arm runs under Alt too ([`infantry_garrisons`]);
-            // there the other receivers take Alt's Move below.
-            if let Some(target) = hover.as_ref() {
-                let orders = garrison_entry_orders(
-                    sim,
-                    &resources.rules,
-                    &selected_units,
-                    target.stable_id,
-                    key_modifier,
-                    force_move_key,
-                );
-                if !orders.is_empty() {
-                    selected_units.retain(|&id| {
-                        !orders.iter().any(|order| {
-                            matches!(order, Command::CaptureBuilding { engineer_id, .. } if *engineer_id == id)
-                        })
-                    });
-                    queued.extend(
-                        orders
-                            .into_iter()
-                            .map(|command| CommandEnvelope::new(owner_id, execute_tick, command)),
-                    );
-                    if !force_move || selected_units.is_empty() {
-                        return finish_order(
-                            platform,
-                            renderer,
-                            diag,
-                            frontend,
-                            match_state,
-                            rules_source,
-                            shell_rules,
-                            strings,
-                            sounds,
-                            settings,
-                            queued,
-                            speaker_id,
-                            rally_announce,
-                            None,
-                        );
-                    }
                 }
             }
 
@@ -1250,16 +1328,12 @@ fn queue_context_order(
                         ));
                     }
                     return finish_order(
-                        platform,
-                        renderer,
-                        diag,
-                        frontend,
-                        match_state,
-                        rules_source,
-                        shell_rules,
+                        input,
+                        bus,
+                        match_audio,
+                        target_lines,
                         strings,
                         sounds,
-                        settings,
                         queued,
                         speaker_id,
                         rally_announce,
@@ -1289,44 +1363,14 @@ fn queue_context_order(
                 queued
                     .extend(order.map(|order| CommandEnvelope::new(owner_id, execute_tick, order)));
                 return finish_order(
-                    platform,
-                    renderer,
-                    diag,
-                    frontend,
-                    match_state,
-                    rules_source,
-                    shell_rules,
+                    input,
+                    bus,
+                    match_audio,
+                    target_lines,
                     strings,
                     sounds,
-                    settings,
                     queued,
                     speaker_id,
-                    rally_announce,
-                    None,
-                );
-            }
-            if let Some(target) = hover.as_ref()
-                && self_detonates(sim, &resources.rules, &current_objects, target.stable_id)
-                && let Some(record) = sim.encode_detonate_record(target.stable_id)
-            {
-                queued.push(CommandEnvelope::new(
-                    owner_id,
-                    execute_tick,
-                    Command::SynchronizedRecord { record },
-                ));
-                return finish_order(
-                    platform,
-                    renderer,
-                    diag,
-                    frontend,
-                    match_state,
-                    rules_source,
-                    shell_rules,
-                    strings,
-                    sounds,
-                    settings,
-                    queued,
-                    None,
                     rally_announce,
                     None,
                 );
@@ -1344,16 +1388,12 @@ fn queue_context_order(
             {
                 queued.push(CommandEnvelope::new(owner_id, execute_tick, cmd));
                 return finish_order(
-                    platform,
-                    renderer,
-                    diag,
-                    frontend,
-                    match_state,
-                    rules_source,
-                    shell_rules,
+                    input,
+                    bus,
+                    match_audio,
+                    target_lines,
                     strings,
                     sounds,
-                    settings,
                     queued,
                     speaker_id,
                     rally_announce,
@@ -1374,16 +1414,12 @@ fn queue_context_order(
                 })
             {
                 return finish_order(
-                    platform,
-                    renderer,
-                    diag,
-                    frontend,
-                    match_state,
-                    rules_source,
-                    shell_rules,
+                    input,
+                    bus,
+                    match_audio,
+                    target_lines,
                     strings,
                     sounds,
-                    settings,
                     queued,
                     speaker_id,
                     rally_announce,
@@ -1408,16 +1444,12 @@ fn queue_context_order(
                             order.map(|order| CommandEnvelope::new(owner_id, execute_tick, order)),
                         );
                         finish_order(
-                            platform,
-                            renderer,
-                            diag,
-                            frontend,
-                            match_state,
-                            rules_source,
-                            shell_rules,
+                            input,
+                            bus,
+                            match_audio,
+                            target_lines,
                             strings,
                             sounds,
-                            settings,
                             queued,
                             speaker_id,
                             rally_announce,
@@ -1474,16 +1506,12 @@ fn queue_context_order(
                         queued.push(CommandEnvelope::new(owner_id, execute_tick, order));
                     }
                     return finish_order(
-                        platform,
-                        renderer,
-                        diag,
-                        frontend,
-                        match_state,
-                        rules_source,
-                        shell_rules,
+                        input,
+                        bus,
+                        match_audio,
+                        target_lines,
                         strings,
                         sounds,
-                        settings,
                         queued,
                         speaker_id,
                         rally_announce,
@@ -1520,16 +1548,12 @@ fn queue_context_order(
             {
                 return if consumed_building_action || consumed_attack_action {
                     finish_order(
-                        platform,
-                        renderer,
-                        diag,
-                        frontend,
-                        match_state,
-                        rules_source,
-                        shell_rules,
+                        input,
+                        bus,
+                        match_audio,
+                        target_lines,
                         strings,
                         sounds,
-                        settings,
                         queued,
                         speaker_id,
                         rally_announce,
@@ -1679,7 +1703,7 @@ fn queue_context_order(
             .then(|| {
                 locked_move_cells(
                     sim,
-                    &match_state.input.formation_locks,
+                    input.formation_locks(),
                     &selected_units,
                     (target_rx, target_ry),
                 )
@@ -1881,16 +1905,12 @@ fn queue_context_order(
     }
 
     finish_order(
-        platform,
-        renderer,
-        diag,
-        frontend,
-        match_state,
-        rules_source,
-        shell_rules,
+        input,
+        bus,
+        match_audio,
+        target_lines,
         strings,
         sounds,
-        settings,
         queued,
         speaker_id,
         rally_announce,

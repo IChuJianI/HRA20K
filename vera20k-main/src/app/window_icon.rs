@@ -7,8 +7,8 @@
 //! out of the executable in the configured install at startup; without it the program's
 //! own icon stays, which the release packages take from the same group
 //! (`.github/release`). The VERA Icon box (`[VERA] VeraIcon=`) shows `vera_icon.png`
-//! instead, a 256 px copy of the VERA artwork jamesulip contributed; the packages keep
-//! the red star either way.
+//! instead, HRA20K's 256 px icon (this fork's replacement for upstream's VERA
+//! artwork); the packages keep the red star either way.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -18,11 +18,16 @@ use winit::window::{Icon, WindowAttributes};
 /// Retail executables carrying the red star, in order of preference.
 const ICON_SOURCES: [&str; 2] = ["GAME.EXE", "RA2.EXE"];
 
-/// VERA's own artwork, the VERA Icon box's choice.
+/// HRA20K's own artwork, the VERA Icon box's choice.
+///
+/// The GPLv3 grants no trademark or branding rights (see
+/// `LEGAL.md#vera20k-branding`): forks and modified builds must replace the
+/// upstream VERA20K PNG (or remove its use) before distributing. The port
+/// replaces it with HRA20K's red-star icon.
 const VERA_ICON_PNG: &[u8] = include_bytes!("vera_icon.png");
 
 /// The window, taskbar and Dock icon: Red Alert 2's red star or VERA's artwork.
-pub(super) struct WindowIcon {
+pub struct WindowIcon {
     /// The icon as an image file: the red star's icon group as an `.ico`, or
     /// VERA's PNG. macOS takes every entry and picks its own resolution.
     #[cfg_attr(
@@ -37,7 +42,7 @@ pub(super) struct WindowIcon {
 impl WindowIcon {
     /// The icon the VERA Icon box picks: VERA's artwork when it is ticked,
     /// otherwise the red star from the retail install at `ra2_dir`.
-    pub(super) fn chosen(vera_icon: bool, ra2_dir: Option<&Path>) -> Option<Self> {
+    pub fn chosen(vera_icon: bool, ra2_dir: Option<&Path>) -> Option<Self> {
         // A browser page has no window icon (winit sets none there), so the
         // browser build reads neither source and leaves the artwork out.
         if cfg!(all(
@@ -94,7 +99,7 @@ impl WindowIcon {
 
     /// The window icon, and on Windows the taskbar icon. winit ignores both on
     /// macOS; see [`Self::set_dock_icon`].
-    pub(super) fn apply(&self, attributes: WindowAttributes) -> WindowAttributes {
+    pub fn apply(&self, attributes: WindowAttributes) -> WindowAttributes {
         let Some(icon) = self.icon() else {
             return attributes;
         };
@@ -108,7 +113,7 @@ impl WindowIcon {
 
     /// [`Self::apply`] and [`Self::set_dock_icon`] for a window that is already
     /// open: the VERA Icon box changes the icon at once.
-    pub(super) fn show_on(&self, window: &crate::app::state::PlatformWindow) {
+    pub fn show_on(&self, window: &crate::app::state::PlatformWindow) {
         if let Some(icon) = self.icon() {
             #[cfg(windows)]
             if let Some(window) = window.as_winit() {
@@ -124,7 +129,7 @@ impl WindowIcon {
     /// macOS has no per-window icon: the Dock and app switcher show the
     /// application's icon image. Call on the main thread once the window exists.
     #[cfg(target_os = "macos")]
-    pub(super) fn set_dock_icon(&self) {
+    pub fn set_dock_icon(&self) {
         use objc2::{AllocAnyThread, MainThreadMarker};
         use objc2_app_kit::{NSApplication, NSImage};
         use objc2_foundation::NSData;
@@ -321,7 +326,7 @@ impl<'a> Resources<'a> {
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
     use image::ImageEncoder;

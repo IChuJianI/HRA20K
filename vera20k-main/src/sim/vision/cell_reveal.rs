@@ -13,9 +13,13 @@ use crate::map::resolved_terrain::{NativeCellQuery, ROW_NEIGHBORS};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
-#[cfg(test)] // shared by test groups
+#[cfg(any(test, feature = "test-support"))]
+#[path = "cell_reveal_fixture.rs"]
+pub mod cell_reveal_fixture;
+
+#[cfg(all(test, tests_sim_world))]
 #[path = "cell_reveal_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct MapCellEdgeCache {
@@ -107,7 +111,7 @@ impl MapCellLookup {
 /// operation is shared. Sustained sources already have an indexed lifetime,
 /// while action/weapon reveal pairs retain a transient visible observation.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MapRevealProjection {
+pub enum MapRevealProjection {
     Source,
     Transient,
     /// Map5673A0 S32=true: skip a fully initialized/open receiver first;
@@ -125,10 +129,10 @@ pub(crate) enum MapRevealProjection {
 
 /// Synchronous MapCell receiver arguments. The coordinate is read after both
 /// edge queries from the cached Cell pointer. A Dummy may have been restamped.
-pub(crate) struct MapCellNotification {
-    pub(crate) cell: (u16, u16),
-    pub(crate) fresh: bool,
-    pub(crate) clean_fog: bool,
+pub struct MapCellNotification {
+    pub cell: (u16, u16),
+    pub fresh: bool,
+    pub clean_fog: bool,
 }
 
 /// The cells the two passes of `Map578100` can change
@@ -238,18 +242,24 @@ impl CellBounds {
             max: (bounds.max.0.max(x), bounds.max.1.max(y)),
         }))
     }
+
+    /// The rectangle from corner `min` to corner `max`.
+    pub(super) fn from_corners(min: (u16, u16), max: (u16, u16)) -> Self {
+        debug_assert!(min.0 <= max.0 && min.1 <= max.1, "corners {min:?}, {max:?}");
+        Self { min, max }
+    }
 }
 
 /// The cells one pass of a shroud-edge update must visit
 /// ([`FogState::take_edge_cells`]).
 #[derive(Debug, Default)]
-pub(crate) struct ListedEdgeCells {
+pub struct ListedEdgeCells {
     /// For the sweep, the cells that may be pending; for the refresh, the
     /// cells whose ground bits or ground frame changed.
-    pub(crate) cells: Vec<(u16, u16)>,
+    pub cells: Vec<(u16, u16)>,
     /// For the refresh, whether the Dummy's ground bits changed, so that
     /// every cell beside it may read a new frame.
-    pub(crate) beside_dummy: bool,
+    pub beside_dummy: bool,
 }
 
 /// `Tactical::6D8700`'s gates for one channel of a cell: whether it is
@@ -298,6 +308,34 @@ fn packed_edge_input(ground: u8, cache: MapCellEdgeCache) -> u16 {
 const EDGE_FRAME_BITS: [u8; 8] = [0x40, 0x80, 0x01, 0x20, 0x02, 0x10, 0x08, 0x04];
 
 impl OwnerVisibility {
+    /// VERA: drop every Cell140 bit400000 stamp on this plane, the real grid
+    /// and the shared Dummy record alike. The bulk map stores write Cell12C
+    /// bits18 and Cell140 bits3 only (native 577D90's loop,
+    /// [`Self::store_bulk_map_cell`]), and `CellClass::CleanFog`'s
+    /// `and 0xFFBFFFFF` (0x486C25) is the only native cleaner, so a whole-map
+    /// reveal leaves the stamp behind and `IsAllFogged` (0x00457A10) still
+    /// reads true for every building the reveal thawed.
+    pub(super) fn clear_objects_fogged(&mut self) {
+        for cache in &mut self.map_cell_edge_cache {
+            cache.objects_fogged = false;
+        }
+        self.dummy_visibility.cache.objects_fogged = false;
+    }
+
+    /// VERA: put the Cell140 bit400000 stamp back on every cell a bulk reset
+    /// store left unmapped, as `Full_Init`'s `FogCell` pass over the
+    /// never-mapped cells leaves a new map (`initialize_fog_of_war`). The
+    /// reset stores write no stamp, so without this a building whose
+    /// foundation is only partly seen again never passes `IsAllFogged`
+    /// (0x00457A10) and the returning fog cannot freeze it.
+    pub(super) fn stamp_unmapped_objects_fogged(&mut self) {
+        for cache in &mut self.map_cell_edge_cache {
+            if !cache.initialized {
+                cache.objects_fogged = true;
+            }
+        }
+    }
+
     /// Store `index`'s ground bits, listing the cell for the next shroud-edge
     /// refresh when they change.
     pub(super) fn set_ground_bits(&mut self, index: usize, bits: u8) {
@@ -817,7 +855,7 @@ impl OwnerVisibility {
     /// Whether every cell within `bounds` is interior under `native_cells`
     /// ([`Self::interior_index`]) and holds the frame its bits give
     /// ([`StaleFrames`]), checked row by row.
-    fn frames_current_within(
+    pub(super) fn frames_current_within(
         &self,
         bounds: CellBounds,
         native_cells: Option<&NativeCellQuery<'_>>,
@@ -885,7 +923,7 @@ impl OwnerVisibility {
         }
     }
 
-    pub(crate) fn hash_map_cell_edge_cache(&self, hasher: &mut impl Hasher) {
+    pub fn hash_map_cell_edge_cache(&self, hasher: &mut impl Hasher) {
         // Every cell's fields, initialized or not: the reveal and edge-frame
         // readers consult `frames` and `fog_open` of uninitialized cells too.
         crate::util::state_hasher::hash_record_iter(
@@ -912,7 +950,7 @@ impl OwnerVisibility {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn map_cell_edge_cache_for_test(&self, cell: (u16, u16)) -> ([i8; 2], u32) {
+    pub fn map_cell_edge_cache_for_test(&self, cell: (u16, u16)) -> ([i8; 2], u32) {
         let cache = self.map_cell_edge_cache[self.index(cell.0, cell.1).unwrap()];
         (
             cache.frames,
@@ -926,7 +964,7 @@ impl OwnerVisibility {
 /// be isolated so diagnostics cannot stamp the retained shared Dummy.
 #[cfg(any(test, feature = "test-support"))]
 impl FogState {
-    pub(crate) fn assert_sight_projection_consistent(&self, cells: Option<&NativeCellQuery<'_>>) {
+    pub fn assert_sight_projection_consistent(&self, cells: Option<&NativeCellQuery<'_>>) {
         for (&(id, viewer), admission) in &self.sight_admissions {
             if !admission.latched {
                 continue;
@@ -954,7 +992,7 @@ impl FogState {
     /// In_Bounds568300. Capture every8&&!10 cell before any neighbor loses10.
     /// Existing pending140/20 bits participate too. Unlike578100, the
     /// receiver4ACDA0 changes neither counters nor cache bits/edge frames.
-    pub(crate) fn grow_shroud(
+    pub fn grow_shroud(
         &mut self,
         viewer: InternedId,
         size: (i32, i32),
@@ -1030,7 +1068,7 @@ impl FogState {
 
     /// The Map5673A0/5678E0 per-cell prelude clears pending fog even when
     /// subsequent full-knowledge or skipReveal gates reject the cell.
-    pub(crate) fn clear_pending_fog(
+    pub fn clear_pending_fog(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1044,7 +1082,7 @@ impl FogState {
 
     /// SkipReveal's4A9DD0 route is admitted only for explored terrain whose
     /// fog bits1/2 are not both set. It leaves all sight counters untouched.
-    pub(crate) fn admits_fog_reveal(
+    pub fn admits_fog_reveal(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1058,7 +1096,7 @@ impl FogState {
 
     /// RevealFogCell4A9DD0 prelude, then its own fog edge cache. The world
     /// visits neighbors before delivering the returned notification/cleanup.
-    pub(crate) fn begin_fog_reveal(
+    pub fn begin_fog_reveal(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1084,7 +1122,7 @@ impl FogState {
         })
     }
 
-    pub(crate) fn fog_cell_initialized(
+    pub fn fog_cell_initialized(
         &self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1098,7 +1136,7 @@ impl FogState {
     }
 
     /// First RegrowFog4ACBC0 pass: mark initialized but not fully open cells.
-    pub(crate) fn mark_pending_fog(
+    pub fn mark_pending_fog(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1115,7 +1153,7 @@ impl FogState {
     }
 
     /// Second RegrowFog pass clears bit40 before calling RegrowFogAtCell.
-    pub(crate) fn take_pending_fog(
+    pub fn take_pending_fog(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1130,7 +1168,7 @@ impl FogState {
 
     /// RegrowFogAtCell4ACC50 clears bits1/2 and the fog edge, retaining the
     /// terrain, counters and object-fog flag. Returns the old bits1/2 test.
-    pub(crate) fn begin_fog_regrowth_cell(
+    pub fn begin_fog_regrowth_cell(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1152,7 +1190,7 @@ impl FogState {
 
     /// Neighbor rung4ACCF0..4ACD67. Returns whether to recurse, preserving
     /// the cached-pointer lookup before Tactical6D8700's own neighbor lookups.
-    pub(crate) fn refresh_regrown_fog_neighbor(
+    pub fn refresh_regrown_fog_neighbor(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1182,7 +1220,7 @@ impl FogState {
         false
     }
 
-    pub(crate) fn is_cell_object_fogged(
+    pub fn is_cell_object_fogged(
         &self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1215,7 +1253,7 @@ impl FogState {
     pub fn building_all_fogged(
         &self,
         viewer: InternedId,
-        building: &crate::sim::game_entity::GameEntity,
+        building: &crate::sim::game_entity_state::GameEntity,
         terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     ) -> bool {
         let vis = self.by_owner.get(&viewer);
@@ -1253,7 +1291,7 @@ impl FogState {
         self.set_cell_object_fogged(viewer, cell, None, value);
     }
 
-    pub(crate) fn set_cell_object_fogged(
+    pub fn set_cell_object_fogged(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1270,7 +1308,7 @@ impl FogState {
     /// Original Map567F70's cell receiver: only counter==0 is concealed.
     /// Negative sustained sight and positive shroud/gap counters survive;
     /// pending20, cache bits/frames and gap count are untouched.
-    pub(crate) fn conceal_map_cell(
+    pub fn conceal_map_cell(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1296,7 +1334,7 @@ impl FogState {
     /// First578100 pass, one allocated Cell: pending20 clears ground18 and
     /// cache3/20 before its synchronous notification. Ground frame bytes do
     /// not change until the second pass. Native notifies only old frame-2.
-    pub(crate) fn sweep_pending_map_cell(
+    pub fn sweep_pending_map_cell(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1332,7 +1370,7 @@ impl FogState {
     /// stored frame is the one the ground bits give, so the cell is not
     /// listed for the next refresh ([`EdgeCells`]); it is marked for the next
     /// sight border ([`StaleFrames`]).
-    pub(crate) fn refresh_map_cell_ground_frame(
+    pub fn refresh_map_cell_ground_frame(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1359,7 +1397,7 @@ impl FogState {
     /// Map5673A0 at567856..567870, selected S24=false/S32=true:
     /// skip only when both ground12C bits8/10 and cache140 bits1/2 are set.
     /// Applies the plane's waiting writes first ([`super::Planes`]).
-    pub(crate) fn map_cell_fully_known(
+    pub fn map_cell_fully_known(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1383,18 +1421,31 @@ impl FogState {
     /// dirty138/6DA7D0. The stored frame remains authoritative for later Cell
     /// change/notification decisions. A viewer without a plane gets one,
     /// whose cells read -2 as a missing plane does.
-    pub(crate) fn refresh_sight_border(
+    pub fn refresh_sight_border(
         &mut self,
         viewer: InternedId,
         origin: (u16, u16, i32),
         radius: i32,
         inner: i32,
+        ares: bool,
         native_cells: Option<&NativeCellQuery<'_>>,
     ) {
-        let inputs = (origin, radius, inner);
+        #[cfg(not(any(test, feature = "test-support", debug_assertions)))]
+        if !ares
+            && let Some(bounds) = super::sight_border_bounds(origin, radius, inner)
+            && self.by_owner.border_is_noop(viewer, bounds, native_cells)
+        {
+            return;
+        }
+        let inputs = (origin, radius, inner, ares);
         if self.border_geometry.inputs != Some(inputs) {
-            self.border_geometry.cells = super::sight_border_cells(origin, radius, inner);
-            self.border_geometry.bounds = CellBounds::of(&self.border_geometry.cells);
+            let walk = if ares {
+                super::ares_border_into
+            } else {
+                super::sight_border_into
+            };
+            self.border_geometry.bounds =
+                walk(origin, radius, inner, &mut self.border_geometry.cells);
             self.border_geometry.inputs = Some(inputs);
         }
         let Some(bounds) = self.border_geometry.bounds else {
@@ -1409,6 +1460,11 @@ impl FogState {
         );
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn last_border_cells(&self) -> &[(u16, u16)] {
+        &self.border_geometry.cells
+    }
+
     /// Original Display4A9890, via Map653810/Execute16. Unlike4A9CA0 it
     /// does not touch sight/gap counters; unlike4AA050 it initializes both
     /// ground and fog edge channels. Fresh and changed are distinct: the
@@ -1418,7 +1474,7 @@ impl FogState {
     /// is Execute16 at6DE3A8 through Map653810.
     /// The separate pending-fog bit40 clears before mapping. First fog
     /// initialization requests CleanFog486BF0 after notification.
-    pub(crate) fn reveal_forced_map_cell(
+    pub fn reveal_forced_map_cell(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1472,7 +1528,7 @@ impl FogState {
     /// Executed cell/cache/channel/Dummy controls:
     /// tools/spatial_oracle/trigger_action_values.{py,json,meta.json}.
     /// First initialization also requests the world owner's CleanFog486BF0.
-    pub(crate) fn reveal_map_cell(
+    pub fn reveal_map_cell(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1488,7 +1544,7 @@ impl FogState {
     /// [`Self::reveal_map_cell`] with `projection` [`MapRevealProjection::Source`]
     /// for each of `cells` in turn, for a viewer whose notifications no
     /// receiver hears: the plane is looked up once for the whole walk.
-    pub(crate) fn reveal_source_map_cells(
+    pub fn reveal_source_map_cells(
         &mut self,
         viewer: InternedId,
         cells: &[(u16, u16)],
@@ -1545,7 +1601,7 @@ impl FogState {
     ///
     /// Returns CellChangeNotify's arguments when the explored bit or the frame
     /// changed (`0x004AA264..0x004AA27C`).
-    pub(crate) fn reveal_cell(
+    pub fn reveal_cell(
         &mut self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1596,7 +1652,7 @@ impl FogState {
     /// preserves native delta order and updates adjacent frames only when
     /// this neighbor becomes fully open; counters and notification remain
     /// with the calling entry. Tactical redraw is presentation-owned.
-    pub(crate) fn propagate_map_cell_edge(
+    pub fn propagate_map_cell_edge(
         &mut self,
         viewer: InternedId,
         neighbor: (u16, u16),
@@ -1658,7 +1714,7 @@ impl FogState {
     /// lists are incomplete, a walk that holds taken cells is under way, or
     /// this grid does not cover the storage, so a real cell can read the
     /// Dummy's knowledge.
-    pub(crate) fn take_edge_cells(
+    pub fn take_edge_cells(
         &mut self,
         viewer: InternedId,
         refresh: bool,
@@ -1689,7 +1745,7 @@ impl FogState {
     }
 
     /// End the walk [`Self::take_edge_cells`] began.
-    pub(crate) fn finish_edge_walk(&mut self, viewer: InternedId) {
+    pub fn finish_edge_walk(&mut self, viewer: InternedId) {
         // A plane its callbacks created took nothing.
         if let Some(vis) = self.by_owner.get_mut(&viewer) {
             vis.edge_cells.walking = vis.edge_cells.walking.saturating_sub(1);
@@ -1698,7 +1754,7 @@ impl FogState {
 
     /// How many cells that pass's list holds now: a mark for
     /// [`Self::edge_cells_since`].
-    pub(crate) fn edge_cells_listed(&self, viewer: InternedId, refresh: bool) -> usize {
+    pub fn edge_cells_listed(&self, viewer: InternedId, refresh: bool) -> usize {
         self.by_owner.get(&viewer).map_or(0, |vis| {
             if refresh {
                 vis.edge_cells.changed.len()
@@ -1710,7 +1766,7 @@ impl FogState {
 
     /// The cells that pass's list gained after `mark`, and for the refresh
     /// whether the Dummy's ground bits changed since the take.
-    pub(crate) fn edge_cells_since(
+    pub fn edge_cells_since(
         &self,
         viewer: InternedId,
         refresh: bool,
@@ -1732,7 +1788,7 @@ impl FogState {
     }
 
     /// List `cells` for that pass of `viewer`'s next update.
-    pub(crate) fn relist_edge_cells(
+    pub fn relist_edge_cells(
         &mut self,
         viewer: InternedId,
         refresh: bool,
@@ -1755,14 +1811,14 @@ impl FogState {
 
     /// Drop `viewer`'s lists for an update that visits every cell without
     /// them; the next listed update visits every cell too.
-    pub(crate) fn untrack_edge_cells(&mut self, viewer: InternedId) {
+    pub fn untrack_edge_cells(&mut self, viewer: InternedId) {
         if let Some(vis) = self.by_owner.get_mut(&viewer) {
             vis.edge_cells = EdgeCells::default();
         }
     }
 
     /// Mark `viewer`'s lists complete: its update just visited every cell.
-    pub(crate) fn complete_edge_cells(&mut self, viewer: InternedId) {
+    pub fn complete_edge_cells(&mut self, viewer: InternedId) {
         if let Some(vis) = self.by_owner.get_mut(&viewer) {
             vis.edge_cells.complete = true;
         }
@@ -1770,7 +1826,7 @@ impl FogState {
 
     /// Whether `cell`'s ground frame reads its neighbours, the gate of
     /// [`Self::map_cell_edge_frame`] that decides its neighbour lookups.
-    pub(crate) fn ground_frame_reads_neighbors(
+    pub fn ground_frame_reads_neighbors(
         &self,
         viewer: InternedId,
         cell: (u16, u16),
@@ -1788,7 +1844,7 @@ impl FogState {
     /// Panics unless `viewer`'s lists, when complete, cover `cell` as
     /// [`EdgeCells`] promises. `beside_dummy`: the cell has an unallocated
     /// neighbour. `cells` must not stamp the canonical Dummy.
-    pub(crate) fn assert_edge_cell_tracked(
+    pub fn assert_edge_cell_tracked(
         &self,
         viewer: InternedId,
         cell: (u16, u16),

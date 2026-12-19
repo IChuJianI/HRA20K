@@ -19,7 +19,6 @@ use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::rules::warhead_type::WarheadType;
 use crate::sim::anim_class::AnimWorldCoord;
-use crate::sim::anim_class::spawn_anim_at_world;
 use crate::sim::bridge_state::BridgeRuntimeState;
 use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::components::AnimClassSpawnDescriptor;
@@ -47,11 +46,18 @@ use crate::sim::world::sinking::begin_ice_sinking;
 /// A cracked cell waiting to freeze over: an entry of Firestorm 2.0
 /// MapClass+0x14C, appended by Crack_Ice (0x52073d..0x52079a).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CrackedIce {
+pub struct CrackedIce {
     cell: (i16, i16),
     /// The crack's frame plus `IceSolidifyFrameTime=`; Solidify waits until
     /// the native frame has passed it.
     frame: i32,
+}
+
+impl CrackedIce {
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn new_for_test(cell: (i16, i16), frame: i32) -> Self {
+        Self { cell, frame }
+    }
 }
 
 /// Adjacent_Cell's offsets (Firestorm 2.0 0x4578e0, table 0x761128): north,
@@ -207,7 +213,7 @@ pub(super) fn hash_ice_cracks(
     }
 }
 
-fn ice_tiles(terrain: Option<&ResolvedTerrainGrid>) -> Option<IceTiles> {
+pub fn ice_tiles(terrain: Option<&ResolvedTerrainGrid>) -> Option<IceTiles> {
     terrain?.ice_tiles()
 }
 
@@ -421,7 +427,7 @@ fn crack_ice(
     cell: (u16, u16),
     breaker: Option<u64>,
 ) -> bool {
-    if breaker.is_some_and(|id| entities.get(id).is_some_and(|entity| entity.on_bridge())) {
+    if breaker.is_some_and(|id| entities.on_bridge(id)) {
         return false;
     }
     let tiles = run.tiles;
@@ -480,17 +486,17 @@ fn break_ice(
 ) -> bool {
     let row = match breaker {
         Some(id) => {
-            let Some(entity) = entities.get(id) else {
+            let Some(status) = entities.status(id) else {
                 return false;
             };
             // RESIDUAL: Techno vt+0xBC (0x5870a0) also refuses a unit
             // off a bridge whose centre stands over three levels above
             // its coordinate's ground on a bridge cell; OnBridge stands
             // in for it.
-            if entity.on_bridge() {
+            if status.on_bridge() {
                 return false;
             }
-            facing_eighth(entity.body_facing_current(binary_frame))
+            facing_eighth(entities.body_facing_current(id, binary_frame).unwrap_or(0))
         }
         None => 8,
     };
@@ -554,11 +560,11 @@ impl Simulation {
         })
         .collect();
         for id in occupants {
-            let Some(entity) = self.substrate.entities.get(id) else {
+            let Some((entity, status)) = self.substrate.entities.get_with_status(id) else {
                 continue;
             };
             // A dead object is already off its cell's list in Firestorm.
-            if !entity.category().is_foot() || !entity.lifecycle.object_alive() {
+            if !entity.category().is_foot() || !status.is_object_alive() {
                 continue;
             }
             let category = entity.category();
@@ -570,12 +576,7 @@ impl Simulation {
             match category {
                 EntityCategory::Infantry | EntityCategory::Aircraft => {
                     for event in [48, 29] {
-                        if self
-                            .substrate
-                            .entities
-                            .get(id)
-                            .is_some_and(|entity| entity.lifecycle.object_alive())
-                        {
+                        if self.substrate.entities.is_object_alive(id) {
                             self.dispatch_object_tag_event(
                                 id,
                                 event,
@@ -618,30 +619,7 @@ impl Simulation {
                 draw_flags: 0x600,
                 ..AnimClassSpawnDescriptor::new(type_id, rx, ry, sub_x, sub_y, z)
             };
-            if let Err(error) = spawn_anim_at_world(
-                self.object_placement_scope_depth(),
-                &mut self.substrate,
-                &mut self.interner,
-                &mut self.terrain_objects,
-                &self.ore_growth_config,
-                &mut self.ore_growth_state,
-                &self.session,
-                &mut self.scenario_rng,
-                &mut self.native_unique_ids,
-                &mut self.lifecycle_test_events,
-                &mut self.sound_events,
-                &mut self.projectiles,
-                &mut self.waves,
-                &mut self.map.resolved_terrain,
-                &self.map.shared_cell_dummy,
-                &mut self.map.overlay_grid,
-                &mut self.map.smudge_grid,
-                &mut self.dirty_cells,
-                &mut self.alpha_shapes,
-                rules,
-                descriptor,
-                wake,
-            ) {
+            if let Err(error) = self.spawn_anim_at_world(rules, descriptor, wake) {
                 log::debug!(
                     "ice wake [{}] did not construct: {error}",
                     rules.general.wake.name
@@ -701,7 +679,7 @@ fn grow_ice(
 /// Scenario ice timer runs out it restarts at `ftol(rate * 900.0)`
 /// frames, the dirty list clears and Grow runs, then Recalc_Ice when
 /// anything froze.
-pub(crate) fn tick_ice_growth(
+pub fn tick_ice_growth(
     playfield_bounds: Option<PlayfieldBounds>,
     playfield_size_height: Option<i32>,
     entities: &EntityStore,
@@ -768,7 +746,7 @@ pub(crate) fn tick_ice_growth(
 /// then the cell is updated and recalculated and each side updated, and
 /// the entry leaves the list. Any other entry stays, so a crack that
 /// broke stays listed for good (RESIDUAL in docs/en/ts-ice.md).
-pub(crate) fn solidify_ice(
+pub fn solidify_ice(
     playfield_bounds: Option<PlayfieldBounds>,
     entities: &EntityStore,
     interner: &StringInterner,
@@ -854,7 +832,7 @@ impl Simulation {
     /// + [`Self::finish_explosion_ice`] (production DRAIN:
     /// `unit_per_cell_process`).
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn unit_arrival_ice(
+    pub fn unit_arrival_ice(
         &mut self,
         id: u64,
         rules: &RuleSet,
@@ -1133,6 +1111,3 @@ fn publish_ice_run(
     }
 }
 
-#[cfg(all(test, tests_sim_world_c_o))]
-#[path = "ice_tests.rs"]
-mod tests;

@@ -253,6 +253,20 @@ impl ActiveEventLoop {
     }
 }
 
+/// Which device events the loop delivers (raw input; winit 0.30.13).
+/// OpenHarmony's loop delivers no raw device events, so every policy here
+/// behaves like [`DeviceEvents::Never`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeviceEvents {
+    /// Deliver device events whenever the window has focus.
+    WhenFocused,
+    /// Deliver device events even while unfocused.
+    Always,
+    /// Deliver no device events.
+    #[default]
+    Never,
+}
+
 /// The event loop, created once per process.
 pub struct EventLoop<T: 'static> {
     shared: Arc<LoopShared>,
@@ -296,6 +310,10 @@ impl<T: 'static> EventLoop<T> {
     pub fn owned_display_handle(&self) -> OwnedDisplayHandle {
         OwnedDisplayHandle
     }
+
+    /// Kept for source compatibility with winit 0.30.13 desktop call sites:
+    /// the OHOS loop never delivers raw device events.
+    pub fn listen_device_events(&self, _: DeviceEvents) {}
 
     pub fn run_app<A: ApplicationHandler<T>>(self, app: &mut A) -> Result<(), EventLoopError>
     where

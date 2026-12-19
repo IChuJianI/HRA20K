@@ -3,7 +3,6 @@ use crate::map::entities::EntityCategory;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::building_art::set_building_stuff_enabled;
 use crate::sim::entity_store::EntityStore;
-use crate::sim::game_entity::GameEntity;
 use crate::sim::house_diplomacy::HouseAlliances;
 use crate::sim::houses::Houses;
 use crate::sim::intern::StringInterner;
@@ -12,151 +11,20 @@ use crate::sim::power_system::PowerStates;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::vision::FogState;
 use crate::sim::world::FrameChannel;
-#[cfg(any(test, feature = "test-support"))]
 use crate::sim::world::FrameEffects;
 use crate::sim::world::Simulation;
 use crate::sim::world::WorldMap;
 use crate::sim::world::house_is_human_player;
 use crate::sim::world::lifecycle::LifecycleOutput;
 use crate::sim::world::{CallFollowUp, CallFollowUps};
-
-/// Saves historically stored the online latch as a one-byte bool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "u8", into = "u8")]
-#[repr(u8)]
-enum OnlineLatch {
-    Offline = 0,
-    Online = 1,
-    Derelict = 2,
-}
-
-impl From<OnlineLatch> for u8 {
-    fn from(value: OnlineLatch) -> Self {
-        value as u8
-    }
-}
-
-impl TryFrom<u8> for OnlineLatch {
-    type Error = &'static str;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::Offline),
-            1 => Ok(Self::Online),
-            2 => Ok(Self::Derelict),
-            _ => Err("invalid building online latch"),
-        }
-    }
-}
-
-/// Building43B882 initializes this latch to one. It is independent of
-/// Techno+270/278: GoOnline can set it while a Temporal chain still exists.
-/// Steam gamemd.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct BuildingOnline {
-    online: OnlineLatch,
-    /// Ares BuildingExt `TogglePower_HasPower` (`+0x51`, constructor true):
-    /// the state the last GoOnline/GoOffline left, which a Temporal release
-    /// restores instead of forcing the latch on.
-    toggle_power_has_power: bool,
-}
-
-impl Default for BuildingOnline {
-    fn default() -> Self {
-        Self {
-            online: OnlineLatch::Online,
-            toggle_power_has_power: true,
-        }
-    }
-}
-
-impl BuildingOnline {
-    fn set_online(&mut self, online: bool) {
-        if online {
-            self.online = OnlineLatch::Online;
-        } else if !self.is_derelict() {
-            self.online = OnlineLatch::Offline;
-        }
-    }
-
-    pub(crate) fn is_derelict(&self) -> bool {
-        self.online == OnlineLatch::Derelict
-    }
-
-    pub(crate) fn mark_derelict_if_offline(&mut self) {
-        if self.online == OnlineLatch::Offline {
-            self.online = OnlineLatch::Derelict;
-        }
-    }
-
-    /// GoOnline/GoOffline's admitted latch write (`0x00452287`,
-    /// `0x00452393`). Ares 3.0 BuildingClass_GoOnline_TogglePower 10014090
-    /// and _GoOffline_TogglePower 10014070 also record it when Ares plays
-    /// (`ares`, the game's `RuleSet::ares_form`).
-    fn toggle(&mut self, online: bool, ares: bool) {
-        self.set_online(online);
-        if ares {
-            self.toggle_power_has_power = online;
-        }
-    }
-
-    /// TemporalGoOffline `0x004521C0` / TemporalGoOnline `0x00452210`. Ares
-    /// 3.0 BuildingClass_Enable_TogglePower 10013FB0 (hook `0x00452210`)
-    /// restores the last toggle on release instead of storing one.
-    fn temporal(&mut self, online: bool) {
-        // Runs in every game: only `toggle` when Ares plays clears the
-        // recorded toggle, so without Ares this stores `online` unchanged.
-        let online = online && self.toggle_power_has_power;
-        self.set_online(online);
-    }
-
-    /// Whether the last GoOffline is still in force (hashed with the latch).
-    pub(crate) fn ares_toggled_off(&self) -> bool {
-        !self.toggle_power_has_power
-    }
-}
-
-impl GameEntity {
-    /// Building+660, read by4555D0/44E88F/508EA3/50B020 and factory queries.
-    pub fn building_online(&self) -> bool {
-        self.building.building_online.online == OnlineLatch::Online
-    }
-
-    /// Ares BuildingExt `TogglePower_HasPower` (`+0x51`) clear: the last
-    /// GoOffline is still in force. TechnoClass_DrawExtras_PowerOff
-    /// (10049FE0, hook `0x6F526C`) draws the power-off marker from it.
-    pub fn ares_toggled_off(&self) -> bool {
-        self.building.building_online.ares_toggled_off()
-    }
-
-    /// Phobos `TechnoExt::IsActive` (`src/Ext/Techno/Body.cpp`) plus the power
-    /// plant enhancer loops' `HasPower` (Building+660) gate. Phobos tests
-    /// TemporalTargetingMe and IsBeingWarpedOut independently.
-    #[cfg(feature = "phobos")]
-    pub fn is_power_plant_enhancer_active(&self) -> bool {
-        self.is_active()
-            && self.health.current() > 0
-            && !self.lifecycle.in_limbo()
-            && self.temporal.chain_head().is_none()
-            && !self.is_warped_out()
-            && !self.deactivated.is_offline()
-            && self.emp_remaining() <= 0
-            && self.building_online()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_building_online_for_test(&mut self, online: bool) {
-        self.building.building_online.set_online(online);
-    }
-}
+#[cfg(test)]
+use vera20k_sim_world::sim::building_power_state::{BuildingOnline, OnlineLatch};
 
 impl Simulation {
-    /// Test composite for [`set_building_offline`] +
-    /// `apply_call_follow_ups` (production DRAINs: `ares_update_toggle_power`,
-    /// `Host::write_online`, `Run::execute_order`, `execute_live_trigger_action`,
-    /// `apply_command_with_overlays`, `spawn_from_map_with_constructor_inits`).
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn go_building_offline(
+    /// GoOffline452360 with its follow-ups: building `id` turns off when it
+    /// can (`set_building_offline`), then the follow-ups it leaves drain
+    /// (`apply_call_follow_ups`). Whether it turned off.
+    pub fn go_building_offline(
         &mut self,
         id: u64,
         rules: &RuleSet,
@@ -255,13 +123,10 @@ pub(crate) fn set_building_offline(
 }
 
 impl Simulation {
-    /// Test composite for [`set_building_online`] +
-    /// `apply_call_follow_ups` (production DRAINs: `ares_update_toggle_power`,
-    /// `Host::write_online`, `Run::execute_order`, `execute_live_trigger_action`,
-    /// `apply_command_with_overlays`, `spawn_from_map_with_constructor_inits`,
-    /// `infantry_per_cell_building_entry`).
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn go_building_online(
+    /// GoOnline452260 with its follow-ups: building `id` turns on when it
+    /// can (`set_building_online`), then the follow-ups it leaves drain
+    /// (`apply_call_follow_ups`). Whether it turned on.
+    pub fn go_building_online(
         &mut self,
         id: u64,
         rules: &RuleSet,
@@ -436,10 +301,15 @@ impl crate::sim::world::ObjectSubstrate {
     /// `Factory=` type. VERA-only: the building is queued for the next
     /// factory sweep ([`ares_refresh_temporal_factories`]), as
     /// TemporalClass::LetGo's callers hold the substrate apart from the
-    /// Simulation, so they pass `ares`, the game's `RuleSet::ares_form`.
+    /// Simulation. Fix Original Gameplay Bugs enables the same refresh.
     ///
     /// [`AnimObject::set_temporal_erase`]: crate::sim::anim_class::AnimObject::set_temporal_erase
-    pub(crate) fn set_building_online_for_temporal(&mut self, id: u64, online: bool, ares: bool) {
+    pub(crate) fn set_building_online_for_temporal(
+        &mut self,
+        id: u64,
+        online: bool,
+        refresh_factories: bool,
+    ) {
         let Some(entity) = self.entities.get_mut(id) else {
             return;
         };
@@ -448,7 +318,7 @@ impl crate::sim::world::ObjectSubstrate {
         }
         entity.building.building_online.temporal(online);
         let slots = *entity.building_art.anim_slots();
-        if ares {
+        if refresh_factories {
             self.queue_ares_temporal_factory_refresh(id);
         }
         for slot in slots.into_iter().flatten() {
@@ -477,8 +347,8 @@ mod ares_tests {
             for toggle in [false, true] {
                 let bytes = [byte, u8::from(toggle)];
                 let restored: BuildingOnline = deserialize(&bytes).unwrap();
-                assert_eq!(restored.online, state);
-                assert_eq!(restored.toggle_power_has_power, toggle);
+                assert_eq!(restored.online(), state);
+                assert_eq!(!restored.ares_toggled_off(), toggle);
                 assert_eq!(serialize(&restored).unwrap(), bytes);
             }
         }

@@ -42,6 +42,7 @@ pub(super) fn control_service(
     let (output, responses) = mpsc::channel();
     let mut service = LiveService::with_worker(
         "https://lobby.test".into(),
+        "test-build".into(),
         Arc::new(AtomicBool::new(false)),
         requests,
         responses,
@@ -319,4 +320,229 @@ fn host_options_need_one_map_start_per_playing_team() {
     assert!(check_map_capacity(&room).is_ok());
     room.map_metadata.player_capacity = 14;
     assert_eq!(check_map_capacity(&room).unwrap_err().0, 14);
+}
+
+/// A launcher's game finishes with its result and whether every opponent
+/// left, which a launcher's own game service may take. VERA20k Online's
+/// lobby refuses that field (docs/en/lobby-protocol.md), so the finish goes
+/// again without it, under the same request ID, and keeps the rest.
+#[test]
+fn a_launchers_game_finishes_again_without_what_the_lobby_refuses() {
+    let (mut service, _input, _output) = control_service(Some("m"));
+    service.spawned = true;
+    service.finish_result = Some("won");
+    service.finish_opponents_left = true;
+    service.network_quality = Some(json!({"frames": 1}));
+    let now = Instant::now();
+    service.begin_finish(now);
+    let sent = |service: &LiveService| {
+        let finish = service.finishing.as_ref().expect("a finish");
+        (finish.request_id, finish.payload.clone())
+    };
+    let (id, payload) = sent(&service);
+    assert_eq!(
+        payload,
+        json!({"match_id": "m", "network_quality": {"frames": 1}, "result": "won",
+               "opponents_left": true})
+    );
+    assert!(!service.finish_failed(id, http::CommandFailure::Rejected(0x8000_4005), now));
+    assert_eq!(
+        sent(&service),
+        (
+            id,
+            json!({"match_id": "m", "network_quality": {"frames": 1}, "result": "won"})
+        )
+    );
+}
+
+#[test]
+fn a_launchers_game_with_back_to_room_keeps_back_to_room_across_retry() {
+    let (mut service, _input, _output) = control_service(Some("m"));
+    service.spawned = true;
+    service.back_to_room = true;
+    service.finish_result = Some("won");
+    service.finish_opponents_left = false;
+    let now = Instant::now();
+    service.begin_finish(now);
+    let finish = service.finishing.as_ref().expect("a finish");
+    let id = finish.request_id;
+    assert_eq!(
+        finish.payload,
+        json!({"match_id": "m", "back_to_room": true, "result": "won", "opponents_left": false})
+    );
+    assert!(!service.finish_failed(id, http::CommandFailure::Rejected(0x8000_4005), now));
+    let first_retry = service.finishing.as_ref().expect("retried finish");
+    assert_eq!(
+        first_retry.payload,
+        json!({"match_id": "m", "back_to_room": true, "result": "won"})
+    );
+    assert_eq!(
+        first_retry.next_attempt, now,
+        "schema-adaptation retry after stripping opponents_left must run immediately without 2s backoff"
+    );
+    assert!(
+        service.back_to_room,
+        "spawned service keeps back_to_room so poll_spawned_exit never sends leave after finish"
+    );
+    // An older lobby that also refuses `back_to_room` strips it cleanly on the next retry
+    // and returns true to signal that the room will not be kept.
+    assert!(service.finish_failed(id, http::CommandFailure::Rejected(0x8000_4005), now));
+    let second_retry = service.finishing.as_ref().expect("second retried finish");
+    assert_eq!(
+        second_retry.payload,
+        json!({"match_id": "m", "result": "won"})
+    );
+    assert_eq!(second_retry.next_attempt, now);
+}
+
+#[test]
+fn retirement_finishes_the_match_and_logs_out_only_the_games_own_session() {
+    let now = Instant::now();
+    for spawned in [true, false] {
+        let (mut service, input, output) = control_service(Some("match"));
+        service.spawned = spawned;
+        let stopping = service.stopping.clone();
+        let mut cleanup = OnlineCleanup::default();
+        cleanup.retire(service, now);
+        let acknowledge = |expected: &str| {
+            let Ok(http::Request::Command { id, operation, .. }) = input.try_recv() else {
+                panic!("expected {expected}");
+            };
+            assert_eq!(operation, expected);
+            assert!(!stopping.load(Ordering::Acquire));
+            assert!(input.try_recv().is_err());
+            output
+                .send(http::Response::CommandCompleted { id, operation })
+                .unwrap();
+        };
+        acknowledge("finish");
+        cleanup.poll(now);
+        assert!(matches!(
+            input.try_recv(),
+            Ok(http::Request::HoldMatch(None))
+        ));
+        if !spawned {
+            acknowledge("logout");
+            cleanup.poll(now);
+        }
+        assert!(stopping.load(Ordering::Acquire));
+        assert!(input.try_recv().is_err());
+        assert_eq!(cleanup.logout_acknowledged(), !spawned);
+        drop(output);
+        cleanup.poll(now);
+        assert!(!cleanup.pending());
+    }
+}
+
+#[test]
+fn spawned_exit_cleanup_handles_rematch_pending_abort_resume_and_quick_match() {
+    use crate::app::external_launch::ExternalMatchResult;
+    use super::match_start::begin_spawned_exit_cleanup;
+
+    let now = Instant::now();
+    let pending = |match_id: &str, resume_pings: Option<Vec<i32>>| PendingStart {
+        match_id: match_id.into(),
+        host_name: "Host".into(),
+        transport: None,
+        deadline: now + Duration::from_secs(30),
+        relay_acknowledged: false,
+        relay_reported: false,
+        probes_started: false,
+        latencies_reported: false,
+        resume_pings,
+        report: None,
+    };
+
+    // 1. Admitted custom room match (`back_to_room=true`) sends finish with back_to_room and result.
+    let (mut service, _in, _out) = control_service(Some("m-admitted"));
+    service.spawned = true;
+    service.back_to_room = true;
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Won, true, now);
+    assert_eq!(
+        service.finishing.as_ref().expect("finish").payload,
+        json!({"match_id": "m-admitted", "back_to_room": true, "result": "won", "opponents_left": true})
+    );
+    assert!(service.leaving.is_none());
+
+    // 2. Fresh custom room start failing/closing during admission aborts pending via finish without leave.
+    let (mut service, _in, _out) = control_service(None);
+    service.spawned = true;
+    service.back_to_room = true;
+    service.pending = Some(pending("m-pending", None));
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Quit, false, now);
+    assert!(service.pending.is_none());
+    assert_eq!(
+        service.finishing.as_ref().expect("pending abort finish").payload,
+        json!({"match_id": "m-pending", "back_to_room": true, "result": "quit", "opponents_left": false})
+    );
+    assert!(service.leaving.is_none());
+
+    // 3. Resumed custom room start failing/closing during admission must NOT forfeit via finish or leave.
+    let (mut service, _in, _out) = control_service(None);
+    service.spawned = true;
+    service.back_to_room = true;
+    service.pending = Some(pending("m-resumed", Some(vec![24, 32])));
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Quit, false, now);
+    assert!(service.pending.is_none());
+    assert!(service.finishing.is_none());
+    assert!(service.leaving.is_none());
+
+    // 4. Custom room after start_rejected (no match_id, no pending) exits without leaving the room.
+    let (mut service, _in, _out) = control_service(None);
+    service.spawned = true;
+    service.back_to_room = true;
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Quit, false, now);
+    assert!(service.finishing.is_none());
+    assert!(service.leaving.is_none());
+
+    // 5. Quick Match (`back_to_room=false`) failed admission sends leave.
+    let (mut service, _in, _out) = control_service(None);
+    service.spawned = true;
+    service.back_to_room = false;
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Quit, false, now);
+    assert!(service.finishing.is_none());
+    assert!(service.leaving.is_some());
+
+    // 6. Spawned watch sends neither finish nor leave.
+    let (mut service, _in, _out) = control_service(Some("m-watch"));
+    service.spawned = true;
+    service.spawned_watch = Some("m-watch".into());
+    service.was_spawned_watch = true;
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Quit, false, now);
+    assert!(service.finishing.is_none());
+    assert!(service.leaving.is_none());
+}
+
+#[test]
+fn kicked_spawned_watcher_stops_polling_and_retires_cleanly() {
+    let (mut service, input, _output) = control_service(None);
+    service.configure_spawned(
+        false,
+        RELAY_TIMEOUT,
+        "11111111-1111-1111-1111-111111111111".into(),
+        true,
+        "m-watch",
+    );
+    assert_eq!(service.spawned_watch(), Some("m-watch"));
+    assert!(service.was_spawned_watch());
+
+    // Receiving `watch_kicked` clears `spawned_watch` while retaining `was_spawned_watch`
+    // and instructing the worker to stop polling `/v1/events`.
+    service.clear_watching();
+    assert_eq!(service.spawned_watch(), None);
+    assert!(service.was_spawned_watch());
+    assert!(matches!(input.try_recv(), Ok(http::Request::StopWatch)));
+
+    // Even after `clear_watching()`, a kicked spawned watcher must never send
+    // player commands (e.g., `leave` or `finish`).
+    service.command("leave", json!({}));
+    assert!(input.try_recv().is_err());
+
+    // Retiring the kicked spawned watcher stops the worker immediately without
+    // sending `finish`, `leave`, or `logout`.
+    let stopping = Arc::clone(&service.stopping);
+    let mut cleanup = OnlineCleanup::default();
+    cleanup.retire(service, Instant::now());
+    assert!(stopping.load(Ordering::Acquire));
+    assert!(input.try_recv().is_err());
 }

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Halvor Nikolai Rusten and VERA20K contributors.
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
+
 //! Retail process-start splash composition and presentation.
 //!
 //! This is intentionally separate from `app::loading`: the native GLS splash is
@@ -137,7 +141,7 @@ impl VisibleHold {
     }
 }
 
-pub(crate) struct StartupSplashPresentation {
+pub struct StartupSplashPresentation {
     texture: BatchTexture,
     /// The text in composition pixels, drawn over the art at the current surface size.
     lines: Vec<SplashLine>,
@@ -153,7 +157,7 @@ struct SplashLine {
 }
 
 impl StartupSplashPresentation {
-    pub(crate) fn build(
+    pub fn build(
         gpu: &GpuContext,
         batch: &BatchRenderer,
         assets: &AssetManager,
@@ -199,11 +203,11 @@ impl StartupSplashPresentation {
         instances
     }
 
-    pub(crate) fn mark_presented(&mut self, now: Instant) {
+    pub fn mark_presented(&mut self, now: Instant) {
         self.hold.mark_presented(now);
     }
 
-    pub(crate) fn is_active(&self, now: Instant) -> bool {
+    pub fn is_active(&self, now: Instant) -> bool {
         self.hold.is_active(now)
     }
 }
@@ -213,7 +217,7 @@ impl StartupSplashPresentation {
 /// frame to give this time leaves the hold unarmed for the next redraw.
 /// `simulation_cpu` is for the performance panel
 /// (`PerformanceOverlay::encode`).
-pub(crate) fn render_and_present(
+pub fn render_and_present(
     gpu: &GpuContext,
     batch: &BatchRenderer,
     presenter: &ShellSurfacePresenter,
@@ -588,7 +592,7 @@ fn blit_rgba_clipped(
     }
 }
 
-#[cfg(all(test, tests_app_frontend))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 

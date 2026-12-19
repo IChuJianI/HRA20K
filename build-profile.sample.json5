@@ -23,7 +23,10 @@
         "runtimeOS": "HarmonyOS",
         "signingConfig": "default",
         "buildOption": {
-          "debuggable": false
+          "debuggable": false,
+          "packOptions": {
+            "installerMode": true
+          }
         }
       }
     ],

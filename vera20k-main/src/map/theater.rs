@@ -58,6 +58,11 @@ pub struct TileImage {
     /// Added to the native tile base Z for pixel admission and storage.
     /// Stock flat Clear01 diamonds also carry nonzero values (1..29).
     pub depth: Vec<u8>,
+    /// Per-pixel source palette indices (`width * height`) for TMP-decoded tiles,
+    /// or empty for `Picture=` overrides / synthetic tiles. Inside sloped/ramp
+    /// diamonds, index-0 filler pixels are opaque for level-0 parity blits but
+    /// carry chroma-key colour that must be excluded from zoom-out mip averages.
+    pub mip_mask: Vec<u8>,
     pub width: u32,
     pub height: u32,
     /// X offset of diamond origin within this buffer (negative = extra data extends left).
@@ -714,7 +719,7 @@ pub struct TheaterData {
     /// First tiles of `[General] Ice1Set`/`Ice2Set`/`Ice3Set`, the Firestorm
     /// ice chain's three families (docs/en/ts-ice.md). `None` keeps ice off.
     pub ice_sets: Option<[u16; 3]>,
-    pub(crate) terrain_files: TerrainFiles,
+    pub terrain_files: TerrainFiles,
 }
 
 impl TheaterData {
@@ -1372,7 +1377,7 @@ fn resolve_contiguous_variant_chains(lookup: &mut TilesetLookup, asset_manager: 
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn resolve_contiguous_variant_chains_for_test(
+pub fn resolve_contiguous_variant_chains_for_test(
     lookup: &mut TilesetLookup,
     asset_manager: &AssetManager,
 ) {
@@ -1389,7 +1394,7 @@ fn resolve_tileset_start(lookup: &TilesetLookup, ordinal: i32) -> Option<u16> {
         .map(|bounds| bounds.start)
 }
 
-pub(crate) fn resolve_rmg_tile_keys(
+pub fn resolve_rmg_tile_keys(
     lookup: &TilesetLookup,
     general: Option<&IniSection>,
     slope_set_pieces: Option<u16>,
@@ -1514,6 +1519,16 @@ fn apply_lunar_global_zeroing(
 /// in HighBridgeRimTiles and must not be reconstructed from this view.
 fn read_general_u16(general: Option<&IniSection>, key: &str) -> Option<u16> {
     u16::try_from(general?.read_int(key, -1)).ok()
+}
+
+/// The iso, unit and theater (ore) palette file names of `theater_name`.
+pub fn theater_palette_names(theater_name: &str) -> Option<[&'static str; 3]> {
+    let def = theater_def(theater_name)?;
+    Some([
+        def.iso_palette_name,
+        def.unit_palette_name,
+        def.theater_palette_name,
+    ])
 }
 
 /// The theater's unit and iso palettes, by their exact names: the one choice
@@ -1752,12 +1767,14 @@ impl TilePicture {
 
 /// Cell `index`'s RGBA: from its template picture when one loaded
 /// ([`TilePicture`]), else the TMP's own pixels through `palette`.
+/// Returns `(rgba, used_picture)` so callers only attach TMP palette-index
+/// masks when the TMP pixels were actually decoded.
 fn tile_rgba(
     tmp: &TmpFile,
     index: usize,
     palette: &Palette,
     picture: Option<&TilePicture>,
-) -> Result<Vec<u8>, crate::assets::error::AssetError> {
+) -> Result<(Vec<u8>, bool), crate::assets::error::AssetError> {
     if let Some(picture) = picture
         && let Some(tile) = tmp.tiles.get(index).and_then(Option::as_ref)
         && let Some(rgba) = picture.frames.shrunk_region(
@@ -1766,9 +1783,9 @@ fn tile_rgba(
             [tile.pixel_width, tile.pixel_height],
         )
     {
-        return Ok(rgba);
+        return Ok((rgba, true));
     }
-    tmp.tile_to_rgba(index, palette)
+    tmp.tile_to_rgba(index, palette).map(|rgba| (rgba, false))
 }
 
 /// Load RGBA tile images for tiles needed by the map. Groups by tile_id
@@ -1893,7 +1910,7 @@ pub fn load_tile_images(
                 continue;
             };
             match tile_rgba(&tmp, source_sub, palette, picture.as_ref()) {
-                Ok(rgba) => {
+                Ok((rgba, used_picture)) => {
                     images.insert(
                         TileKey {
                             tile_id: *tile_id,
@@ -1903,6 +1920,11 @@ pub fn load_tile_images(
                         TileImage {
                             rgba,
                             depth: tile.depth.clone(),
+                            mip_mask: if used_picture {
+                                Vec::new()
+                            } else {
+                                tile.pixels.clone()
+                            },
                             width: tile.pixel_width,
                             height: tile.pixel_height,
                             offset_x: tile.offset_x,
@@ -1955,7 +1977,9 @@ pub fn load_tile_images(
                 else {
                     continue;
                 };
-                if let Ok(rgba) = tile_rgba(&var_tmp, source_sub, palette, picture.as_ref()) {
+                if let Ok((rgba, used_picture)) =
+                    tile_rgba(&var_tmp, source_sub, palette, picture.as_ref())
+                {
                     images.insert(
                         TileKey {
                             tile_id: *tile_id,
@@ -1965,6 +1989,11 @@ pub fn load_tile_images(
                         TileImage {
                             rgba,
                             depth: tile.depth.clone(),
+                            mip_mask: if used_picture {
+                                Vec::new()
+                            } else {
+                                tile.pixels.clone()
+                            },
                             width: tile.pixel_width,
                             height: tile.pixel_height,
                             offset_x: tile.offset_x,

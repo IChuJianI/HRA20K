@@ -36,7 +36,7 @@ use crate::util::pixel_conversion::PixelConversionBounds;
 
 /// One shot's fire coordinate and the facts derived with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FireCoordinate {
+pub struct FireCoordinate {
     /// World leptons: the muzzle.
     pub coord: ProjectileCoord,
     /// The firer's own world Z, before any fire offset.
@@ -67,9 +67,10 @@ pub(crate) fn effect_target_coordinate(
 ) -> Option<ProjectileCoord> {
     match target {
         ProjectileTarget::Entity(id) => {
-            let target = entities.get(id)?;
+            let (target, status) = entities.get_with_status(id)?;
             let point = crate::sim::movement::ground_pose::object_target_coords(
                 target,
+                status.on_bridge(),
                 terrain,
                 interner.object_type(target.type_ref(), rules),
             );
@@ -107,15 +108,18 @@ pub(crate) enum EffectDepthProjection {
 pub(crate) fn effect_z_adjust(
     terrain: Option<&ResolvedTerrainGrid>,
     source: &GameEntity,
+    source_on_bridge: bool,
     from: ProjectileCoord,
     projection: EffectDepthProjection,
+    clamp_positive: bool,
 ) -> i32 {
     if projection == EffectDepthProjection::ClampedBuilding
         && source.category() != EntityCategory::Structure
     {
         return 0;
     }
-    let location = crate::sim::movement::ground_pose::object_location(source, terrain);
+    let location =
+        crate::sim::movement::ground_pose::object_location(source, source_on_bridge, terrain);
     let base = if source.category() == EntityCategory::Structure {
         crate::sim::movement::ground_pose::building_render_order_parts(location, false, false).0
     } else {
@@ -127,14 +131,15 @@ pub(crate) fn effect_z_adjust(
     let project_y = |x, y, z| crate::util::lepton::absolute_leptons_to_screen(x, y, z).1 as i32;
     let delta = project_y(from.x, from.y, from.z).wrapping_sub(project_y(base.x, base.y, base.z));
     match projection {
-        EffectDepthProjection::ClampedBuilding => delta.min(0),
+        EffectDepthProjection::ClampedBuilding if clamp_positive => delta.min(0),
+        EffectDepthProjection::ClampedBuilding => delta,
         EffectDepthProjection::ChangedY => delta,
     }
 }
 
 /// The firer facts the fire coordinate reads.
 #[derive(Debug, Clone)]
-pub(crate) struct FireSource {
+pub struct FireSource {
     pub stable_id: u64,
     pub category: EntityCategory,
     pub rx: u16,
@@ -159,7 +164,11 @@ pub(crate) struct FireSource {
 impl FireSource {
     /// The fire facts of a stored object, read as the attacker snapshot
     /// reads them (`combat::build_attacker_snapshot`).
-    pub(crate) fn of_entity(entity: &crate::sim::game_entity::GameEntity) -> Self {
+    pub fn of_entity(
+        entity: &crate::sim::game_entity::GameEntity,
+        body_facing: crate::sim::movement::FacingClass,
+        attack_target: Option<TargetKind>,
+    ) -> Self {
         Self {
             stable_id: entity.stable_id(),
             category: entity.category(),
@@ -169,11 +178,11 @@ impl FireSource {
             sub_y: entity.position.sub_y(),
             level: entity.position.z(),
             exact_z_leptons: entity.position.exact_z_leptons(),
-            hull_facing: entity.body_facing,
+            hull_facing: body_facing,
             barrel_facing: entity.barrel_facing,
             veterancy: entity.veterancy.rank(),
             garrison_fire_index: None,
-            tar_com: entity.attack_target.target(),
+            tar_com: attack_target,
         }
     }
 
@@ -184,8 +193,10 @@ impl FireSource {
     pub(crate) fn of_entity_at(
         entity: &crate::sim::game_entity::GameEntity,
         origin: &crate::sim::game_entity::GameEntity,
+        body_facing: crate::sim::movement::FacingClass,
+        attack_target: Option<TargetKind>,
     ) -> Self {
-        let mut source = Self::of_entity(entity);
+        let mut source = Self::of_entity(entity, body_facing, attack_target);
         source.rx = origin.position.rx();
         source.ry = origin.position.ry();
         source.sub_x = origin.position.sub_x();
@@ -260,7 +271,12 @@ pub fn turret_pivot_coordinate(
     weapon_index: i32,
 ) -> Option<ProjectileCoord> {
     let obj = interner.object_type(entity.type_ref(), rules)?;
-    let source = FireSource::of_entity(entity);
+    let hot = entities.core_of(entity.stable_id());
+    let source = FireSource::of_entity(
+        entity,
+        hot.map(crate::sim::entity_store::HotCore::body_facing).unwrap_or_default(),
+        hot.and_then(|hot| hot.attack_target().target()),
+    );
     if entity.category() == EntityCategory::Infantry {
         return Some(
             fire_coordinate(
@@ -416,7 +432,7 @@ pub fn turret_pivot_coordinate(
 /// (`0x006F3C1A`): identity, world-X TurretOffset, then one turn by vt+0x2A8
 /// ([`building_fire_facings`]) less a quarter. The authored body heading does
 /// not supply a second matrix rotation.
-pub(crate) fn fire_coordinate(
+pub fn fire_coordinate(
     entities: &EntityStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
@@ -477,7 +493,7 @@ pub(crate) fn fire_coordinate(
         // `OnTurret` allows it. False keeps the alternate FLH hull-relative.
         let on_turret = alternate_flh_on_turret(rules, obj);
         (
-            obj.alternate_fire_flh((-i64::from(weapon_index) - 1) as usize),
+            obj.alternate_fire_flh((-i64::from(weapon_index) - 1) as usize, rules.phobos()),
             flh_turret_space(rules, obj, snap.category, on_turret),
         )
     } else {
@@ -503,23 +519,21 @@ pub(crate) fn fire_coordinate(
             flh_turret_space(rules, obj, snap.category, true),
         )
     };
+    // Phobos mirrors the weapon's own offset before adding the launch
+    // offset. Alternate ports never mirror in a Phobos game.
+    let lateral = if rules.phobos() && weapon_index >= 0 {
+        crate::util::flh_transform::flh_lateral_for_burst(flh.lateral, burst_index as u8)
+    } else {
+        flh.lateral
+    };
     let flh = Flh {
         forward: flh.forward.wrapping_add(base_coords.forward),
-        lateral: flh.lateral.wrapping_add(base_coords.lateral),
+        lateral: lateral.wrapping_add(base_coords.lateral),
         height: flh.height.wrapping_add(base_coords.height),
     };
     let turret_offset = flh_turret_offset(rules, obj, &base, turret_space, burst_index);
     let (turret_offset, flh_facings) = flh_space_transform(&base, turret_space, turret_offset);
-    // The caller passes the full current burst so `BurstPerTurret` can select
-    // its turret; the lateral mirror still reads only its parity.
-    // Phobos's consolidated hook takes `AlternateFLHs[index]` and skips the
-    // burst parity entirely (`Ext/Techno/Hooks.Firing.cpp:1062-1071`); the
-    // regular arm keeps the stock mirror.
-    let burst_parity = if weapon_index < 0 {
-        alternate_flh_burst_parity(rules, burst_index)
-    } else {
-        (burst_index & 1) as u8
-    };
+    let burst_parity = transform_burst_parity(rules, burst_index);
     let flh_delta = crate::util::flh_transform::native_flh_world_delta_xyz(
         flh.forward,
         flh.lateral,
@@ -594,9 +608,9 @@ pub(crate) fn fire_coordinate(
 
     FireCoordinate {
         coord: ProjectileCoord::new(
-            (source_x + flh_delta.0).wrapping_add(voxel_x),
-            (source_y + flh_delta.1).wrapping_add(voxel_y),
-            source_z + flh_delta.2,
+            source_x.wrapping_add(flh_delta.0).wrapping_add(voxel_x),
+            source_y.wrapping_add(flh_delta.1).wrapping_add(voxel_y),
+            source_z.wrapping_add(flh_delta.2),
         ),
         source_z,
         aim_facing16,
@@ -623,28 +637,33 @@ struct FireBase<'r> {
 fn fly_locomotor_basis(
     terrain: Option<&ResolvedTerrainGrid>,
     entity: &GameEntity,
+    on_bridge: bool,
     obj: &ObjectType,
     secondary: &crate::sim::movement::FacingClass,
     frame: u32,
+    kratos_enabled: bool,
 ) -> glam::Mat4 {
     use crate::map::voxel_pose::{
-        crash_fly_locomotor_matrix, normal_fly_locomotor_matrix, voxel_body_facing,
+        crash_fly_locomotor_matrix, fly_aircraft_attitude_matrix, normal_fly_locomotor_matrix,
+        voxel_body_facing,
     };
     use crate::sim::movement::facing_class::RotationDirection;
     let step = step32_from_facing16(secondary.current(frame));
-    if crate::sim::movement::air_movement::current_fly_height(entity, terrain) <= 0 {
+    if crate::sim::movement::air_movement::current_fly_height(entity, on_bridge, terrain) <= 0 {
         return voxel_body_facing(step);
     }
+    let aircraft_pitch = if kratos_enabled {
+        entity.kratos_aircraft_pitch()
+    } else {
+        0.0
+    };
     let pitching = entity
         .locomotor
         .as_ref()
         .and_then(|loco| loco.current_fly_speed())
         .is_some_and(|speed| f64::from_bits(speed.bits()) > obj.fly_pitch_speed());
     if entity.crash.is_crashing() {
-        let mut angles = entity
-            .rocking
-            .as_ref()
-            .map_or([0.; 2], |r| r.angles_native());
+        let mut angles = entity.rocking().map_or([0.; 2], |r| r.angles_native());
         if pitching {
             use crate::util::native_x87::{NativeF32Bits, X87Chop53 as X};
             let single =
@@ -658,7 +677,10 @@ fn fly_locomotor_basis(
                 .bits(),
             );
         }
-        return crash_fly_locomotor_matrix(step, angles);
+        return fly_aircraft_attitude_matrix(
+            crash_fly_locomotor_matrix(step, angles),
+            aircraft_pitch,
+        );
     }
     let pitch = if pitching {
         obj.fly_pitch_angle_radians()
@@ -674,7 +696,7 @@ fn fly_locomotor_basis(
     } else {
         0.0
     };
-    normal_fly_locomotor_matrix(step, pitch, roll)
+    normal_fly_locomotor_matrix(step, pitch, roll, aircraft_pitch)
 }
 
 fn fire_coordinate_base<'r>(
@@ -688,9 +710,15 @@ fn fire_coordinate_base<'r>(
     obj: &ObjectType,
 ) -> FireBase<'r> {
     let binary_frame = u32;
-    let source_z = entities
-        .get(snap.stable_id)
-        .map(|entity| crate::sim::movement::ground_pose::object_world_z_leptons(entity, terrain))
+    let source_entry = entities.get_with_status(snap.stable_id);
+    let source_z = source_entry
+        .map(|(entity, status)| {
+            crate::sim::movement::ground_pose::object_world_z_leptons(
+                entity,
+                status.on_bridge(),
+                terrain,
+            )
+        })
         .or(snap.exact_z_leptons)
         .unwrap_or_else(|| i32::from(snap.level).wrapping_mul(LEPTONS_PER_LEVEL as i32));
     // The object coordinate every arm starts from, `vtable+0xAC`. For a
@@ -740,16 +768,19 @@ fn fire_coordinate_base<'r>(
     // pivot also serves the presentation's target lines: a miss, which needs a
     // Location outside every allocated cell, stamps that query's Dummy, not
     // the simulation's as GetFLH's lookups would natively.
-    let locomotor_basis = entities.get(snap.stable_id).and_then(|entity| {
+    let locomotor_basis = source_entry.and_then(|(entity, status)| {
         use crate::rules::locomotor_type::LocomotorKind;
+        let on_bridge = status.on_bridge();
         let kind = entity.locomotor.as_ref()?.active_kind();
         if kind == LocomotorKind::Fly {
             return Some(fly_locomotor_basis(
                 terrain,
                 entity,
+                on_bridge,
                 obj,
                 snap.barrel_facing.as_ref().unwrap_or(&snap.hull_facing),
                 binary_frame,
+                rules.kratos(),
             ));
         }
         use crate::map::voxel_pose::{VxlSlopeBlend, ground_locomotor_matrix};
@@ -762,17 +793,21 @@ fn fire_coordinate_base<'r>(
         }
         let half_sizes = rules.object_voxel_half_sizes(&obj.id)?;
         let angles = entity
-            .rocking
-            .as_ref()
+            .rocking()
             .map_or([0.; 2], |state| state.angles_native());
         let (slope, blend) = if kind == LocomotorKind::Hover {
             let cells = terrain.map(crate::map::resolved_terrain::NativeCellQuery::isolated);
             (
-                crate::sim::movement::hover::hover_draw_slope(entity, cells.as_ref(), angles),
+                crate::sim::movement::hover::hover_draw_slope(
+                    entity,
+                    on_bridge,
+                    cells.as_ref(),
+                    angles,
+                ),
                 None,
             )
         } else {
-            match phase_for_entity(entity, binary_frame) {
+            match phase_for_entity(entity, on_bridge, binary_frame) {
                 Some(SlopeRenderPhase::Stable(slope)) => (slope, None),
                 Some(SlopeRenderPhase::Transition {
                     from_slope,
@@ -997,9 +1032,9 @@ fn alternate_flh_on_turret(rules: &RuleSet, obj: &ObjectType) -> bool {
     }
 }
 
-/// Phobos's consolidated `GetFLH` hook skips the stock burst-parity mirror for
-/// alternate weapons and open-topped carrier ports; the regular arm keeps it.
-fn alternate_flh_burst_parity(rules: &RuleSet, burst_index: i32) -> u8 {
+/// Stock mirrors the combined offset inside the transform. Phobos
+/// has already resolved the selected port and any weapon mirroring.
+fn transform_burst_parity(rules: &RuleSet, burst_index: i32) -> u8 {
     if rules.phobos() {
         0
     } else {
@@ -1170,9 +1205,13 @@ fn open_topped_port_coordinate(
         .then(|| outermost_transporter(entity_store, transport_id))
         .flatten()
         .and_then(|id| entities.get(id));
+    let transport_hot = entities.core_of(transport_id);
+    let transport_facing =
+        transport_hot.map(crate::sim::entity_store::HotCore::body_facing).unwrap_or_default();
+    let transport_target = transport_hot.and_then(|hot| hot.attack_target().target());
     let source = outer.map_or_else(
-        || FireSource::of_entity(transport),
-        |outer| FireSource::of_entity_at(transport, outer),
+        || FireSource::of_entity(transport, transport_facing, transport_target),
+        |outer| FireSource::of_entity_at(transport, outer, transport_facing, transport_target),
     );
     let base = fire_coordinate_base(
         entity_store,
@@ -1184,7 +1223,7 @@ fn open_topped_port_coordinate(
         &source,
         transport_obj,
     );
-    let flh = transport_obj.alternate_fire_flh(port);
+    let flh = transport_obj.alternate_fire_flh(port, rules.phobos());
     let burst_index = transport.seldom.weapon_burst.index();
     // Phobos's consolidated hook takes `AlternateFLHs[index]` and skips the
     // burst parity entirely (`Ext/Techno/Hooks.Firing.cpp:1062-1071`), so a
@@ -1206,7 +1245,7 @@ fn open_topped_port_coordinate(
             turret_offset.height as f32,
         ],
         facings,
-        alternate_flh_burst_parity(rules, burst_index),
+        transform_burst_parity(rules, burst_index),
         base.locomotor_basis,
     )
     .unwrap_or((0, 0, 0));
@@ -1223,7 +1262,11 @@ fn open_topped_port_coordinate(
     .facings
     .aim;
     Some(FireCoordinate {
-        coord: ProjectileCoord::new(base.x + delta.0, base.y + delta.1, base.z + delta.2),
+        coord: ProjectileCoord::new(
+            base.x.wrapping_add(delta.0),
+            base.y.wrapping_add(delta.1),
+            base.z.wrapping_add(delta.2),
+        ),
         source_z: base.z,
         aim_facing16: rider_aim,
         offset_y: delta.1,
@@ -1457,7 +1500,8 @@ mod tests {
              [SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n"
         ));
         let art = IniFile::from_str(
-            "[SHIP_SIX]\nAlternateFLH5=100,20,0\nAlternateFLH.OnTurret=no\n\
+            "[SHIP_SIX]\nAlternateFLH5=100,20,0\nAlternateFLH6=110,0,0\nAlternateFLH8=130,0,0\n\
+             AlternateFLH.OnTurret=no\n\
              [SHIP_MULTI]\nAlternateFLH0=100,0,0\nTurretOffset=50\n\
              AlternateFLH.OnTurret=yes\nExtraTurretCount=1\n\
              ExtraTurretOffset0=0,50,0\nBurstPerTurret=1\n\
@@ -1490,7 +1534,7 @@ mod tests {
             "[SHIP_OFF]\nAlternateFLH0=100,0,0\nTurretOffset=50\n\
              [SHIP_YES]\nAlternateFLH0=100,0,0\nTurretOffset=50\nAlternateFLH.OnTurret=yes\n\
              [SHIP_NOTURRET]\nAlternateFLH0=100,0,0\nTurretOffset=50\nAlternateFLH.OnTurret=yes\n\
-             [SHIP_BURST]\nAlternateFLH0=100,20,0\nTurretOffset=50\nAlternateFLH.OnTurret=yes\n\
+             [SHIP_BURST]\nPrimaryFireFLH=20,16,2\nAlternateFLH0=100,20,0\nTurretOffset=50\nAlternateFLH.OnTurret=yes\n\
              [SHIP_TILT]\nAlternateFLH0=0\nTurretOffset=100,20,30\nAlternateFLH.OnTurret=yes\n",
         );
         let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
@@ -1549,10 +1593,14 @@ mod tests {
                 crate::rules::locomotor_type::LocomotorKind::Drive,
             ),
         );
-        entity.body_facing = crate::sim::movement::FacingClass::new(0x3FFF, 0);
         entity.barrel_facing = Some(crate::sim::movement::FacingClass::new(0xBE00, 0));
         world.substrate.entities.insert(entity);
-        *world.interner = crate::sim::intern::test_interner();
+        *world
+            .substrate
+            .entities
+            .body_facing_mut_for_test(1)
+            .unwrap() = crate::sim::movement::FacingClass::new(0x3FFF, 0);
+        world.interner = crate::sim::intern::test_interner();
         let pivot = |world: &Simulation| {
             turret_pivot_coordinate(
                 &world.substrate.entities,
@@ -1674,10 +1722,12 @@ mod tests {
         );
     }
 
-    /// Phobos reads `AlternateFLH5` as the optional sixth port; the stock five
-    /// remain zero beyond index 4, and the sixth only shifts a negative port.
+    /// Phobos reads `AlternateFLH5` and up as optional ports after the stock
+    /// five, until the first key that sets nothing. Past the last one, and
+    /// past the stock five with Phobos off, a negative port is the zero
+    /// coordinate.
     #[test]
-    fn alternate_flh5_is_an_optional_sixth_port() {
+    fn alternate_flh5_and_up_are_optional_ports() {
         let rules = extended_flh_rules("[General]\n");
         assert!(
             rules.phobos(),
@@ -1690,14 +1740,34 @@ mod tests {
         );
         assert_eq!(
             alternate_shot(&rules, "SHIP_SIX", -7, 0),
+            ProjectileCoord::new(X + 110, Y, 0),
+            "port seven reads AlternateFLH6"
+        );
+        assert_eq!(
+            alternate_shot(&rules, "SHIP_SIX", -8, 0),
             ProjectileCoord::new(X, Y, 0),
-            "a port past the sixth stays the stock zero coordinate"
+            "the missing AlternateFLH7 ends the ports at the zero coordinate"
+        );
+        assert_eq!(
+            alternate_shot(&rules, "SHIP_SIX", -9, 0),
+            ProjectileCoord::new(X, Y, 0),
+            "AlternateFLH8 after the gap is never read"
         );
         assert_eq!(
             alternate_shot(&rules, "SHIP_MULTI", -6, 0),
             ProjectileCoord::new(X + 50, Y, 0),
             "a type without AlternateFLH5 has no sixth port; its turret pivot still applies"
         );
+
+        let phobos_off = extended_flh_rules("[General]\nPhobos=no\n");
+        assert!(!phobos_off.phobos());
+        for weapon_index in [-6, -7] {
+            assert_eq!(
+                alternate_shot(&phobos_off, "SHIP_SIX", weapon_index, 0),
+                ProjectileCoord::new(X, Y, 0),
+                "Phobos off keeps the stock five ports: {weapon_index}"
+            );
+        }
     }
 
     /// Phobos `ExtraTurretCount`/`BurstPerTurret`: burst 0 keeps the first
@@ -1836,12 +1906,21 @@ mod tests {
         );
     }
 
-    /// Rules and ART for the open-topped carrier gate. The carrier types
-    /// differ only in `AlternateFLH.ApplyVehicle` / `OnTurret`; the rider's
-    /// own `AlternateFLH.ApplyVehicle=yes` must never be consulted.
     fn carried_alternate_flh_rules_with_switch(
         global_apply_vehicle: Option<bool>,
         phobos: Option<bool>,
+    ) -> RuleSet {
+        carried_alternate_flh_rules_with_mode(global_apply_vehicle, phobos, None)
+    }
+
+    /// Rules and ART for the open-topped carrier gate. The carrier types
+    /// differ only in `AlternateFLH.ApplyVehicle` / `OnTurret`; the rider's
+    /// own `AlternateFLH.ApplyVehicle=yes` must never be consulted. `mode`
+    /// is a game mode's rules, read after them.
+    fn carried_alternate_flh_rules_with_mode(
+        global_apply_vehicle: Option<bool>,
+        phobos: Option<bool>,
+        mode: Option<&str>,
     ) -> RuleSet {
         let mut general = String::from("[General]\n");
         match phobos {
@@ -1865,7 +1944,7 @@ mod tests {
              [CARRY_DEF]\nStrength=500\nArmor=none\nTurret=yes\nOpenTopped=yes\nPassengers=1\n\
              [CARRY_HULL]\nStrength=500\nArmor=none\nTurret=yes\nOpenTopped=yes\nPassengers=1\n\
              [CARRY_BURST]\nStrength=500\nArmor=none\nTurret=yes\nOpenTopped=yes\nPassengers=1\n\
-             [CARRY_SIX]\nStrength=500\nArmor=none\nTurret=yes\nOpenTopped=yes\nPassengers=6\n\
+             [CARRY_SIX]\nStrength=500\nArmor=none\nTurret=yes\nOpenTopped=yes\nPassengers=8\n\
              [RIDE]\nStrength=100\nArmor=none\nPrimary=CANNON\n\
              [AIR]\nStrength=100\nArmor=none\nPrimary=CANNON\n\
              [CANNON]\nDamage=10\nROF=20\nRange=5\nWarhead=SA\n\
@@ -1879,12 +1958,21 @@ mod tests {
              AlternateFLH.ApplyVehicle=yes\nAlternateFLH.OnTurret=no\n\
              [CARRY_BURST]\nAlternateFLH0=100,20,0\nTurretOffset=50\n\
              AlternateFLH.ApplyVehicle=yes\n\
-             [CARRY_SIX]\nAlternateFLH5=200,0,0\nTurretOffset=50\n\
+             [CARRY_SIX]\nAlternateFLH0=150,0,0\nAlternateFLH5=200,0,0\nAlternateFLH6=300,0,0\n\
+             TurretOffset=50\n\
              AlternateFLH.ApplyVehicle=yes\nAlternateFLH.OnTurret=no\n\
              [RIDE]\nPrimaryFireFLH=0,0,7\nAlternateFLH.ApplyVehicle=yes\n\
              [AIR]\nPrimaryFireFLH=0,0,9\n",
         );
-        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
+        let mut layers = crate::rules::native_processing::RulesLayerStack::new(ini);
+        if let Some(mode) = mode {
+            layers.push(
+                crate::rules::native_processing::RulesLayerKind::GameMode,
+                IniFile::from_str(mode),
+            );
+        }
+        let processed = layers.process_with_fixed_art(&art).unwrap();
+        let mut rules = RuleSet::from_processed_rules(&processed).unwrap();
         rules.replace_art_registry_for_test(ArtRegistry::from_ini(&art));
         rules
     }
@@ -1954,8 +2042,11 @@ mod tests {
                     category,
                 ),
             );
-            world.substrate.entities.get_mut(id).unwrap().body_facing =
-                crate::sim::movement::FacingClass::new(0x4000, 0);
+            *world
+                .substrate
+                .entities
+                .body_facing_mut_for_test(id)
+                .unwrap() = crate::sim::movement::FacingClass::new(0x4000, 0);
         }
         {
             let mut outer_cargo = PassengerCargo::new(1, 0.0);
@@ -1976,10 +2067,15 @@ mod tests {
             .get_mut(RIDER_ID)
             .unwrap()
             .set_passenger_role_for_test(PassengerRole::boarded_for_test(INNER_ID, true));
-        *world.interner = crate::sim::intern::test_interner();
+        world.interner = crate::sim::intern::test_interner();
         let rider = world.substrate.entities.get(RIDER_ID).unwrap();
         let obj = world.interner.object_type(rider.type_ref(), rules).unwrap();
-        let snap = FireSource::of_entity(rider);
+        let rider_hot = world.substrate.entities.hot_of(RIDER_ID).unwrap();
+        let snap = FireSource::of_entity(
+            rider,
+            rider_hot.body_facing(),
+            rider_hot.attack_target().target(),
+        );
         fire_coordinate(
             &world.substrate.entities,
             &world.interner,
@@ -2045,9 +2141,13 @@ mod tests {
         let mut cargo = PassengerCargo::new(rider_count as u32, 0.0);
         cargo.set_passengers_for_test(rider_ids.clone());
         {
-            let carrier = world.substrate.entities.get_mut(CARRIER_ID).unwrap();
+            let (carrier, carrier_facing) = world
+                .substrate
+                .entities
+                .get_mut_with_body_facing(CARRIER_ID)
+                .unwrap();
             carrier.set_passenger_role_for_test(PassengerRole::transport(cargo));
-            carrier.body_facing = crate::sim::movement::FacingClass::new(0x3FFF, 0);
+            *carrier_facing = crate::sim::movement::FacingClass::new(0x3FFF, 0);
             carrier.barrel_facing = Some(crate::sim::movement::FacingClass::new(0xBE00, 0));
         }
         for &rider_id in &rider_ids {
@@ -2058,7 +2158,7 @@ mod tests {
                 .unwrap()
                 .set_passenger_role_for_test(PassengerRole::boarded_for_test(CARRIER_ID, true));
         }
-        *world.interner = crate::sim::intern::test_interner();
+        world.interner = crate::sim::intern::test_interner();
         (world, rider_ids[rider_slot])
     }
 
@@ -2076,7 +2176,12 @@ mod tests {
         let (world, rider_id) = carried_world(carrier_type, rider_type, rider_category);
         let rider = world.substrate.entities.get(rider_id).unwrap();
         let obj = world.interner.object_type(rider.type_ref(), rules).unwrap();
-        let snap = FireSource::of_entity(rider);
+        let rider_hot = world.substrate.entities.hot_of(rider_id).unwrap();
+        let snap = FireSource::of_entity(
+            rider,
+            rider_hot.body_facing(),
+            rider_hot.attack_target().target(),
+        );
         fire_coordinate(
             &world.substrate.entities,
             &world.interner,
@@ -2097,12 +2202,30 @@ mod tests {
         carried_shot_with_burst(rules, carrier_type, rider_type, 0)
     }
 
-    fn carried_sixth_shot(rules: &RuleSet) -> ProjectileCoord {
-        let (world, rider_id) =
-            carried_world_with_slot("CARRY_SIX", "RIDE", EntityCategory::Unit, 6, 5);
+    /// The shot of the rider in `rider_slot` of `rider_count` riders aboard
+    /// `CARRY_SIX`.
+    fn carried_slot_shot(
+        rules: &RuleSet,
+        rider_type: &str,
+        rider_category: EntityCategory,
+        rider_count: usize,
+        rider_slot: usize,
+    ) -> ProjectileCoord {
+        let (world, rider_id) = carried_world_with_slot(
+            "CARRY_SIX",
+            rider_type,
+            rider_category,
+            rider_count,
+            rider_slot,
+        );
         let rider = world.substrate.entities.get(rider_id).unwrap();
         let obj = world.interner.object_type(rider.type_ref(), rules).unwrap();
-        let snap = FireSource::of_entity(rider);
+        let rider_hot = world.substrate.entities.hot_of(rider_id).unwrap();
+        let snap = FireSource::of_entity(
+            rider,
+            rider_hot.body_facing(),
+            rider_hot.attack_target().target(),
+        );
         fire_coordinate(
             &world.substrate.entities,
             &world.interner,
@@ -2238,15 +2361,64 @@ mod tests {
         );
     }
 
-    /// The sixth cargo slot maps to Phobos `AlternateFLH5`; the stock five
-    /// ports cannot cover it.
+    /// The sixth cargo slot maps to Phobos `AlternateFLH5` and the seventh to
+    /// `AlternateFLH6`, for an Infantry rider as for a Unit one. With Phobos
+    /// off the stock five ports are all there is: a sixth rider fires from
+    /// the zero port at the turret pivot.
     #[test]
-    fn alternate_flh5_is_the_sixth_open_topped_port() {
+    fn alternate_flh5_and_up_are_open_topped_ports_after_the_fifth() {
         let rules = carried_alternate_flh_rules(None);
         assert_eq!(
-            carried_sixth_shot(&rules),
+            carried_slot_shot(&rules, "RIDE", EntityCategory::Unit, 6, 5),
             ProjectileCoord::new(X + 200, 10 * 256 + 128, 0),
             "the sixth rider uses the carrier's AlternateFLH5 in hull space"
+        );
+        assert_eq!(
+            carried_slot_shot(&rules, "RIDE", EntityCategory::Unit, 7, 6),
+            ProjectileCoord::new(X + 300, 10 * 256 + 128, 0),
+            "the seventh rider uses the carrier's AlternateFLH6"
+        );
+        assert_eq!(
+            carried_slot_shot(&rules, "GI", EntityCategory::Infantry, 7, 6),
+            ProjectileCoord::new(X + 300, 10 * 256 + 128, 0),
+            "an Infantry rider takes the same port"
+        );
+
+        let phobos_off = carried_alternate_flh_rules_with_switch(None, Some(false));
+        for (riders, slot) in [(6, 5), (7, 6)] {
+            assert_eq!(
+                carried_slot_shot(&phobos_off, "GI", EntityCategory::Infantry, riders, slot),
+                ProjectileCoord::new(X + 50, 10 * 256 + 128, 0),
+                "Phobos off gives rider {slot} the stock zero port"
+            );
+        }
+    }
+
+    /// Phobos appends each read's ports to the earlier reads' ones: a game
+    /// mode that reads the carrier again gives its eighth rider the second
+    /// read's `AlternateFLH0`, where one read has no eighth port.
+    #[test]
+    fn a_carrier_read_again_gives_later_riders_its_ports_again() {
+        let once = carried_alternate_flh_rules(None);
+        let again = carried_alternate_flh_rules_with_mode(
+            None,
+            Some(true),
+            Some("[CARRY_SIX]\nStrength=500\n"),
+        );
+        assert_eq!(
+            carried_slot_shot(&once, "RIDE", EntityCategory::Unit, 8, 7),
+            ProjectileCoord::new(X, 10 * 256 + 128, 0),
+            "one read gives seven ports: the eighth rider fires from the zero port"
+        );
+        assert_eq!(
+            carried_slot_shot(&again, "RIDE", EntityCategory::Unit, 8, 7),
+            ProjectileCoord::new(X + 150, 10 * 256 + 128, 0),
+            "the second read's AlternateFLH0 is the eighth port"
+        );
+        assert_eq!(
+            carried_slot_shot(&again, "RIDE", EntityCategory::Unit, 8, 5),
+            ProjectileCoord::new(X + 200, 10 * 256 + 128, 0),
+            "the first read's ports keep their slots"
         );
     }
 
@@ -2325,6 +2497,42 @@ mod tests {
                     expected[2].as_i64().unwrap() as i32,
                 )
             );
+        }
+    }
+
+    #[test]
+    fn phobos_mirrors_the_weapon_before_adding_the_launch_offset() {
+        assert_eq!(
+            crate::util::flh_transform::flh_lateral_for_burst(i32::MIN, 1),
+            i32::MIN
+        );
+        let world = Simulation::new();
+        let shooter = source(EntityCategory::Unit);
+        for phobos in [false, true] {
+            let mut rules = alternate_flh_rules("[General]\n");
+            rules.set_phobos_for_test(phobos);
+            let shot = |weapon, burst, lateral| {
+                fire_coordinate(
+                    &world.substrate.entities,
+                    &world.interner,
+                    &world.terrain_objects,
+                    world.map.resolved_terrain.as_ref(),
+                    world.session.binary_frame(),
+                    &rules,
+                    &shooter,
+                    rules.object("SHIP_BURST").unwrap(),
+                    weapon,
+                    burst,
+                    Flh::from([5, lateral, 7]),
+                )
+                .coord
+            };
+            // Weapon lateral 16 and launch lateral 40. An even shot is
+            // the same transform with the already combined lateral.
+            assert_eq!(shot(0, 1, 40), shot(0, 0, if phobos { 8 } else { -72 }));
+            assert_eq!(shot(0, 1, 0), shot(0, 0, -32));
+            assert_ne!(shot(0, 0, 40), shot(0, 1, 40));
+            assert_eq!(shot(-1, 1, 40) == shot(-1, 0, 40), phobos);
         }
     }
 
@@ -2428,8 +2636,12 @@ mod tests {
             }
             let frame = input["frame"].as_u64().unwrap() as u32;
             world.session.set_binary_frame_for_test(frame);
-            let source = world.substrate.entities.get_mut(ids[0]).unwrap();
-            source.body_facing = crate::sim::movement::FacingClass::new(
+            let (source, source_facing) = world
+                .substrate
+                .entities
+                .get_mut_with_body_facing(ids[0])
+                .unwrap();
+            *source_facing = crate::sim::movement::FacingClass::new(
                 input["primary_facing"].as_u64().unwrap() as u16,
                 100,
             );
@@ -2437,8 +2649,12 @@ mod tests {
                 input["secondary_facing"].as_u64().unwrap() as u16,
                 100,
             ));
-            source
-                .lifecycle
+            world
+                .substrate
+                .entities
+                .status_mut_for_test(ids[0])
+                .unwrap()
+                .lifecycle_mut_for_test()
                 .set_cell_marked_for_test(input["marked"].as_bool().unwrap());
             let obj = rules.object("DISK").unwrap();
             assert_eq!(obj.has_turret, input["has_turret"].as_bool().unwrap());
@@ -2447,15 +2663,17 @@ mod tests {
                 Flh::from(triple(&input["primary_flh"]))
             );
             let before = world.state_hash();
-            let source = world.substrate.entities.get(ids[0]).unwrap();
+            let (source, source_status) = world.substrate.entities.get_with_status(ids[0]).unwrap();
             let source_coord = crate::sim::movement::ground_pose::object_get_coords(
                 source,
+                source_status.on_bridge(),
                 world.map.resolved_terrain.as_ref(),
             );
             assert_eq!(
                 [source_coord.x, source_coord.y, source_coord.z],
                 triple(&row["source_coords"])
             );
+            let source_hot = world.substrate.entities.hot_of(ids[0]).unwrap();
             let muzzle = fire_coordinate(
                 &world.substrate.entities,
                 &world.interner,
@@ -2463,7 +2681,11 @@ mod tests {
                 world.map.resolved_terrain.as_ref(),
                 world.session.binary_frame(),
                 rules,
-                &FireSource::of_entity(source),
+                &FireSource::of_entity(
+                    source,
+                    source_hot.body_facing(),
+                    source_hot.attack_target().target(),
+                ),
                 obj,
                 int(&input["weapon_index"]),
                 input["burst"].as_u64().unwrap() as i32,
@@ -2491,6 +2713,7 @@ mod tests {
             assert_eq!(
                 crate::sim::movement::air_movement::is_high_flying(
                     source,
+                    source_status,
                     world.map.resolved_terrain.as_ref(),
                     Some((rules, &world.interner))
                 ),
@@ -2729,7 +2952,12 @@ mod control_link_port_tests {
                     &mut FrameEffects::default(),
                 )
                 .unwrap();
-            let actor = sim.substrate.entities.get_mut(id).unwrap();
+            let actor_target = sim.substrate.entities.attack_target_of(id);
+            let (actor, actor_facing) = sim
+                .substrate
+                .entities
+                .get_mut_with_body_facing(id)
+                .unwrap();
             actor.position.put_world_xy([2688, 2688]);
             actor.position.set_exact_z_leptons_for_test(Some(416));
             let pose = crate::sim::movement::ground_pose::position_world_coord(&actor.position);
@@ -2737,9 +2965,9 @@ mod control_link_port_tests {
                 [pose.x, pose.y, pose.z],
                 std::array::from_fn(|i| origin[i].as_i64().unwrap() as i32)
             );
-            actor.body_facing = crate::sim::movement::FacingClass::new(heading, 0);
+            *actor_facing = crate::sim::movement::FacingClass::new(heading, 0);
             actor.barrel_facing = Some(crate::sim::movement::FacingClass::new(heading, 0));
-            let source = FireSource::of_entity(actor);
+            let source = FireSource::of_entity(actor, *actor_facing, actor_target);
             let result = fire_coordinate(
                 &sim.substrate.entities,
                 &sim.interner,

@@ -9,6 +9,7 @@ use crate::map::resolved_terrain::{
 use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
 use crate::sim::trigger_runtime::dispatch::trigger_action_context;
 use crate::sim::vision::{FogState, OwnerVisibility};
+use crate::sim::vision_fixtures::FogStateFixtures;
 #[cfg(any(test, feature = "test-support"))]
 use crate::sim::world::install_fixture_path_grid;
 use serde_json::{Value, json};
@@ -107,7 +108,7 @@ fn native_reveal_zone_dispatch_uses_literal_waypoint_raw_zone_and_radius_two() {
         }))
         .unwrap();
         let mut sim = Simulation::with_seed(31);
-        *sim.map.zone_grid = Some(zones);
+        sim.map.zone_grid = Some(zones);
         sim.install_resolved_terrain_for_new_map(terrain);
         install_fixture_path_grid(&mut sim.map.path_grid, Some(&path));
         sim.set_playfield_bounds_for_test(Some(bounds(row)));
@@ -115,7 +116,7 @@ fn native_reveal_zone_dispatch_uses_literal_waypoint_raw_zone_and_radius_two() {
         let player = sim.interner.intern("Player");
         let other = sim.interner.intern("Other");
         sim.session.set_current_house_for_test(Some(player));
-        *sim.fog = FogState::new(128, 128);
+        sim.fog = FogState::new(128, 128);
         if row["input"]["latch"] == 1 {
             sim.fog.reveal_all_for_owner(player);
         }
@@ -161,14 +162,14 @@ fn native_reveal_zone_dispatch_uses_literal_waypoint_raw_zone_and_radius_two() {
             },
         );
         sim.session.install_waypoints(&waypoints);
-        sim.trigger_runtime.definitions = definitions;
+        sim.trigger_runtime.definitions = definitions.into();
         // Radius0 deliberately differs from18's native literal2; only17
         // consumes this key. Positive source heights exercise both shifts.
         let rules = RuleSet::from_ini(&IniFile::from_str(
             "[General]\nRevealTriggerRadius=0\nRevealByHeight=yes\n",
         ))
         .unwrap();
-        *sim.mapgen_rng = crate::sim::rng::SimRng::new(31);
+        sim.mapgen_rng = crate::sim::rng::SimRng::new(31);
         assert_eq!(
             rng_hashes(&sim),
             row["rng_before"],

@@ -21,7 +21,6 @@ use crate::sim::cell_kernel::nearest_cell_object_from;
 use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::docking::bunker_link;
 use crate::sim::entity_store::EntityStore;
-#[cfg(all(test, tests_sim_c_g))]
 use crate::sim::intern::StringInterner;
 use crate::sim::movement;
 use crate::sim::movement::ScatterFlags;
@@ -36,7 +35,8 @@ use crate::sim::world::FrameEffects;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::Simulation;
 use crate::util::direction_tables::facing16_between;
-use serde::{Deserialize, Serialize};
+
+pub use vera20k_sim_world::sim::docking::bunker_install_state::{BunkerRuntime, BunkerState};
 
 /// Desired body facing for an installed unit (South).
 const SOUTH_FACING: u16 = 0x8000;
@@ -44,62 +44,6 @@ const SOUTH_FACING: u16 = 0x8000;
 /// The point UpdateBunker's occupy-cell scans pass `Find_Nearest_Object`
 /// (`0x00458F58..0x00458F66`, `0x0045900B..0x00459019`).
 const OCCUPY_SCAN_POINT: CellQueryPoint = CellQueryPoint { x: 0x80, y: 0x80 };
-
-/// Install progress for a tank bunker: UpdateBunker's `+0x718`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub enum BunkerState {
-    /// State 0: wait for contact zero to stop in a bunker cell.
-    #[default]
-    Idle,
-    /// State 1: waiting for the occupy cells to clear, then face the building.
-    ClearWait,
-    /// State 2: turning the unit to face the building.
-    TurnToBuilding,
-    /// State 3: force-track sub-cell step onto the foundation centre in
-    /// progress, until the unit stops in a bunker cell ([`arrived_and_stopped`]).
-    TrackStep,
-    /// State 4: turning the unit to South (desired body facing 0x8000).
-    TurnSouth,
-    /// State 5: walls raised; the next visit installs the unit.
-    WallsUp,
-    /// State 6: installed.
-    Occupied,
-}
-
-/// Building-side bunker runtime. `Some(..)` on `Bunker=yes` buildings from spawn;
-/// its presence is what marks an entity as a tank bunker (the radio bus routes on
-/// `bunker_runtime.is_some()`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub struct BunkerRuntime {
-    state: BunkerState,
-}
-
-impl BunkerRuntime {
-    /// The install machine's state; production reads only the transitions.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn state(&self) -> BunkerState {
-        self.state
-    }
-
-    /// Install state 5's end (`0x00459301..0x00459337`): the links are made,
-    /// so the bunker is occupied and installs no one.
-    pub(crate) fn occupy(&mut self) {
-        self.state = BunkerState::Occupied;
-    }
-
-    /// Install a fixture's state.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_state_for_test(&mut self, state: BunkerState) {
-        self.state = state;
-    }
-
-    /// An empty, idle bunker (seeded at spawn for `Bunker=yes` buildings).
-    pub fn idle() -> Self {
-        Self {
-            state: BunkerState::Idle,
-        }
-    }
-}
 
 /// `BuildingClass::UpdateBunker` (`0x00458E50`): one step of the install per
 /// Mission_Repair visit. Each state returns after its step; a wait leaves the
@@ -115,7 +59,7 @@ pub(crate) fn update_bunker(
         .substrate
         .entities
         .get(building_id)
-        .and_then(|b| b.building.bunker_runtime.map(|rt| rt.state))
+        .and_then(|b| b.building.bunker_runtime.map(|rt| rt.state()))
     else {
         return;
     };
@@ -125,6 +69,7 @@ pub(crate) fn update_bunker(
         bunker_link::queue_guard(
             &sim.substrate.occupancy,
             &mut sim.substrate.entities,
+            &sim.substrate.miners,
             &sim.interner,
             &sim.houses,
             sim.map.resolved_terrain.as_ref(),
@@ -148,9 +93,15 @@ pub(crate) fn update_bunker(
                 // installing unit takes Scatter(GetCoords(), 1, 0) (vt+0x174) away from the
                 // building's centre, cell by cell. A receiver error is logged and leaves that
                 // object.
-                if let Some(building) = sim.substrate.entities.get(building_id) {
+                if let Some((building, building_status)) =
+                    sim.substrate.entities.get_with_status(building_id)
+                {
                     let cells = entity_occupancy_cells(building);
-                    let centre = object_get_coords(building, sim.map.resolved_terrain.as_ref());
+                    let centre = object_get_coords(
+                        building,
+                        building_status.on_bridge(),
+                        sim.map.resolved_terrain.as_ref(),
+                    );
                     for cell in cells {
                         let Some(object) = occupy_cell_object(
                             &sim.substrate.occupancy,
@@ -186,12 +137,16 @@ pub(crate) fn update_bunker(
                 building_id,
                 unit_id,
             ) {
-                if let Some(f) = install_facing(
-                    &sim.substrate.entities,
-                    sim.map.resolved_terrain.as_ref(),
-                    building_id,
-                    unit_id,
-                ) {
+                // Phobos 0x459069: a discrete centre cell needs no turn toward
+                // the building; 0x4590EF is the state write below.
+                if !has_odd_foundation(&sim.substrate.entities, &sim.interner, rules, building_id)
+                    && let Some(f) = install_facing(
+                        &sim.substrate.entities,
+                        sim.map.resolved_terrain.as_ref(),
+                        building_id,
+                        unit_id,
+                    )
+                {
                     turn_unit(&sim.session, &mut sim.substrate, unit_id, f);
                 }
                 set_state(&mut sim.substrate, building_id, BunkerState::TurnToBuilding);
@@ -199,7 +154,20 @@ pub(crate) fn update_bunker(
         }
         // State 2 (0x00459101..0x004591D5).
         BunkerState::TurnToBuilding => {
-            if !is_turning(&sim.substrate.entities, sim.session.binary_frame(), unit_id) {
+            if has_odd_foundation(&sim.substrate.entities, &sim.interner, rules, building_id) {
+                // Phobos 0x459101: with a discrete centre cell, once the unit
+                // has stopped, face it South and enter RotateInBunker (state 4)
+                // directly instead of force-tracking it to a sub-cell point.
+                let moving = sim
+                    .substrate
+                    .entities
+                    .get(unit_id)
+                    .is_some_and(|unit| movement::motion_query::is_moving(unit) == Some(true));
+                if !moving {
+                    turn_unit(&sim.session, &mut sim.substrate, unit_id, SOUTH_FACING);
+                    set_state(&mut sim.substrate, building_id, BunkerState::TurnSouth);
+                }
+            } else if !is_turning(&sim.substrate.entities, sim.session.binary_frame(), unit_id) {
                 start_install_force_track(
                     sim.playfield_bounds(),
                     sim.playfield_size_height(),
@@ -318,11 +286,28 @@ fn bunker_partner(entities: &EntityStore, building_id: u64) -> Option<u64> {
         .then_some(partner)
 }
 
+/// Phobos' discrete-centre-cell branch: a tank bunker whose foundation width
+/// is odd uses the foundation centre as its docking coordinate and never
+/// forces the unit onto a track point or turns it toward the building.
+/// Only Phobos fixes odd foundations; stock YR assumes an even width.
+pub(crate) fn has_odd_foundation(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    rules: &RuleSet,
+    building_id: u64,
+) -> bool {
+    rules.phobos()
+        && entities
+            .get(building_id)
+            .and_then(|building| interner.object_type(building.type_ref(), rules))
+            .is_some_and(|object| crate::sim::ai_base_site::foundation_size(object).0 % 2 != 0)
+}
+
 fn set_state(substrate: &mut ObjectSubstrate, building_id: u64, state: BunkerState) {
     if let Some(b) = substrate.entities.get_mut(building_id)
         && let Some(rt) = b.building.bunker_runtime.as_mut()
     {
-        rt.state = state;
+        rt.enter(state);
     }
 }
 
@@ -336,8 +321,8 @@ fn turn_unit(
     facing: u16,
 ) {
     let frame = session.binary_frame();
-    if let Some(u) = substrate.entities.get_mut(unit_id) {
-        u.body_facing.set(facing, frame);
+    if let Some(body_facing) = substrate.entities.body_facing_mut(unit_id) {
+        body_facing.set(facing, frame);
     }
 }
 
@@ -346,8 +331,8 @@ fn turn_unit(
 fn is_turning(entities: &EntityStore, binary_frame: u32, unit_id: u64) -> bool {
     let frame = binary_frame;
     entities
-        .get(unit_id)
-        .is_some_and(|u| u.body_facing.is_rotating(frame))
+        .body_facing(unit_id)
+        .is_some_and(|f| f.is_rotating(frame))
 }
 
 /// UpdateBunker's arrival test in states 0 and 3 (`0x00458EAF..0x00458EE9`,
@@ -420,8 +405,10 @@ fn install_facing(
     unit_id: u64,
 ) -> Option<u16> {
     let terrain = resolved_terrain;
-    let building = object_get_coords(entities.get(building_id)?, terrain);
-    let unit = object_get_coords(entities.get(unit_id)?, terrain);
+    let (building_entity, building_status) = entities.get_with_status(building_id)?;
+    let (unit_entity, unit_status) = entities.get_with_status(unit_id)?;
+    let building = object_get_coords(building_entity, building_status.on_bridge(), terrain);
+    let unit = object_get_coords(unit_entity, unit_status.on_bridge(), terrain);
     Some(facing16_between([building.x, building.y], [unit.x, unit.y]).wrapping_add(0x7FFF))
 }
 
@@ -443,14 +430,20 @@ fn start_install_force_track(
     building_id: u64,
     unit_id: u64,
 ) {
-    let Some(building) = substrate.entities.get(building_id) else {
+    let Some((building, building_status)) = substrate.entities.get_with_status(building_id) else {
         return;
     };
-    let head = object_get_coords(building, resolved_terrain.as_ref());
-    let Some(unit) = substrate.entities.get(unit_id) else {
+    let head = object_get_coords(
+        building,
+        building_status.on_bridge(),
+        resolved_terrain.as_ref(),
+    );
+    let Some(current) = substrate
+        .entities
+        .body_facing_current(unit_id, binary_frame)
+    else {
         return;
     };
-    let current = unit.body_facing_current(binary_frame);
     let track = match ((u32::from(current) >> 7) + 1) & 0x1FE {
         0x40 => 0x43,
         0xC0 => 0x44,
@@ -492,13 +485,26 @@ mod tests {
     }
 
     fn rules_with_foundation(foundation: &str) -> RuleSet {
+        rules_with_foundation_general(foundation, "")
+    }
+
+    fn rules_with_foundation_general(foundation: &str, general: &str) -> RuleSet {
+        rules_with_foundation_general_extra(foundation, general, "")
+    }
+
+    fn rules_with_foundation_general_extra(
+        foundation: &str,
+        general: &str,
+        building_extra: &str,
+    ) -> RuleSet {
         RuleSet::from_ini_with_fixed_art_for_test(
-            &crate::rules::ini_parser::IniFile::from_str(
-                "[VehicleTypes]\n0=TANK\n\n[InfantryTypes]\n\n[AircraftTypes]\n\n\
-             [BuildingTypes]\n0=NATBNK\n\n\
-             [TANK]\nStrength=400\nArmor=heavy\nSpeed=6\nBunkerable=yes\nPrimary=120mm\n\n\
-             [NATBNK]\nStrength=1000\nArmor=heavy\nBunker=yes\n",
-            ),
+            &crate::rules::ini_parser::IniFile::from_str(&format!(
+                "[General]\n{general}\
+                 [VehicleTypes]\n0=TANK\n\n[InfantryTypes]\n\n[AircraftTypes]\n\n\
+                 [BuildingTypes]\n0=NATBNK\n\n\
+                 [TANK]\nStrength=400\nArmor=heavy\nSpeed=6\nBunkerable=yes\nPrimary=120mm\n\n\
+                 [NATBNK]\nStrength=1000\nArmor=heavy\nBunker=yes\n{building_extra}\n",
+            )),
             &crate::rules::ini_parser::IniFile::from_str(&format!(
                 "[NATBNK]\nFoundation={foundation}\n"
             )),
@@ -509,7 +515,7 @@ mod tests {
     fn spawn_bunker(entities: &mut EntityStore, interner: &mut StringInterner, sid: u64) {
         let owner_id = interner.intern("Americans");
         let type_id = interner.intern("NATBNK");
-        let mut ge = GameEntity::new_at_frame_zero_for_test(
+        let (mut ge, ge_hot) = GameEntity::new_at_frame_zero_for_test(
             sid,
             10,
             10,
@@ -524,7 +530,7 @@ mod tests {
             false,
         );
         ge.building.bunker_runtime = Some(BunkerRuntime::idle());
-        entities.insert(ge);
+        entities.insert_with_hot_for_test(ge, ge_hot);
     }
 
     fn spawn_tank_on(
@@ -536,7 +542,7 @@ mod tests {
     ) {
         let owner_id = interner.intern("Americans");
         let type_id = interner.intern("TANK");
-        let mut ge = GameEntity::new_at_frame_zero_for_test(
+        let (mut ge, ge_hot) = GameEntity::new_at_frame_zero_for_test(
             sid,
             rx,
             ry,
@@ -559,7 +565,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .ensure_installed_track_state();
-        entities.insert(ge);
+        entities.insert_with_hot_for_test(ge, ge_hot);
     }
 
     fn rt(entities: &EntityStore, id: u64) -> BunkerRuntime {
@@ -585,7 +591,16 @@ mod tests {
     }
 
     fn prepared_bunker_with_tank_at(rx: u16, ry: u16) -> (Simulation, RuleSet) {
-        let rules = rules_with_foundation("2x2");
+        prepared_bunker_with_tank_at_foundation(rx, ry, "2x2", "")
+    }
+
+    fn prepared_bunker_with_tank_at_foundation(
+        rx: u16,
+        ry: u16,
+        foundation: &str,
+        general: &str,
+    ) -> (Simulation, RuleSet) {
+        let rules = rules_with_foundation_general(foundation, general);
         let mut sim = Simulation::new();
         spawn_bunker(&mut sim.substrate.entities, &mut sim.interner, 2);
         sim.substrate
@@ -594,7 +609,7 @@ mod tests {
             .unwrap()
             .seldom
             .type_facts
-            .set_foundation_for_test("2x2".into());
+            .set_foundation_for_test(foundation.into());
         assert!(matches!(sim.reveal(2), RevealOutcome::Revealed { .. }));
         spawn_tank_on(&mut sim.substrate.entities, &mut sim.interner, 1, rx, ry);
         (sim, rules)
@@ -620,10 +635,11 @@ mod tests {
             .set_foundation_for_test("2x2".into());
         assert!(matches!(sim.reveal(2), RevealOutcome::Revealed { .. }));
         spawn_tank_on(&mut sim.substrate.entities, &mut sim.interner, 1, 11, 11);
-        let centre = object_get_coords(sim.substrate.entities.get(2).unwrap(), None);
-        let unit = sim.substrate.entities.get_mut(1).unwrap();
+        let (bunker, bunker_status) = sim.substrate.entities.get_with_status(2).unwrap();
+        let centre = object_get_coords(bunker, bunker_status.on_bridge(), None);
+        let (unit, body_facing) = sim.substrate.entities.get_mut_with_body_facing(1).unwrap();
         unit.position.put_location(centre);
-        unit.body_facing = movement::FacingClass::new(0x6000, 5);
+        *body_facing = movement::FacingClass::new(0x6000, 5);
         let loco = unit.locomotor.as_mut().unwrap();
         loco.store_track_destination(TrackFamily::Drive, Some(centre));
         loco.store_track_head(TrackFamily::Drive, None);
@@ -635,8 +651,11 @@ mod tests {
             rt(&sim.substrate.entities, 2).state(),
             BunkerState::TrackStep
         );
-        let unit = sim.substrate.entities.get(1).unwrap();
-        assert_eq!(object_get_coords(unit, None), centre);
+        let (unit, unit_status) = sim.substrate.entities.get_with_status(1).unwrap();
+        assert_eq!(
+            object_get_coords(unit, unit_status.on_bridge(), None),
+            centre
+        );
         assert_eq!(unit.navigation.nav_com(), None);
         assert_eq!(
             unit.locomotor
@@ -646,7 +665,10 @@ mod tests {
             Some(centre)
         );
         assert_eq!(movement::motion_query::is_moving(unit), Some(true));
-        assert_eq!(unit.body_facing.destination(), 0x6000);
+        assert_eq!(
+            sim.substrate.entities.body_facing(1).unwrap().destination(),
+            0x6000
+        );
     }
 
     /// Issue #5636: a partner that left the bunker after state 3 must not be
@@ -692,6 +714,93 @@ mod tests {
         assert_eq!(
             sim.substrate.entities.get(1).unwrap().bunker.link(),
             BunkerLink::None
+        );
+    }
+
+    /// Phobos divides the install turn/force-track by foundation parity: an odd
+    /// width uses the centre cell, so state 1 does not turn the body and state 2
+    /// skips Force_Track, faces South and enters state 4 once stopped.
+    #[test]
+    fn odd_foundation_skips_the_turn_and_the_force_track() {
+        let (mut sim, rules) =
+            prepared_bunker_with_tank_at_foundation(11, 11, "3x3", "BunkerStateUpdateDelay=5");
+        assert!(rules.phobos());
+        {
+            let (_, body_facing) = sim.substrate.entities.get_mut_with_body_facing(1).unwrap();
+            *body_facing = movement::FacingClass::new(0x1234, -1);
+        }
+        prepare_install(&mut sim.substrate, 2, BunkerState::ClearWait);
+
+        update_bunker(&mut sim, &rules, None, 2, &mut FrameEffects::default());
+
+        assert_eq!(
+            rt(&sim.substrate.entities, 2).state(),
+            BunkerState::TurnToBuilding
+        );
+        assert_eq!(
+            sim.substrate
+                .entities
+                .body_facing_current(1, sim.session.binary_frame())
+                .unwrap(),
+            0x1234,
+            "the discrete centre cell needs no turn toward the building"
+        );
+
+        update_bunker(&mut sim, &rules, None, 2, &mut FrameEffects::default());
+
+        assert_eq!(
+            rt(&sim.substrate.entities, 2).state(),
+            BunkerState::TurnSouth
+        );
+        assert_eq!(
+            sim.substrate
+                .entities
+                .body_facing_current(1, sim.session.binary_frame())
+                .unwrap(),
+            SOUTH_FACING
+        );
+        assert!(
+            movement::track_head::committed_track_head(sim.substrate.entities.get(1).unwrap())
+                .is_none(),
+            "an odd foundation must not force-track the unit to a sub-cell point"
+        );
+    }
+
+    /// Phobos 0x44C976 hooks the plain Mission_Repair return. While a tank
+    /// bunker is between Idle and Bunkered the return is the building's
+    /// `BunkerStateUpdateDelay` or the global one; Idle keeps native 15.
+    #[test]
+    fn bunker_update_delay_applies_only_while_installing() {
+        use super::super::building_dock::mission_repair;
+
+        let (mut sim, rules) =
+            prepared_bunker_with_tank_at_foundation(11, 11, "2x2", "BunkerStateUpdateDelay=5");
+        assert!(rules.phobos());
+        prepare_install(&mut sim.substrate, 2, BunkerState::ClearWait);
+        assert_eq!(
+            mission_repair(&mut sim, &rules, 2, None, &mut FrameEffects::default()),
+            Some(5)
+        );
+
+        let (mut idle_sim, rules) =
+            prepared_bunker_with_tank_at_foundation(20, 20, "2x2", "BunkerStateUpdateDelay=5");
+        prepare_install(&mut idle_sim.substrate, 2, BunkerState::Idle);
+        assert_eq!(
+            mission_repair(&mut idle_sim, &rules, 2, None, &mut FrameEffects::default()),
+            Some(15),
+            "a unit that has not arrived leaves the state Idle, which keeps native 15"
+        );
+
+        let rules = rules_with_foundation_general_extra(
+            "2x2",
+            "BunkerStateUpdateDelay=5",
+            "BunkerStateUpdateDelay=7",
+        );
+        prepare_install(&mut sim.substrate, 2, BunkerState::TurnToBuilding);
+        assert_eq!(
+            mission_repair(&mut sim, &rules, 2, None, &mut FrameEffects::default()),
+            Some(7),
+            "a BuildingType value overrides the global delay"
         );
     }
 
@@ -741,13 +850,15 @@ mod tests {
             let commands = sim.take_due_commands();
             let grid = crate::sim::world::path_grid_snapshot(&sim.map.path_grid);
             sim.advance_tick(&commands, Some(&rules), grid.as_deref(), None, 33);
-            let Some(flyer) = sim.substrate.entities.get(rocketeer) else {
+            let Some((flyer, flyer_status)) = sim.substrate.entities.get_with_status(rocketeer)
+            else {
                 break;
             };
             airborne |= flyer.position.rx().abs_diff(10) <= 1
                 && flyer.position.ry().abs_diff(10) <= 1
                 && crate::sim::movement::air_movement::current_fly_height(
                     flyer,
+                    flyer_status.on_bridge(),
                     sim.map.resolved_terrain.as_ref(),
                 ) > 0;
             if airborne
@@ -795,7 +906,7 @@ mod tests {
                     sim.session.binary_frame(),
                     unit.position.rx(),
                     unit.position.ry(),
-                    unit.mission.current(),
+                    sim.substrate.entities.mission(tank).unwrap().current(),
                     movement::motion_query::is_moving(unit),
                     unit.navigation.nav_com(),
                     flyer.position.rx(),
@@ -875,13 +986,15 @@ mod tests {
             let commands = sim.take_due_commands();
             let grid = crate::sim::world::path_grid_snapshot(&sim.map.path_grid);
             sim.advance_tick(&commands, Some(&rules), grid.as_deref(), None, 33);
-            let Some(flyer) = sim.substrate.entities.get(flyer_id) else {
+            let Some((flyer, flyer_status)) = sim.substrate.entities.get_with_status(flyer_id)
+            else {
                 break;
             };
             airborne |= flyer.position.rx().abs_diff(10) <= 1
                 && flyer.position.ry().abs_diff(10) <= 1
                 && crate::sim::movement::air_movement::current_fly_height(
                     flyer,
+                    flyer_status.on_bridge(),
                     sim.map.resolved_terrain.as_ref(),
                 ) > 0;
             if airborne
@@ -942,7 +1055,7 @@ mod tests {
                     sim.session.binary_frame(),
                     unit.position.rx(),
                     unit.position.ry(),
-                    unit.mission.current(),
+                    sim.substrate.entities.mission(tank).unwrap().current(),
                     movement::motion_query::is_moving(unit),
                     unit.navigation.nav_com(),
                 ));
@@ -1184,7 +1297,7 @@ mod tests {
                     })
                 })
                 .collect();
-            *sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(32, 32, cells));
+            sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(32, 32, cells));
             sim.session.set_binary_frame_for_test(100);
             spawn_bunker(&mut sim.substrate.entities, &mut sim.interner, 2);
             spawn_tank_on(&mut sim.substrate.entities, &mut sim.interner, 1, 10, 10);
@@ -1196,33 +1309,33 @@ mod tests {
             building
                 .position
                 .put_location(coord(&input["building_location"]));
-            let unit = sim.substrate.entities.get_mut(1).unwrap();
+            let (unit, body_facing) = sim.substrate.entities.get_mut_with_body_facing(1).unwrap();
             unit.position.put_location(coord(&input["unit_location"]));
-            unit.body_facing = movement::FacingClass::new(
+            *body_facing = movement::FacingClass::new(
                 integer(&input["initial_facing"]) as u16,
                 integer(&input["rot"]),
             );
             assert!(matches!(sim.reveal(1), RevealOutcome::Revealed { .. }));
             prepare_install(&mut sim.substrate, 2, BunkerState::ClearWait);
             update_bunker(&mut sim, &rules, None, 2, &mut FrameEffects::default());
-            let unit = sim.substrate.entities.get(1).unwrap();
+            let facing = sim.substrate.entities.body_facing(1).unwrap();
             assert_eq!(
-                unit.body_facing.destination(),
+                facing.destination(),
                 integer(&expected["desired_facing"]) as u16,
                 "{name}"
             );
             assert_eq!(
-                unit.body_facing.timer_start_frame(),
+                facing.timer_start_frame(),
                 Some(integer(&expected["turn_start"]) as u32),
                 "{name}"
             );
             assert_eq!(
-                unit.body_facing.timer_duration(),
+                facing.timer_duration(),
                 integer(&expected["turn_duration"]) as u16,
                 "{name}"
             );
             assert_eq!(
-                rt(&sim.substrate.entities, 2).state,
+                rt(&sim.substrate.entities, 2).state(),
                 BunkerState::TurnToBuilding,
                 "{name}"
             );
@@ -1230,7 +1343,7 @@ mod tests {
             if expected["waited_for_turn"].as_bool().unwrap() {
                 update_bunker(&mut sim, &rules, None, 2, &mut FrameEffects::default());
                 assert_eq!(
-                    rt(&sim.substrate.entities, 2).state,
+                    rt(&sim.substrate.entities, 2).state(),
                     BunkerState::TurnToBuilding,
                     "{name}"
                 );
@@ -1245,12 +1358,15 @@ mod tests {
             sim.session
                 .set_binary_frame_for_test(integer(&expected["completed_frame"]) as u32);
             update_bunker(&mut sim, &rules, None, 2, &mut FrameEffects::default());
-            let unit = sim.substrate.entities.get(1).unwrap();
             assert_eq!(
-                unit.body_facing_current(sim.session.binary_frame()),
+                sim.substrate
+                    .entities
+                    .body_facing_current(1, sim.session.binary_frame())
+                    .unwrap(),
                 integer(&expected["current_facing"]) as u16,
                 "{name}"
             );
+            let unit = sim.substrate.entities.get(1).unwrap();
             let drive = unit
                 .locomotor
                 .as_ref()
@@ -1275,7 +1391,7 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                rt(&sim.substrate.entities, 2).state,
+                rt(&sim.substrate.entities, 2).state(),
                 BunkerState::TrackStep,
                 "{name}"
             );
@@ -1361,7 +1477,10 @@ mod tests {
             2,
             &mut crate::sim::world::FrameEffects::default(),
         );
-        assert_eq!(rt(&sim.substrate.entities, 2).state, BunkerState::ClearWait);
+        assert_eq!(
+            rt(&sim.substrate.entities, 2).state(),
+            BunkerState::ClearWait
+        );
 
         // ClearWait -> TurnToBuilding, including matching raw coordinates.
         update_bunker(
@@ -1372,20 +1491,19 @@ mod tests {
             &mut crate::sim::world::FrameEffects::default(),
         );
         assert_eq!(
-            rt(&sim.substrate.entities, 2).state,
+            rt(&sim.substrate.entities, 2).state(),
             BunkerState::TurnToBuilding
         );
 
         // Let the facing owner finish, then enter TrackStep even at the centre.
-        let session = &mut *sim.session;
+        let session = &mut sim.session;
         session.set_binary_frame_for_test(
             session.binary_frame()
                 + u32::from(
                     sim.substrate
                         .entities
-                        .get(1)
+                        .body_facing(1)
                         .unwrap()
-                        .body_facing
                         .timer_duration(),
                 ),
         );
@@ -1396,7 +1514,10 @@ mod tests {
             2,
             &mut crate::sim::world::FrameEffects::default(),
         );
-        assert_eq!(rt(&sim.substrate.entities, 2).state, BunkerState::TrackStep);
+        assert_eq!(
+            rt(&sim.substrate.entities, 2).state(),
+            BunkerState::TrackStep
+        );
 
         // This is a bounded state-machine test: supply track completion through
         // its owner. It does not execute or claim the Drive Process chain.
@@ -1411,14 +1532,12 @@ mod tests {
             2,
             &mut crate::sim::world::FrameEffects::default(),
         );
-        assert_eq!(rt(&sim.substrate.entities, 2).state, BunkerState::TurnSouth);
         assert_eq!(
-            sim.substrate
-                .entities
-                .get(1)
-                .unwrap()
-                .body_facing
-                .destination(),
+            rt(&sim.substrate.entities, 2).state(),
+            BunkerState::TurnSouth
+        );
+        assert_eq!(
+            sim.substrate.entities.body_facing(1).unwrap().destination(),
             SOUTH_FACING
         );
 
@@ -1426,9 +1545,8 @@ mod tests {
         let frame = sim.session.binary_frame();
         sim.substrate
             .entities
-            .get_mut(1)
+            .body_facing_mut(1)
             .unwrap()
-            .body_facing
             .snap(SOUTH_FACING, frame);
 
         // TurnSouth -> WallsUp: state 4 raises the walls and returns
@@ -1440,7 +1558,7 @@ mod tests {
             2,
             &mut crate::sim::world::FrameEffects::default(),
         );
-        assert_eq!(rt(&sim.substrate.entities, 2).state, BunkerState::WallsUp);
+        assert_eq!(rt(&sim.substrate.entities, 2).state(), BunkerState::WallsUp);
         assert_eq!(
             sim.substrate.entities.get(2).unwrap().bunker.occupant(),
             None
@@ -1455,7 +1573,10 @@ mod tests {
             2,
             &mut crate::sim::world::FrameEffects::default(),
         );
-        assert_eq!(rt(&sim.substrate.entities, 2).state, BunkerState::Occupied);
+        assert_eq!(
+            rt(&sim.substrate.entities, 2).state(),
+            BunkerState::Occupied
+        );
         assert_eq!(
             sim.substrate.entities.get(2).unwrap().bunker.occupant(),
             Some(1)
@@ -1465,19 +1586,13 @@ mod tests {
             BunkerLink::Installed(2)
         );
         assert!(
-            sim.substrate
-                .entities
-                .get(1)
-                .unwrap()
-                .seldom
-                .in_logic_vector
-                .is_member(),
+            sim.in_logic_vector(1),
             "installed unit remains in LogicVector"
         );
-        let installed = sim.substrate.entities.get(1).unwrap();
-        assert!(installed.lifecycle.object_alive());
-        assert!(!installed.lifecycle.in_limbo());
-        assert!(installed.lifecycle.cell_marked());
+        let installed_status = sim.substrate.entities.status(1).unwrap();
+        assert!(installed_status.is_object_alive());
+        assert!(!installed_status.in_limbo());
+        assert!(installed_status.cell_marked());
         assert_eq!(
             sim.bunker_wall_events.iter().filter(|e| e.up).count(),
             1,
@@ -1515,7 +1630,7 @@ mod tests {
 
             tick(&mut sim);
             assert_eq!(
-                rt(&sim.substrate.entities, 2).state,
+                rt(&sim.substrate.entities, 2).state(),
                 waiting,
                 "not in its cell"
             );
@@ -1532,7 +1647,7 @@ mod tests {
             ));
             tick(&mut sim);
             assert_eq!(
-                rt(&sim.substrate.entities, 2).state,
+                rt(&sim.substrate.entities, 2).state(),
                 waiting,
                 "still moving"
             );
@@ -1551,7 +1666,7 @@ mod tests {
                     .store_track_head(movement::track_process::TrackFamily::Drive, None,)
             );
             tick(&mut sim);
-            assert_eq!(rt(&sim.substrate.entities, 2).state, next);
+            assert_eq!(rt(&sim.substrate.entities, 2).state(), next);
         }
     }
 
@@ -1567,7 +1682,7 @@ mod tests {
         // No radio contact and no installed occupant.
         set_state(&mut sim.substrate, 2, BunkerState::Idle);
         update_bunker(&mut sim, &rules, None, 2, &mut FrameEffects::default());
-        assert_eq!(rt(&sim.substrate.entities, 2).state, BunkerState::Idle);
+        assert_eq!(rt(&sim.substrate.entities, 2).state(), BunkerState::Idle);
         assert_eq!(
             sim.substrate
                 .entities
@@ -1579,7 +1694,7 @@ mod tests {
             None
         );
         assert_eq!(
-            sim.substrate.entities.get(2).unwrap().mission.queued(),
+            sim.substrate.entities.mission(2).unwrap().queued(),
             crate::sim::mission::MissionId::from_known(crate::sim::mission::MissionType::Guard)
         );
     }
@@ -1609,7 +1724,10 @@ mod tests {
         prepare_install(&mut sim.substrate, 2, BunkerState::Idle);
 
         update_bunker(&mut sim, &rules, None, 2, &mut FrameEffects::default());
-        assert_eq!(rt(&sim.substrate.entities, 2).state, BunkerState::ClearWait);
+        assert_eq!(
+            rt(&sim.substrate.entities, 2).state(),
+            BunkerState::ClearWait
+        );
         assert!(
             sim.substrate
                 .entities
@@ -1639,7 +1757,7 @@ mod tests {
             .set_nav_com_for_test(None);
         update_bunker(&mut sim, &rules, None, 2, &mut FrameEffects::default());
         assert_eq!(
-            rt(&sim.substrate.entities, 2).state,
+            rt(&sim.substrate.entities, 2).state(),
             BunkerState::ClearWait,
             "waits while an object holds an occupy cell"
         );
@@ -1658,7 +1776,7 @@ mod tests {
         sim.substrate.occupancy.remove(11, 11, 3);
         update_bunker(&mut sim, &rules, None, 2, &mut FrameEffects::default());
         assert_eq!(
-            rt(&sim.substrate.entities, 2).state,
+            rt(&sim.substrate.entities, 2).state(),
             BunkerState::TurnToBuilding
         );
     }

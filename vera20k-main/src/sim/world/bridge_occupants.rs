@@ -156,8 +156,8 @@ impl BridgeOccupantHost for Occupants<'_, '_> {
                 .sim
                 .substrate
                 .entities
-                .get(id)
-                .map_or(0, |e| e.health.current()),
+                .health(id)
+                .map_or(0, |h| h.current()),
             CellObjectMember::Terrain(id) => self
                 .live
                 .sim
@@ -204,12 +204,12 @@ impl BridgeOccupantHost for Occupants<'_, '_> {
                     distance_leptons: 0,
                     warhead_ref: warhead,
                     near_center_ic_isolation_eligible: false,
+                    ignore_defenses: true,
                 };
-                self.live.sim.commit_direct_terrain_damage_receiver(
+                self.live.sim.commit_direct_damage_receiver(
                     self.live.rules,
                     Some(self.live.rules.overlay_registry()),
                     event,
-                    true,
                     &mut self.live.frame_effects,
                 );
             }
