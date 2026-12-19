@@ -263,7 +263,7 @@ fn version_labels<'a>(
 
 /// HRA20K's stamp on the right panel's red ornament between the warning
 /// monitor and the first button: the port's name and app version
-/// ([`port_branding`]) on one line, centred on the panel, 41 shell pixels
+/// ([`port_branding`]) on one line, centred on the panel, 52 shell pixels
 /// under the monitor (the middle of the ornament's lower disc).
 fn port_stamp_draw(
     font: &crate::render::bit_font::BitFont,
@@ -272,7 +272,7 @@ fn port_stamp_draw(
     use crate::app::frontend::port_branding::MENU_LINE;
     let scale = layout.scale.factor();
     let monitor = layout.warning_monitor;
-    let top = monitor.y + monitor.h + (41.0 * scale).round() as i32;
+    let top = monitor.y + monitor.h + (52.0 * scale).round() as i32;
     let pad = (6.0 * scale).round() as i32;
     let rect = crate::render::shell_text::TextRect {
         x: layout.right_panel.top.x + pad,
