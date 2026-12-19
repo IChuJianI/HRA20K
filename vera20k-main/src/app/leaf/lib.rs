@@ -75,6 +75,7 @@ pub mod app {
         pub mod fullscreen_movie;
         pub mod legal_roll;
         pub mod movies_page;
+        pub mod port_branding;
         pub mod shell_art;
         pub mod shell_layout;
         pub mod shell_pass;
