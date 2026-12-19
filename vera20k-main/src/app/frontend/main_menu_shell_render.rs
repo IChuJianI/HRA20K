@@ -221,23 +221,26 @@ pub fn shell_reveal_path_a(window: Kind1RevealWindow) -> PathAReveal {
 
 /// 0xE2's own statics. VERA difference: gamemd prints "<GUI:Version>
 /// <VERSION.TXT>" on the version line, a fixed "1.001TUC" in every build;
-/// this line names the release instead, on the status line's baseline rather
-/// than gamemd's version-line top, so the two bottom texts line up. HRA20K
-/// draws its own two-line stamp there instead ([`port_stamp_draw`]); the
-/// teardown slide leaves the line blank.
+/// this line names the VERA20K release instead, the version players report
+/// and updates compare, on the status line's baseline rather than gamemd's
+/// version-line top, so the two bottom texts line up. The teardown slide
+/// leaves it blank.
 fn version_labels<'a>(
     build_stamp: &'a str,
     mods: &Mods,
     layout: &MainMenuShellLayout,
 ) -> Vec<PaintLabel<'a>> {
-    // The engine's own stamp stays the update/log identity; the line shows
-    // the port's marks instead.
-    let _ = build_stamp;
     let version_rect = RectPx {
         y: layout.tooltip_line.y,
         ..layout.version_line
     };
-    let mut out = Vec::new();
+    let mut out = vec![PaintLabel {
+        text: build_stamp.into(),
+        rect: version_rect,
+        align: ShellAlign::H_CENTER,
+        rgb: SHELL_TEXT_RGB_ENABLED,
+        path_a_reveal: None,
+    }];
     // VERA: the mod in use (`app::mods`), on the same line, between the
     // status help and the right panel. Retail 640x480 has no room there.
     if let Some(active) = mods.active() {
@@ -256,38 +259,6 @@ fn version_labels<'a>(
         }
     }
     out
-}
-
-/// HRA20K's two-line stamp at the main menu's bottom-right corner, on the
-/// right panel's bottom cap where the retail version line sits: the port's
-/// name and app version ([`port_branding`]), then what the port is. The cap
-/// between the Exit cell and the screen's bottom edge is 23 shell pixels
-/// tall, so both lines draw at 0.65 of the shell scale (two 17-pixel cells
-/// stacked from the old version line's top).
-fn port_stamp_draw(
-    font: &crate::render::bit_font::BitFont,
-    layout: &MainMenuShellLayout,
-) -> crate::render::shell_text::ShellTextDraw {
-    use crate::app::frontend::port_branding::{MENU_LINE, MENU_TAGLINE};
-    let cap_bottom = layout.right_panel.bottom.y + layout.right_panel.bottom.h;
-    let y = layout.tooltip_line.y;
-    let rect = crate::render::shell_text::TextRect {
-        x: layout.version_line.x,
-        y,
-        w: layout.version_line.w.max(0) as u32,
-        h: (cap_bottom - y).max(0) as u32,
-    };
-    let text = format!("{MENU_LINE}\n{MENU_TAGLINE}");
-    crate::render::shell_text::draw_in_rect_scaled(
-        font,
-        &text,
-        rect,
-        crate::render::shell_paint::SHELL_TEXT_RGB_ENABLED,
-        ShellAlign::H_CENTER,
-        [0.0, 0.0],
-        crate::render::shell_paint::TEXT_DEPTH,
-        layout.scale.factor() * 0.65,
-    )
 }
 
 /// The MNSCRN parent background of a right-panel shell at `screen_w` x
@@ -963,10 +934,6 @@ fn render_main_menu(
         .extend(movie_draw(main_menu.movie(), page.movie).filter(|_| movie_shown));
     if !backdrop && !leaving {
         frame.labels = version_labels(build_stamp, mods, &layout);
-        frame
-            .over
-            .texts
-            .push(port_stamp_draw(&renderer.bit_font, &layout));
     }
     frame.cursor = !boxed;
     encode_family_page(
