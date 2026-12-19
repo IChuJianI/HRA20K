@@ -801,6 +801,8 @@ impl LauncherOptionsLayout {
             LauncherButton::InGameKeyboard | LauncherButton::InGameSound => !self.has_match_tabs(),
             LauncherButton::CheckForUpdates
             | LauncherButton::EditLayout
+            | LauncherButton::ImportSave
+            | LauncherButton::ExportSave
             | LauncherButton::SetWindowSize
             | LauncherButton::InGameExperimental => true,
             _ => false,
