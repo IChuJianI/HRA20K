@@ -16,7 +16,8 @@ use winit::keyboard::Key;
 
 use crate::app::cheat_panel::{
     AiComputerEntry, CheatPanelAction, CheatPanelSnapshot, CheatPanelState, CheatPanelTheme,
-    CheatTab, PanelRect, SpawnHouseEntry, SuperweaponStatusEntry, ai_difficulty_label,
+    CheatTab, PanelRect, SpawnHouseEntry, SuperweaponStatusEntry, ai_difficulty_label, localized,
+    simplified_chinese,
 };
 use crate::app::input::chat::SpawnOrder;
 use crate::app::input::state::MatchInputState;
@@ -309,11 +310,26 @@ pub fn service(
         .skirmish_spawn()
         .map(|order| {
             if let Some(target) = order.target_label() {
+                if simplified_chinese() {
+                    format!(
+                        "点击地图：{}x {} -> {}（右键/Esc 取消）",
+                        order.count(),
+                        order.type_id(),
+                        target
+                    )
+                } else {
+                    format!(
+                        "CLICK MAP: {}x {} -> {} (Right-click/Esc cancels)",
+                        order.count(),
+                        order.type_id(),
+                        target
+                    )
+                }
+            } else if simplified_chinese() {
                 format!(
-                    "CLICK MAP: {}x {} -> {} (Right-click/Esc cancels)",
+                    "点击地图：{}x {}（右键/Esc 取消）",
                     order.count(),
-                    order.type_id(),
-                    target
+                    order.type_id()
                 )
             } else {
                 format!(
@@ -336,7 +352,11 @@ pub fn service(
                 .map(|section| {
                     let label =
                         resolve_superweapon_label_by_id(&rt.resources.rules, strings, section);
-                    format!("CLICK MAP: Fire {label} (Right-click cancels)")
+                    if simplified_chinese() {
+                        format!("点击地图：发射 {label}（右键取消）")
+                    } else {
+                        format!("CLICK MAP: Fire {label} (Right-click cancels)")
+                    }
                 })
         });
 
@@ -516,9 +536,16 @@ fn build_house_snapshot(
             HouseUiName::Handle(handle) if !handle.trim().is_empty() => handle.clone(),
             HouseUiName::Computer => {
                 ai_counter += 1;
-                match country_label.as_deref() {
-                    Some(country) => format!("AI #{ai_counter} ({country})"),
-                    None => format!("AI #{ai_counter}"),
+                if simplified_chinese() {
+                    match country_label.as_deref() {
+                        Some(country) => format!("电脑 #{ai_counter}（{country}）"),
+                        None => format!("电脑 #{ai_counter}"),
+                    }
+                } else {
+                    match country_label.as_deref() {
+                        Some(country) => format!("AI #{ai_counter} ({country})"),
+                        None => format!("AI #{ai_counter}"),
+                    }
                 }
             }
             HouseUiName::Csf(csf_key) => strings
@@ -531,11 +558,20 @@ fn build_house_snapshot(
             }
         };
         let display_name = if is_local {
-            match country_label.as_deref() {
-                Some(country) if !base_label.eq_ignore_ascii_case(country) => {
-                    format!("Me ({country})")
+            if simplified_chinese() {
+                match country_label.as_deref() {
+                    Some(country) if !base_label.eq_ignore_ascii_case(country) => {
+                        format!("我（{country}）")
+                    }
+                    _ => format!("我（{base_label}）"),
                 }
-                _ => format!("Me ({base_label})"),
+            } else {
+                match country_label.as_deref() {
+                    Some(country) if !base_label.eq_ignore_ascii_case(country) => {
+                        format!("Me ({country})")
+                    }
+                    _ => format!("Me ({base_label})"),
+                }
             }
         } else {
             base_label.clone()
@@ -748,9 +784,16 @@ fn handle_input_action(
                 input.clear_targeting_mode();
                 input.armed_super_weapon_building_mut().clear();
             }
-            let status = match target_label.as_deref() {
-                Some(label) => format!("Click map: {count}x {resolved} -> {label}"),
-                None => format!("Click map to place {count}x {resolved}"),
+            let status = if simplified_chinese() {
+                match target_label.as_deref() {
+                    Some(label) => format!("点击地图：{count}x {resolved} -> {label}"),
+                    None => format!("点击地图：放置 {count}x {resolved}"),
+                }
+            } else {
+                match target_label.as_deref() {
+                    Some(label) => format!("Click map: {count}x {resolved} -> {label}"),
+                    None => format!("Click map to place {count}x {resolved}"),
+                }
             };
             *input.skirmish_spawn_slot_mut() = Some(SpawnOrder::new_for_house(
                 resolved,
@@ -771,7 +814,10 @@ fn handle_input_action(
             {
                 input.clear_targeting_mode();
                 input.armed_super_weapon_building_mut().clear();
-                panel.set_status("Superweapon targeting cancelled");
+                panel.set_status(localized(
+                    "已取消超级武器瞄准",
+                    "Superweapon targeting cancelled",
+                ));
             }
         }
         sim_mutating => {
@@ -794,6 +840,14 @@ fn close_unmodified_recording(ctx: &mut CheatApplyContext<'_>) {
     }
 }
 
+fn denied(err: impl std::fmt::Display) -> String {
+    if simplified_chinese() {
+        format!("拒绝：{err}")
+    } else {
+        format!("Denied: {err}")
+    }
+}
+
 fn apply_flags(ctx: &mut CheatApplyContext<'_>, mutate: impl FnOnce(&mut CheatFlags)) {
     close_unmodified_recording(ctx);
     let Some(rt) = ctx.sim_runtime.write_sim(SimWrite::Debug) else {
@@ -802,7 +856,7 @@ fn apply_flags(ctx: &mut CheatApplyContext<'_>, mutate: impl FnOnce(&mut CheatFl
     let mut flags = rt.simulation.cheat_flags();
     mutate(&mut flags);
     if let Err(err) = rt.simulation.set_cheat_flags(flags) {
-        ctx.panel.set_status(format!("Denied: {err}"));
+        ctx.panel.set_status(denied(err));
         return;
     }
     rt.simulation.apply_debug_tools(&rt.resources.rules);
@@ -843,7 +897,9 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                     .home_runtime()
                     .is_none_or(|rt| !rt.simulation.trainer_can_promote_selected())
             {
-                ctx.panel.set_status("No selected units to promote".to_owned());
+                ctx.panel.set_status(
+                    localized("没有可晋升的已选单位", "No selected units to promote").to_owned(),
+                );
                 return;
             }
             close_unmodified_recording(ctx);
@@ -854,16 +910,30 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                 Ok(()) => {
                     rt.simulation.apply_debug_tools(&rt.resources.rules);
                     let msg = match trainer_action {
-                        TrainerAction::HealAll => "Healed all friendly units & buildings",
-                        TrainerAction::VeteranAll => "Promoted all friendly units to Elite",
-                        TrainerAction::PromoteSelected => "Promoted selected units to Elite",
-                        TrainerAction::SuperweaponsReady => "Charged all superweapons to Ready",
-                        TrainerAction::RevealMapOnce => "Revealed entire map",
+                        TrainerAction::HealAll => localized(
+                            "已治疗全部友军单位与建筑",
+                            "Healed all friendly units & buildings",
+                        ),
+                        TrainerAction::VeteranAll => localized(
+                            "全部友军单位已晋升为精英",
+                            "Promoted all friendly units to Elite",
+                        ),
+                        TrainerAction::PromoteSelected => localized(
+                            "所选单位已晋升为精英",
+                            "Promoted selected units to Elite",
+                        ),
+                        TrainerAction::SuperweaponsReady => localized(
+                            "所有超级武器已就绪",
+                            "Charged all superweapons to Ready",
+                        ),
+                        TrainerAction::RevealMapOnce => {
+                            localized("已显示整张地图", "Revealed entire map")
+                        }
                     };
                     ctx.panel.set_status(msg);
                 }
                 Err(err) => {
-                    ctx.panel.set_status(format!("Denied: {err}"));
+                    ctx.panel.set_status(denied(err));
                 }
             }
         }
@@ -874,11 +944,14 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
             };
             match rt.simulation.trainer_add_credits(amount) {
                 Ok(balance) => {
-                    ctx.panel
-                        .set_status(format!("Added {amount} credits (total: {balance})"));
+                    ctx.panel.set_status(if simplified_chinese() {
+                        format!("已增加 {amount} 资金（总计：{balance}）")
+                    } else {
+                        format!("Added {amount} credits (total: {balance})")
+                    });
                 }
                 Err(err) => {
-                    ctx.panel.set_status(format!("Denied: {err}"));
+                    ctx.panel.set_status(denied(err));
                 }
             }
         }
@@ -894,10 +967,14 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                         flags.money_target = balance.clamp(0, MAX_MONEY_TARGET);
                         let _ = rt.simulation.set_cheat_flags(flags);
                     }
-                    ctx.panel.set_status(format!("Credits set to {balance}"));
+                    ctx.panel.set_status(if simplified_chinese() {
+                        format!("资金已设为 {balance}")
+                    } else {
+                        format!("Credits set to {balance}")
+                    });
                 }
                 Err(err) => {
-                    ctx.panel.set_status(format!("Denied: {err}"));
+                    ctx.panel.set_status(denied(err));
                 }
             }
         }
@@ -918,7 +995,8 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                     Some((sw.id.clone(), display_name, one_time, needs_target))
                 })
             else {
-                ctx.panel.set_status("Superweapon unavailable");
+                ctx.panel
+                    .set_status(localized("超级武器不可用", "Superweapon unavailable"));
                 return;
             };
             close_unmodified_recording(ctx);
@@ -932,7 +1010,7 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
             ) {
                 Ok(id) => id,
                 Err(err) => {
-                    ctx.panel.set_status(format!("Denied: {err}"));
+                    ctx.panel.set_status(denied(err));
                     return;
                 }
             };
@@ -965,7 +1043,11 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                     );
                 }
                 ctx.input.arm_super_weapon(section);
-                ctx.panel.set_status(format!("Click map to fire {display_name}"));
+                ctx.panel.set_status(if simplified_chinese() {
+                    format!("点击地图以发射 {display_name}")
+                } else {
+                    format!("Click map to fire {display_name}")
+                });
             } else {
                 ctx.input.clear_targeting_mode();
                 if let Some(owner_name) = owner_name.as_deref() {
@@ -979,7 +1061,11 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                         (0, 0),
                     );
                 }
-                ctx.panel.set_status(format!("Launched {display_name}"));
+                ctx.panel.set_status(if simplified_chinese() {
+                    format!("已发射 {display_name}")
+                } else {
+                    format!("Launched {display_name}")
+                });
             }
         }
         CheatPanelAction::GrantSuperweapon { sw_id } => {
@@ -990,7 +1076,8 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                 let sw = trainer_superweapon_launchable(&rt.resources.rules, &sw_id)?;
                 Some((sw.id.clone(), resolve_superweapon_label(sw, ctx.strings)))
             }) else {
-                ctx.panel.set_status("Superweapon unavailable");
+                ctx.panel
+                    .set_status(localized("超级武器不可用", "Superweapon unavailable"));
                 return;
             };
             close_unmodified_recording(ctx);
@@ -1002,11 +1089,14 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                 .trainer_grant_superweapon(&section, false, &rt.resources.rules)
             {
                 Ok(_) => {
-                    ctx.panel
-                        .set_status(format!("Granted {display_name} to sidebar (Ready)"));
+                    ctx.panel.set_status(if simplified_chinese() {
+                        format!("已将 {display_name} 加入侧栏（就绪）")
+                    } else {
+                        format!("Granted {display_name} to sidebar (Ready)")
+                    });
                 }
                 Err(err) => {
-                    ctx.panel.set_status(format!("Denied: {err}"));
+                    ctx.panel.set_status(denied(err));
                 }
             }
         }
@@ -1021,7 +1111,11 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
             };
             if !has_grant {
                 ctx.panel
-                    .set_status(format!("{display_name} is not trainer-granted"));
+                    .set_status(if simplified_chinese() {
+                    format!("{display_name} 不是由作弊器授予的")
+                } else {
+                    format!("{display_name} is not trainer-granted")
+                });
                 return;
             }
             close_unmodified_recording(ctx);
@@ -1053,19 +1147,29 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                         ctx.input.armed_super_weapon_building_mut().clear();
                     }
                     if still_active {
-                        ctx.panel.set_status(format!(
-                            "Kept {display_name} (active from building or mission)"
-                        ));
+                        ctx.panel.set_status(if simplified_chinese() {
+                            format!("保留 {display_name}（由建筑或任务激活）")
+                        } else {
+                            format!("Kept {display_name} (active from building or mission)")
+                        });
                     } else {
-                        ctx.panel.set_status(format!("Removed {display_name}"));
+                        ctx.panel.set_status(if simplified_chinese() {
+                            format!("已移除 {display_name}")
+                        } else {
+                            format!("Removed {display_name}")
+                        });
                     }
                 }
                 Ok(false) => {
                     ctx.panel
-                        .set_status(format!("{display_name} is not trainer-granted"));
+                        .set_status(if simplified_chinese() {
+                    format!("{display_name} 不是由作弊器授予的")
+                } else {
+                    format!("{display_name} is not trainer-granted")
+                });
                 }
                 Err(err) => {
-                    ctx.panel.set_status(format!("Denied: {err}"));
+                    ctx.panel.set_status(denied(err));
                 }
             }
         }
@@ -1080,7 +1184,8 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                         .any(|id| trainer_superweapon_launchable(&rt.resources.rules, id).is_some())
             });
             if !has_any {
-                ctx.panel.set_status("No superweapons in active rules");
+                ctx.panel
+                    .set_status(localized("当前规则没有超级武器", "No superweapons in active rules"));
                 return;
             }
             close_unmodified_recording(ctx);
@@ -1089,11 +1194,14 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
             };
             match rt.simulation.trainer_grant_all_superweapons(&rt.resources.rules) {
                 Ok(count) => {
-                    ctx.panel
-                        .set_status(format!("Granted {count} superweapons to sidebar (Ready)"));
+                    ctx.panel.set_status(if simplified_chinese() {
+                        format!("已将 {count} 个超级武器加入侧栏（就绪）")
+                    } else {
+                        format!("Granted {count} superweapons to sidebar (Ready)")
+                    });
                 }
                 Err(err) => {
-                    ctx.panel.set_status(format!("Denied: {err}"));
+                    ctx.panel.set_status(denied(err));
                 }
             }
         }
@@ -1103,8 +1211,10 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                 .runtime()
                 .is_some_and(|rt| rt.simulation.has_any_trainer_granted_superweapon());
             if !has_granted {
-                ctx.panel
-                    .set_status("No trainer-granted superweapons to clear");
+                ctx.panel.set_status(localized(
+                    "没有可清除的作弊器授予超级武器",
+                    "No trainer-granted superweapons to clear",
+                ));
                 return;
             }
             close_unmodified_recording(ctx);
@@ -1130,11 +1240,14 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                         ctx.input.clear_targeting_mode();
                         ctx.input.armed_super_weapon_building_mut().clear();
                     }
-                    ctx.panel
-                        .set_status(format!("Cleared {count} trainer-granted superweapon(s)"));
+                    ctx.panel.set_status(if simplified_chinese() {
+                        format!("已清除 {count} 个作弊器授予的超级武器")
+                    } else {
+                        format!("Cleared {count} trainer-granted superweapon(s)")
+                    });
                 }
                 Err(err) => {
-                    ctx.panel.set_status(format!("Denied: {err}"));
+                    ctx.panel.set_status(denied(err));
                 }
             }
         }
@@ -1150,15 +1263,19 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
             let current = match rt.simulation.trainer_ai_difficulty(&house_key) {
                 Ok(current) => current,
                 Err(err) => {
-                    ctx.panel.set_status(format!("Denied: {err}"));
+                    ctx.panel.set_status(denied(err));
                     return;
                 }
             };
             if current == difficulty {
-                ctx.panel.set_status(format!(
-                    "AI {house_key}: {} already",
-                    ai_difficulty_label(difficulty)
-                ));
+                ctx.panel.set_status(if simplified_chinese() {
+                    format!("电脑 {house_key}：已是{}", ai_difficulty_label(difficulty))
+                } else {
+                    format!(
+                        "AI {house_key}: {} already",
+                        ai_difficulty_label(difficulty)
+                    )
+                });
                 return;
             }
             close_unmodified_recording(ctx);
@@ -1172,11 +1289,12 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                 difficulty,
                 &rt.resources.rules,
             ) {
-                Ok(_) => ctx.panel.set_status(format!(
-                    "AI {house_key}: {}",
-                    ai_difficulty_label(difficulty)
-                )),
-                Err(err) => ctx.panel.set_status(format!("Denied: {err}")),
+                Ok(_) => ctx.panel.set_status(if simplified_chinese() {
+                    format!("电脑 {house_key}：{}", ai_difficulty_label(difficulty))
+                } else {
+                    format!("AI {house_key}: {}", ai_difficulty_label(difficulty))
+                }),
+                Err(err) => ctx.panel.set_status(denied(err)),
             }
         }
         CheatPanelAction::ArmMapSpawn {
@@ -1204,9 +1322,16 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                 ctx.input.clear_targeting_mode();
                 ctx.input.armed_super_weapon_building_mut().clear();
             }
-            let status = match target_label.as_deref() {
-                Some(label) => format!("Click map: {count}x {resolved} -> {label}"),
-                None => format!("Click map to place {count}x {resolved}"),
+            let status = if simplified_chinese() {
+                match target_label.as_deref() {
+                    Some(label) => format!("点击地图：{count}x {resolved} -> {label}"),
+                    None => format!("点击地图：放置 {count}x {resolved}"),
+                }
+            } else {
+                match target_label.as_deref() {
+                    Some(label) => format!("Click map: {count}x {resolved} -> {label}"),
+                    None => format!("Click map to place {count}x {resolved}"),
+                }
             };
             *ctx.input.skirmish_spawn_slot_mut() = Some(SpawnOrder::new_for_house(
                 resolved,
@@ -1255,7 +1380,13 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                         type_id,
                     }),
                     Some(label),
-                ) => format!("Spawned {placed}/{requested} {type_id} for {label}"),
+                ) => {
+                    if simplified_chinese() {
+                        format!("已生成 {placed}/{requested} 个 {type_id}，给予 {label}")
+                    } else {
+                        format!("Spawned {placed}/{requested} {type_id} for {label}")
+                    }
+                }
                 _ => format_spawn_result(result),
             };
             ctx.panel.set_status(status);
@@ -1272,7 +1403,10 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
             {
                 ctx.input.clear_targeting_mode();
                 ctx.input.armed_super_weapon_building_mut().clear();
-                ctx.panel.set_status("Superweapon targeting cancelled");
+                ctx.panel.set_status(localized(
+                    "已取消超级武器瞄准",
+                    "Superweapon targeting cancelled",
+                ));
             }
         }
         CheatPanelAction::ResetAll => {
@@ -1298,8 +1432,10 @@ fn apply_action(ctx: &mut CheatApplyContext<'_>, action: CheatPanelAction) {
                 ctx.input.clear_targeting_mode();
                 ctx.input.armed_super_weapon_building_mut().clear();
             }
-            ctx.panel
-                .set_status("All cheats and granted superweapons reset");
+            ctx.panel.set_status(localized(
+                "所有作弊与已授予的超级武器已重置",
+                "All cheats and granted superweapons reset",
+            ));
         }
     }
 }
@@ -1351,42 +1487,47 @@ fn armed_matches_or_pairs_with(
 }
 
 fn summarize_flags(flags: CheatFlags) -> String {
+    let zh = simplified_chinese();
     let mut active = Vec::new();
     if flags.infinite_money {
-        active.push("InfMoney");
+        active.push(localized("无限金钱", "InfMoney"));
     }
     if flags.infinite_power {
-        active.push("InfPower");
+        active.push(localized("无限电力", "InfPower"));
     }
     if flags.instant_build {
-        active.push("InstantBuild");
+        active.push(localized("瞬间建造", "InstantBuild"));
     }
     if flags.build_anywhere {
-        active.push("BuildAnywhere");
+        active.push(localized("随处建造", "BuildAnywhere"));
     }
     if flags.tech_all {
-        active.push("AllTech");
+        active.push(localized("解锁科技", "AllTech"));
     }
     if flags.tech_boost {
-        active.push("MaxTech");
+        active.push(localized("最高科技", "MaxTech"));
     }
     if flags.reveal_map {
-        active.push("Reveal");
+        active.push(localized("显示全图", "Reveal"));
     }
     if flags.invincible {
-        active.push("Godmode");
+        active.push(localized("无敌", "Godmode"));
     }
     if flags.instant_superweapons {
-        active.push("InstantSW");
+        active.push(localized("武器即充", "InstantSW"));
     }
     if flags.infinite_ore {
-        active.push("InfOre");
+        active.push(localized("无限矿", "InfOre"));
     }
     if flags.ai_income_pct.is_some() {
-        active.push("AIIncome");
+        active.push(localized("AI收入", "AIIncome"));
     }
     if flags.damage_scale > 1 {
-        let mut msg = format!("Damage {}x", flags.damage_scale);
+        let mut msg = if zh {
+            format!("伤害 {}x", flags.damage_scale)
+        } else {
+            format!("Damage {}x", flags.damage_scale)
+        };
         if !active.is_empty() {
             msg.push_str(" | ");
             msg.push_str(&active.join(", "));
@@ -1394,7 +1535,9 @@ fn summarize_flags(flags: CheatFlags) -> String {
         return msg;
     }
     if active.is_empty() {
-        "All toggles Off".to_owned()
+        localized("所有开关已关闭", "All toggles Off").to_owned()
+    } else if zh {
+        format!("已开启：{}", active.join(", "))
     } else {
         format!("Active: {}", active.join(", "))
     }

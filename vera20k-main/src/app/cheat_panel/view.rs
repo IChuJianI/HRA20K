@@ -18,7 +18,7 @@ use crate::render::text_engine::Fit;
 use super::{
     AI_DIFFICULTY_ORDER, CheatPanelData, CheatPanelState, CheatPanelTheme, CheatTab, CheatToggle,
     HitTarget, PanelButton, PanelLayout, PanelRect, SPAWN_VISIBLE_ROWS, SUPER_VISIBLE_ROWS,
-    TextFieldId, ai_difficulty_label,
+    TextFieldId, ai_difficulty_label, localized, simplified_chinese,
 };
 
 pub const SOLID_POOL_KEY: &str = "cheat_panel_solid";
@@ -505,9 +505,13 @@ fn build_view(
         view.fill(led_rect, if active_count > 0 { LED_ON } else { LED_OFF });
         view.outline(led_rect, BLACK_SEAM, 1.0);
         let label = if active_count > 0 {
-            format!("CHEATS ({active_count})")
+            if simplified_chinese() {
+                format!("作弊 ({active_count})")
+            } else {
+                format!("CHEATS ({active_count})")
+            }
         } else {
-            "CHEATS".to_owned()
+            localized("作弊", "CHEATS").to_owned()
         };
         let shift = if pressed { s } else { 0.0 };
         view.text_at(
@@ -666,7 +670,7 @@ fn build_view(
             view,
             font,
             layout.cancel_spawn_btn,
-            "Cancel",
+            localized("取消", "Cancel"),
             HitTarget::Button(PanelButton::CancelSpawn),
             state,
             &pal,
@@ -698,7 +702,7 @@ fn build_view(
         view,
         font,
         layout.reset_btn,
-        "Reset All",
+        localized("全部重置", "Reset All"),
         HitTarget::Button(PanelButton::ResetAll),
         state,
         &pal,
@@ -717,7 +721,7 @@ fn draw_general_tab(
         font,
         layout.money_group,
         layout.money_group_header,
-        "CREDITS",
+        localized("资金", "CREDITS"),
         pal,
     );
     draw_text_field(
@@ -734,7 +738,7 @@ fn draw_general_tab(
         view,
         font,
         layout.money_add_btn,
-        "+Add",
+        localized("+增加", "+Add"),
         HitTarget::Button(PanelButton::MoneyAdd),
         state,
         pal,
@@ -744,7 +748,7 @@ fn draw_general_tab(
         view,
         font,
         layout.money_set_btn,
-        "Set",
+        localized("设定", "Set"),
         HitTarget::Button(PanelButton::MoneySet),
         state,
         pal,
@@ -754,7 +758,7 @@ fn draw_general_tab(
         view,
         font,
         layout.money_50k_btn,
-        "+50k",
+        localized("+5万", "+50k"),
         HitTarget::Button(PanelButton::MoneyQuick50k),
         state,
         pal,
@@ -764,7 +768,7 @@ fn draw_general_tab(
         view,
         font,
         layout.money_500k_btn,
-        "+500k",
+        localized("+50万", "+500k"),
         HitTarget::Button(PanelButton::MoneyQuick500k),
         state,
         pal,
@@ -775,7 +779,7 @@ fn draw_general_tab(
         font,
         layout.toggles_group,
         layout.toggles_group_header,
-        "CHEAT TOGGLES",
+        localized("作弊开关", "CHEAT TOGGLES"),
         pal,
     );
     for &(toggle, rect) in &layout.general_toggles {
@@ -794,7 +798,7 @@ fn draw_combat_tab(
         font,
         layout.damage_group,
         layout.damage_group_header,
-        "DAMAGE MULTIPLIER (1x - 100x)",
+        localized("伤害倍率 (1x - 100x)", "DAMAGE MULTIPLIER (1x - 100x)"),
         pal,
     );
     draw_button(
@@ -857,25 +861,34 @@ fn draw_combat_tab(
         font,
         layout.actions_group,
         layout.actions_group_header,
-        "INSTANT BATTLEFIELD ACTIONS",
+        localized("战场快捷操作", "INSTANT BATTLEFIELD ACTIONS"),
         pal,
     );
     let selected_label = if state.snapshot.selected_units > 0 {
-        format!("Selected -> Elite ({})", state.snapshot.selected_units)
+        if simplified_chinese() {
+            format!("所选升为精英 ({})", state.snapshot.selected_units)
+        } else {
+            format!("Selected -> Elite ({})", state.snapshot.selected_units)
+        }
     } else {
-        "Selected -> Elite".to_owned()
+        localized("所选升为精英", "Selected -> Elite").to_owned()
     };
     let buttons = [
-        (layout.heal_all_btn, "Heal All Friendly", PanelButton::HealAll, ButtonTone::Primary),
+        (
+            layout.heal_all_btn,
+            localized("治疗全部友军", "Heal All Friendly"),
+            PanelButton::HealAll,
+            ButtonTone::Primary,
+        ),
         (
             layout.superweapons_btn,
-            "Superweapons Ready",
+            localized("超级武器就绪", "Superweapons Ready"),
             PanelButton::SuperweaponsReady,
             ButtonTone::Normal,
         ),
         (
             layout.veteran_all_btn,
-            "All Units -> Elite",
+            localized("全部单位升精英", "All Units -> Elite"),
             PanelButton::VeteranAll,
             ButtonTone::Normal,
         ),
@@ -887,7 +900,7 @@ fn draw_combat_tab(
         ),
         (
             layout.reveal_once_btn,
-            "Reveal Map Once",
+            localized("显示全图一次", "Reveal Map Once"),
             PanelButton::RevealOnce,
             ButtonTone::Normal,
         ),
@@ -926,7 +939,7 @@ fn draw_superweapons_tab(
         font,
         layout.super_controls_group,
         layout.super_controls_header,
-        "SUPERWEAPON CONTROLS",
+        localized("超级武器控制", "SUPERWEAPON CONTROLS"),
         pal,
     );
     draw_toggle_card(
@@ -941,7 +954,7 @@ fn draw_superweapons_tab(
         view,
         font,
         layout.super_charge_all_btn,
-        "Charge",
+        localized("全部充能", "Charge"),
         HitTarget::Button(PanelButton::SuperweaponsReady),
         state,
         pal,
@@ -951,7 +964,7 @@ fn draw_superweapons_tab(
         view,
         font,
         layout.super_grant_all_btn,
-        "Grant All",
+        localized("全部给予", "Grant All"),
         HitTarget::Button(PanelButton::SuperGrantAll),
         state,
         pal,
@@ -961,7 +974,7 @@ fn draw_superweapons_tab(
         view,
         font,
         layout.super_clear_btn,
-        "Clear",
+        localized("清空", "Clear"),
         HitTarget::Button(PanelButton::SuperClearGranted),
         state,
         pal,
@@ -974,7 +987,10 @@ fn draw_superweapons_tab(
         font,
         layout.super_search_field,
         &state.super_search,
-        "Search superweapons (e.g. Nuke, Storm, Chrono)...",
+        localized(
+            "搜索超级武器（如 Nuke、Storm、Chrono）...",
+            "Search superweapons (e.g. Nuke, Storm, Chrono)...",
+        ),
         TextFieldId::SuperSearch,
         state,
         pal,
@@ -983,7 +999,7 @@ fn draw_superweapons_tab(
         view,
         font,
         layout.super_search_clear_btn,
-        "Clear",
+        localized("清除", "Clear"),
         HitTarget::Button(PanelButton::SuperSearchClear),
         state,
         pal,
@@ -995,9 +1011,12 @@ fn draw_superweapons_tab(
     let total = state.filtered_super_indices.len();
     if total == 0 {
         let empty_msg = if state.super_catalog.is_empty() {
-            "No launchable superweapons in active rules"
+            localized(
+                "当前规则没有可发射的超级武器",
+                "No launchable superweapons in active rules",
+            )
         } else {
-            "No matching superweapons"
+            localized("没有匹配的超级武器", "No matching superweapons")
         };
         view.text_at(
             font,
@@ -1066,12 +1085,12 @@ fn draw_superweapons_tab(
                 Some(st) if st.active && st.suspended => {
                     view.fill(pill, BANNER_BG);
                     view.outline(pill, BANNER_TRIM, 1.0);
-                    view.text_at(font, pill, "HELD", BANNER_TRIM, true);
+                    view.text_at(font, pill, localized("挂起", "HELD"), BANNER_TRIM, true);
                 }
                 Some(st) if st.active && st.ready => {
                     view.fill(pill, PRIMARY_BG);
                     view.outline(pill, LED_ON, 1.0);
-                    view.text_at(font, pill, "READY", LED_ON, true);
+                    view.text_at(font, pill, localized("就绪", "READY"), LED_ON, true);
                 }
                 Some(st) if st.active => {
                     view.fill(pill, LED_OFF_BG);
@@ -1132,13 +1151,21 @@ fn draw_superweapons_tab(
     let selected_entry = state.resolved_super_entry();
     let selected_status = selected_entry.and_then(|e| state.super_status(&e.id));
     let fire_label = match selected_entry {
-        Some(entry) => format!("FIRE: {}", entry.display_name),
-        None => "FIRE".to_owned(),
+        Some(entry) => {
+            if simplified_chinese() {
+                format!("发射：{}", entry.display_name)
+            } else {
+                format!("FIRE: {}", entry.display_name)
+            }
+        }
+        None => localized("发射", "FIRE").to_owned(),
     };
     let grant_label = match selected_status {
-        Some(st) if st.active && st.ready && !st.suspended => "ON SIDEBAR",
-        Some(st) if st.active => "READY NOW",
-        _ => "+ SIDEBAR",
+        Some(st) if st.active && st.ready && !st.suspended => {
+            localized("已在侧栏", "ON SIDEBAR")
+        }
+        Some(st) if st.active => localized("立即就绪", "READY NOW"),
+        _ => localized("+ 侧栏", "+ SIDEBAR"),
     };
     let revoke_tone = if selected_status.is_some_and(|st| st.trainer_granted) {
         ButtonTone::Danger
@@ -1169,7 +1196,7 @@ fn draw_superweapons_tab(
         view,
         font,
         layout.super_revoke_btn,
-        "REMOVE",
+        localized("移除", "REMOVE"),
         HitTarget::Button(PanelButton::SuperRevokeSelected),
         state,
         pal,
@@ -1191,7 +1218,10 @@ fn draw_spawn_tab(
         font,
         layout.spawn_search_field,
         &state.spawn_search,
-        "Search unit name or ID (e.g. ZEP, MTNK, Rhino)...",
+        localized(
+            "搜索单位名称或 ID（如 ZEP、MTNK、Rhino）...",
+            "Search unit name or ID (e.g. ZEP, MTNK, Rhino)...",
+        ),
         TextFieldId::SpawnSearch,
         state,
         pal,
@@ -1200,7 +1230,7 @@ fn draw_spawn_tab(
         view,
         font,
         layout.spawn_search_clear_btn,
-        "Clear",
+        localized("清除", "Clear"),
         HitTarget::Button(PanelButton::SpawnSearchClear),
         state,
         pal,
@@ -1233,7 +1263,10 @@ fn draw_spawn_tab(
         view.text_at(
             font,
             layout.spawn_list_box.inset(10.0 * s, 8.0 * s),
-            "No matching units (exact ID can still be spawned)",
+            localized(
+                "没有匹配的单位（仍可按 ID 精确生成）",
+                "No matching units (exact ID can still be spawned)",
+            ),
             TEXT_MUTED,
             false,
         );
@@ -1331,7 +1364,13 @@ fn draw_spawn_tab(
     }
 
     // Give-to (Owner) selector row with house colour swatch.
-    view.text_at(font, layout.spawn_owner_label, "Give to:", pal.section_text, false);
+    view.text_at(
+        font,
+        layout.spawn_owner_label,
+        localized("给予：", "Give to:"),
+        pal.section_text,
+        false,
+    );
     draw_button(
         view,
         font,
@@ -1358,7 +1397,7 @@ fn draw_spawn_tab(
         view,
         font,
         layout.spawn_owner_me_btn,
-        "Me",
+        localized("我", "Me"),
         HitTarget::Button(PanelButton::SpawnOwnerResetMe),
         state,
         pal,
@@ -1370,7 +1409,13 @@ fn draw_spawn_tab(
     );
 
     // Count input + 1..=2000 quick presets.
-    view.text_at(font, layout.spawn_count_label, "Count:", pal.section_text, false);
+    view.text_at(
+        font,
+        layout.spawn_count_label,
+        localized("数量：", "Count:"),
+        pal.section_text,
+        false,
+    );
     draw_text_field(
         view,
         font,
@@ -1403,9 +1448,22 @@ fn draw_spawn_tab(
     let resolved_id = state.resolved_spawn_id().unwrap_or("...");
     let click_label = match state.active_spawn_owner() {
         Some(owner) if !owner.is_local => {
-            format!("CLICK MAP: {current_count}x {resolved_id} -> {}", owner.display_name)
+            if simplified_chinese() {
+                format!("点击地图：{current_count}x {resolved_id} -> {}", owner.display_name)
+            } else {
+                format!(
+                    "CLICK MAP: {current_count}x {resolved_id} -> {}",
+                    owner.display_name
+                )
+            }
         }
-        _ => format!("CLICK MAP: {current_count}x {resolved_id}"),
+        _ => {
+            if simplified_chinese() {
+                format!("点击地图：{current_count}x {resolved_id}")
+            } else {
+                format!("CLICK MAP: {current_count}x {resolved_id}")
+            }
+        }
     };
     draw_button(
         view,
@@ -1421,7 +1479,7 @@ fn draw_spawn_tab(
         view,
         font,
         layout.spawn_at_base_btn,
-        "SPAWN AT BASE",
+        localized("在基地生成", "SPAWN AT BASE"),
         HitTarget::Button(PanelButton::SpawnAtBase),
         state,
         pal,
@@ -1440,14 +1498,18 @@ fn draw_ai_tab(
     let total = state.snapshot.ai_computers.len();
     // The header carries the total: a list cut at AI_VISIBLE_ROWS still tells
     // the player how many computers the match has.
-    let header = format!("COMPUTER PLAYERS ({total})");
+    let header = if simplified_chinese() {
+        format!("电脑玩家 ({total})")
+    } else {
+        format!("COMPUTER PLAYERS ({total})")
+    };
     view.group_box(font, layout.ai_group, layout.ai_group_header, &header, pal);
 
     if total == 0 {
         view.text_at(
             font,
             layout.ai_rows[0],
-            "No computer players in this match",
+            localized("本局没有电脑玩家", "No computer players in this match"),
             TEXT_MUTED,
             false,
         );
@@ -1535,7 +1597,7 @@ fn draw_owner_pill(
     view.sunken_crt(rect, hovered.then_some(RA2_YELLOW), pal);
     let (label, swatch_rgb, is_other) = match state.active_spawn_owner() {
         Some(entry) => (entry.display_name.as_str(), entry.color_rgb, !entry.is_local),
-        None => ("Me (Local Player)", [255, 224, 72], false),
+        None => (localized("我（本地玩家）", "Me (Local Player)"), [255, 224, 72], false),
     };
     let swatch_size = 13.0 * s;
     let swatch = PanelRect::new(
@@ -1686,7 +1748,11 @@ fn draw_toggle_card(
     view.text_at(
         font,
         pill,
-        if checked { "ON" } else { "OFF" },
+        if checked {
+            localized("开", "ON")
+        } else {
+            localized("关", "OFF")
+        },
         if checked { LED_ON } else { TEXT_MUTED },
         true,
     );

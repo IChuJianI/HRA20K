@@ -22,6 +22,19 @@ use crate::sim::house_state::HouseDifficulty;
 use crate::sim::skirmish_cheats::MAX_SPAWN_COUNT;
 use crate::util::time::{Duration, Instant};
 
+/// Whether the interface language is Simplified Chinese (`zh-CN`): the
+/// console's captions are written in English in the source and swapped for
+/// Simplified Chinese here.
+pub fn simplified_chinese() -> bool {
+    crate::i18n::selected_language() == "zh-CN"
+}
+
+/// The Simplified Chinese text when the interface language is Simplified
+/// Chinese, otherwise the English one.
+pub fn localized(zh: &'static str, en: &'static str) -> &'static str {
+    if simplified_chinese() { zh } else { en }
+}
+
 pub const SPAWN_VISIBLE_ROWS: usize = 7;
 pub const SUPER_VISIBLE_ROWS: usize = 6;
 /// The panel's fixed logical height fits this many computer rows; the rest are not drawn and the list does not scroll.
@@ -33,11 +46,11 @@ pub const AI_DIFFICULTY_ORDER: [HouseDifficulty; 3] = [
     HouseDifficulty::Hard,
 ];
 
-pub const fn ai_difficulty_label(difficulty: HouseDifficulty) -> &'static str {
+pub fn ai_difficulty_label(difficulty: HouseDifficulty) -> &'static str {
     match difficulty {
-        HouseDifficulty::Easy => "Easy",
-        HouseDifficulty::Normal => "Normal",
-        HouseDifficulty::Hard => "Hard",
+        HouseDifficulty::Easy => localized("简单", "Easy"),
+        HouseDifficulty::Normal => localized("普通", "Normal"),
+        HouseDifficulty::Hard => localized("困难", "Hard"),
     }
 }
 
@@ -57,11 +70,11 @@ pub enum CheatPanelTheme {
 }
 
 impl CheatPanelTheme {
-    pub const fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
-            Self::Allied => "ALLIED COMMAND CONSOLE",
-            Self::Soviet => "SOVIET COMMAND CONSOLE",
-            Self::Yuri => "YURI'S COMMAND CONSOLE",
+            Self::Allied => localized("盟军指挥控制台", "ALLIED COMMAND CONSOLE"),
+            Self::Soviet => localized("苏军指挥控制台", "SOVIET COMMAND CONSOLE"),
+            Self::Yuri => localized("尤里指挥控制台", "YURI'S COMMAND CONSOLE"),
         }
     }
 }
@@ -120,13 +133,13 @@ impl CheatTab {
         Self::Ai,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::General => "General",
-            Self::Combat => "Combat",
-            Self::Superweapons => "Superweapons",
-            Self::Spawn => "Unit Spawner",
-            Self::Ai => "AI",
+            Self::General => localized("常规", "General"),
+            Self::Combat => localized("战斗", "Combat"),
+            Self::Superweapons => localized("超级武器", "Superweapons"),
+            Self::Spawn => localized("单位生成", "Unit Spawner"),
+            Self::Ai => localized("电脑", "AI"),
         }
     }
 }
@@ -150,23 +163,23 @@ impl SpawnFilter {
         Self::Aircraft,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Infantry => "Infantry",
-            Self::Vehicle => "Vehicles",
-            Self::Ship => "Naval",
-            Self::Aircraft => "Aircraft",
+            Self::All => localized("全部", "All"),
+            Self::Infantry => localized("步兵", "Infantry"),
+            Self::Vehicle => localized("载具", "Vehicles"),
+            Self::Ship => localized("舰船", "Naval"),
+            Self::Aircraft => localized("空军", "Aircraft"),
         }
     }
 
-    pub const fn short_tag(self) -> &'static str {
+    pub fn short_tag(self) -> &'static str {
         match self {
-            Self::All => "ALL",
-            Self::Infantry => "INF",
-            Self::Vehicle => "VEH",
-            Self::Ship => "NAV",
-            Self::Aircraft => "AIR",
+            Self::All => localized("全", "ALL"),
+            Self::Infantry => localized("步", "INF"),
+            Self::Vehicle => localized("车", "VEH"),
+            Self::Ship => localized("舰", "NAV"),
+            Self::Aircraft => localized("空", "AIR"),
         }
     }
 }
@@ -205,17 +218,17 @@ impl CheatToggle {
         Self::Invincible,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::InfiniteMoney => "Infinite Money",
-            Self::InfinitePower => "Infinite Power",
-            Self::InstantBuild => "Instant Build",
-            Self::BuildAnywhere => "Build Anywhere",
-            Self::TechAll => "Unlock All Tech",
-            Self::TechBoost => "Max Tech Level",
-            Self::RevealMap => "Reveal Map",
-            Self::Invincible => "Godmode",
-            Self::InstantSuperweapons => "Instant Recharge",
+            Self::InfiniteMoney => localized("无限金钱", "Infinite Money"),
+            Self::InfinitePower => localized("无限电力", "Infinite Power"),
+            Self::InstantBuild => localized("瞬间建造", "Instant Build"),
+            Self::BuildAnywhere => localized("随处建造", "Build Anywhere"),
+            Self::TechAll => localized("解锁全部科技", "Unlock All Tech"),
+            Self::TechBoost => localized("最高科技等级", "Max Tech Level"),
+            Self::RevealMap => localized("显示全图", "Reveal Map"),
+            Self::Invincible => localized("无敌模式", "Godmode"),
+            Self::InstantSuperweapons => localized("瞬间冷却", "Instant Recharge"),
         }
     }
 
@@ -806,7 +819,7 @@ impl CheatPanelData {
             catalog_rules_hash: None,
             filtered_indices: Vec::new(),
             snapshot: CheatPanelSnapshot::default(),
-            status_message: "Ctrl+Alt+C to toggle console".to_owned(),
+            status_message: localized("Ctrl+Alt+C 开关控制台", "Ctrl+Alt+C to toggle console").to_owned(),
             revision: 1,
             pending_actions: Vec::new(),
         }
@@ -896,7 +909,7 @@ impl CheatPanelData {
         self.selected_spawn_id = None;
         self.pending_actions.clear();
         self.snapshot = CheatPanelSnapshot::default();
-        self.status_message = "Ctrl+Alt+C to toggle console".to_owned();
+        self.status_message = localized("Ctrl+Alt+C 开关控制台", "Ctrl+Alt+C to toggle console").to_owned();
         self.touch();
     }
 
