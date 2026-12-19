@@ -261,30 +261,28 @@ fn version_labels<'a>(
     out
 }
 
-/// HRA20K's two-line stamp on the right panel's red ornament between the
-/// warning monitor and the first button: the port's name and app version
-/// ([`port_branding`]), then what the port is. The ornament is about 46
-/// shell pixels tall, so both 17-pixel lines draw at the shell scale from
-/// 27 pixels under the monitor.
+/// HRA20K's stamp on the right panel's red ornament between the warning
+/// monitor and the first button: the port's name and app version
+/// ([`port_branding`]) on one line, centred on the panel, 41 shell pixels
+/// under the monitor (the middle of the ornament's lower disc).
 fn port_stamp_draw(
     font: &crate::render::bit_font::BitFont,
     layout: &MainMenuShellLayout,
 ) -> crate::render::shell_text::ShellTextDraw {
-    use crate::app::frontend::port_branding::{MENU_LINE, MENU_TAGLINE};
+    use crate::app::frontend::port_branding::MENU_LINE;
     let scale = layout.scale.factor();
     let monitor = layout.warning_monitor;
-    let top = monitor.y + monitor.h + (27.0 * scale).round() as i32;
+    let top = monitor.y + monitor.h + (41.0 * scale).round() as i32;
     let pad = (6.0 * scale).round() as i32;
     let rect = crate::render::shell_text::TextRect {
         x: layout.right_panel.top.x + pad,
         y: top,
         w: (layout.right_panel.top.w - 2 * pad).max(0) as u32,
-        h: (34.0 * scale).round() as u32,
+        h: (17.0 * scale).round() as u32,
     };
-    let text = format!("{MENU_LINE}\n{MENU_TAGLINE}");
     crate::render::shell_text::draw_in_rect_scaled(
         font,
-        &text,
+        MENU_LINE,
         rect,
         crate::render::shell_paint::SHELL_TEXT_RGB_ENABLED,
         ShellAlign::H_CENTER,
