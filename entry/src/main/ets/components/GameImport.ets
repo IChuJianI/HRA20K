@@ -10,9 +10,11 @@ import { BusinessError } from '@kit.BasicServicesKit';
 
 const ASSET_DIR_NAME: string = 'Game';
 const REQUIRED_ARCHIVES: string[] = ['ra2md.mix', 'ra2.mix'];
-// Startup treats movie archives as optional media; they are the bulk of an
-// installation and would stretch the one-time copy by gigabytes.
-const SKIPPED_MIXES: string[] = ['movies01.mix', 'movies02.mix', 'movmd03.mix'];
+// Movie archives are part of the import; the player may also import a folder
+// holding only these three archives later, to add cutscenes to an existing
+// game import.
+const SKIPPED_MIXES: string[] = [];
+const MOVIE_ARCHIVES: string[] = ['movies01.mix', 'movies02.mix', 'movmd03.mix'];
 const SKIPPED_SUFFIXES: string[] = ['.exe', '.dll', '.lnk', '.url', '.log', '.txt', '.dat'];
 const COPY_CHUNK_BYTES: number = 1024 * 1024;
 
@@ -72,9 +74,57 @@ function hasRequiredArchives(names: string[]): boolean {
   return seen === (1 << REQUIRED_ARCHIVES.length) - 1;
 }
 
+function hasMovieArchives(names: string[]): boolean {
+  let seen: number = 0;
+  for (let i = 0; i < names.length; i++) {
+    const lower = baseName(names[i]).toLowerCase();
+    for (let r = 0; r < MOVIE_ARCHIVES.length; r++) {
+      if (lower === MOVIE_ARCHIVES[r]) {
+        seen |= 1 << r;
+      }
+    }
+  }
+  return seen === (1 << MOVIE_ARCHIVES.length) - 1;
+}
+
 function writeGameConfig(configDir: string, ra2Dir: string): void {
   const path = configDir + '/config.toml';
-  const content = '[paths]\nra2_dir = ' + JSON.stringify(ra2Dir) + '\n';
+  const line = 'ra2_dir = ' + JSON.stringify(ra2Dir);
+  // The engine stores its selected mod as `[paths] mod` in the same file.
+  // Importing movies or launching must not wipe that key, so rewrite only
+  // ra2_dir and leave every other line alone.
+  let content = '';
+  try {
+    content = fileIo.readTextSync(path);
+  } catch {
+  }
+  let old: Array<string> = [];
+  if (content.indexOf('[paths]') >= 0) {
+    old = content.split('\n');
+    let replaced = false;
+    let section = -1;
+    for (let i = 0; i < old.length; i++) {
+      const trimmed = old[i].trim();
+      if (trimmed === '[paths]') {
+        section = i;
+      }
+      if (trimmed.startsWith('ra2_dir')) {
+        old[i] = line;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      if (section >= 0) {
+        old.splice(section + 1, 0, line);
+      } else {
+        old.unshift(line);
+      }
+    }
+    content = old.join('\n');
+  } else {
+    content = '[paths]\n' + line + '\n' + content;
+  }
   const file = fileIo.openSync(
     path,
     fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC
@@ -98,6 +148,8 @@ export function prepareGameFiles(configDir: string, legacyDir: string): boolean 
       if (!fileIo.accessSync(dir)) {
         continue;
       }
+      // Movies stay optional for existing installs: a game imported before
+      // movie archives were included still starts.
       if (!hasRequiredArchives(listNames(dir))) {
         continue;
       }
@@ -195,9 +247,9 @@ export struct GameImport {
       this.fail('无法读取所选文件夹', '路径 ' + candidates.join('／') + '：' + errorText);
       return;
     }
-    if (!hasRequiredArchives(names)) {
+    if (!hasRequiredArchives(names) && !hasMovieArchives(names)) {
       this.fail(
-        '所选文件夹不是《尤里的复仇》安装目录：未找到 ra2md.mix 和 ra2.mix',
+        '所选文件夹不是《尤里的复仇》安装目录：未找到 ra2md.mix 和 ra2.mix，也没有过场电影包',
         '扫描到 ' + names.length + ' 个文件，其中没有所需的存档包'
       );
       return;
@@ -340,7 +392,7 @@ export struct GameImport {
       Text('需要《红色警戒 2：尤里的复仇》游戏文件')
         .fontSize(22)
         .fontColor('#E8E8E8')
-      Text('选择一个包含 ra2md.mix 与 ra2.mix 的安装文件夹（游戏文件夹通常在“下载”里）。文件会被复制到应用私有存储，原文件夹不会被修改；电影包体积过大，不参与导入。')
+      Text('选择一个包含 ra2md.mix 与 ra2.mix 的安装文件夹，或只放 movies01.mix、movies02.mix、movmd03.mix 的过场电影文件夹（通常在“下载”里）。文件会被复制到应用私有存储，原文件夹不会被修改。')
         .fontSize(14)
         .fontColor('#B9B9B9')
         .width(620)
