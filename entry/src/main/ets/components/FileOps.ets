@@ -16,6 +16,7 @@ import { BusinessError, zlib } from '@kit.BasicServicesKit';
 const COPY_CHUNK_BYTES: number = 1024 * 1024;
 const DOWNLOAD_URI: string = 'file://docs/storage/Users/currentUser/Download';
 const SAVES_DIR_NAME: string = 'saves';
+const MODS_DIR_NAME: string = 'Mods';
 const TEMP_DIR_NAME: string = 'fileop';
 const EXPORT_ZIP_NAME: string = 'VERA20K-saves.zip';
 const SAVE_SUFFIXES: Array<string> = ['.sav', '.bin'];
@@ -96,7 +97,8 @@ async function pickOneFile(
   const options = new picker.DocumentSelectOptions();
   options.maxSelectNumber = 1;
   options.selectMode = picker.DocumentSelectMode.FILE;
-  options.fileSuffixFilters = [description + '|' + suffixFilter];
+  // No suffix filter: HarmonyOS hides folders while one is set, and the
+  // archive may sit in a Download subfolder. The caller checks the file.
   options.defaultFilePathUri = DOWNLOAD_URI;
   const uris = await documentPicker.select(options);
   return uris.length > 0 ? uris[0] : '';
@@ -171,13 +173,90 @@ async function copyFound(
   return copied;
 }
 
+/// Removes a file or a directory tree without failing when it is missing.
+function removeTree(path: string): void {
+  let names: Array<string> = [];
+  try {
+    names = fileIo.listFileSync(path);
+  } catch {
+    return;
+  }
+  for (let i = 0; i < names.length; i++) {
+    const child = joinPath(path, names[i]);
+    let isDir = false;
+    try {
+      isDir = fileIo.statSync(child).isDirectory();
+    } catch {
+      continue;
+    }
+    if (isDir) {
+      removeTree(child);
+    } else {
+      try {
+        fileIo.unlinkSync(child);
+      } catch {
+      }
+    }
+  }
+  try {
+    fileIo.rmdirSync(path);
+  } catch {
+  }
+}
+
+/// Mod name from a mod.ini, with path characters stripped so it is a safe
+/// single folder name under Mods.
+function readModName(dir: string): string {
+  try {
+    const text = fileIo.readTextSync(joinPath(dir, 'mod.ini'));
+    const lines: Array<string> = text.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (line.toLowerCase().startsWith('name=')) {
+        const raw = line.substring(5).trim();
+        let out = '';
+        for (let j = 0; j < raw.length; j++) {
+          const ch = raw.charAt(j);
+          if (ch !== '/' && ch !== '\\' && ch !== ':' && ch !== '\r' && ch !== '\n' && ch !== '\0') {
+            out += ch;
+          }
+        }
+        out = out.trim();
+        if (out.length > 0) {
+          return out;
+        }
+      }
+    }
+  } catch {
+  }
+  return 'Mod';
+}
+
+/// An extracted ZIP with mod.ini at its root is installed as a mod folder
+/// instead of being treated as saves.
+function installExtractedMod(filesDir: string, unzipDir: string): FileOpResult {
+  const name = readModName(unzipDir);
+  const mods = joinPath(filesDir, MODS_DIR_NAME);
+  ensureDir(mods);
+  const dest = joinPath(mods, name);
+  if (fileIo.accessSync(dest)) {
+    removeTree(dest);
+  }
+  fileIo.renameSync(unzipDir, dest);
+  return {
+    ok: true,
+    message: '已安装模组「' + name + '」：重启游戏后在“选项 → 模组”中选择它，再开启高清画面。'
+  };
+}
+
 /// Picks a zip archive of saves, unpacks it in the app's scratch folder and
-/// copies every .sav/.bin inside it into the save folder.
+/// copies every .sav/.bin inside it into the save folder. A ZIP with mod.ini
+/// at its root is installed under Mods as a mod instead.
 async function importSaveArchive(
   context: common.Context,
   filesDir: string
 ): Promise<FileOpResult> {
-  const uri = await pickOneFile(context, '存档压缩包', '.zip,.ZIP');
+  const uri = await pickOneFile(context, '存档压缩包或模组压缩包', '.zip,.ZIP');
   if (uri.length === 0) {
     return { ok: true, message: '' };
   }
@@ -192,6 +271,9 @@ async function importSaveArchive(
     await copyFile(uri, zipCopy);
     const options: zlib.Options = {};
     await zlib.decompressFile(zipCopy, unzipDir, options);
+    if (fileIo.accessSync(joinPath(unzipDir, 'mod.ini'))) {
+      return installExtractedMod(filesDir, unzipDir);
+    }
     const found: Array<string> = [];
     collectFiles(unzipDir, SAVE_SUFFIXES, found);
     if (found.length === 0) {
