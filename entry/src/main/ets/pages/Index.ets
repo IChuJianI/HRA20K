@@ -165,6 +165,18 @@ struct Index {
     if (this.exiting) {
       return;
     }
+    // Tablets/phones: extend the layout under the system bars and hide them.
+    // The 2in1 maximize below is PC-only and rejects there.
+    try {
+      mainWindow.setWindowLayoutFullScreen(true).catch(() => {
+      });
+    } catch {
+    }
+    try {
+      mainWindow.setWindowSystemBarEnable([]).catch(() => {
+      });
+    } catch {
+    }
     try {
       mainWindow.maximize(
         window.MaximizePresentation.ENTER_IMMERSIVE_DISABLE_TITLE_AND_DOCK_HOVER)
